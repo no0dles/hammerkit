@@ -964,7 +964,9 @@ export function kubernetesServiceRuntime(
         return
       }
       const persistence = await getKubernetesPersistence(service, kubernetes)
-      await syncChangedFiles(instance, kubernetes, service, persistence, target.dir, changes)
+      for (const line of await syncChangedFiles(instance, kubernetes, service, persistence, target.dir, changes)) {
+        service.status.write('info', line)
+      }
       if (target.rollout) {
         await restartPods(instance, kubernetes, service)
       }

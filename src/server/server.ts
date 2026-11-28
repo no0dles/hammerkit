@@ -715,6 +715,14 @@ async function startRun(
     send(res, 400, { error: 'sleepTtl: a service run from a sandbox does not sleep, start it from a branch' })
     return
   }
+  // only a Kubernetes backend syncs the changed files of a sandbox into the services; a host
+  // runs them on the sandbox's own files, so a restart would do nothing there
+  if (request.restart?.length && config.backend.type !== 'kubernetes') {
+    send(res, 400, {
+      error: `restart: this server (backend ${config.backend.type}) has no file sync, a host's services run on the sandbox's files`,
+    })
+    return
+  }
   const sleepTtlText = request.source.type === 'ref' ? request.sleepTtl ?? config.runs.up.sleepTtl : undefined
   const sleepTtl = request.services.length > 0 && sleepTtlText ? parseDuration(sleepTtlText) : undefined
   const argued = (request.options.args ?? []).length > 0 ? request.tasks[0] : undefined
@@ -1356,13 +1364,16 @@ export async function startServer(
   const localTasksOnHost = config.backend.type === 'host' && config.runtimes.includes('local')
   // a service run from a sandbox on a cluster gets the changed files of the sandbox into its
   // services, batched (SandboxFollow), as the changes that differ from the commit
+  const sandboxSyncStaging = join(storage, 'sandboxes', 'sync')
   const sandboxSync: SandboxSync = new SandboxSync({
     files: (owner, id) => sandboxes.registry.files(owner, id),
     upOn: (id) => registry.upOn(id),
     send: (run, changes) => registry.syncFiles(run, changes),
-    staging: (run) => join(storage, 'sandboxes', 'sync', run),
+    stagingRoot: sandboxSyncStaging,
     log,
   })
+  // what a server that stopped staged is no batch of any run now
+  await sandboxSync.sweep()
   const executorOptions = {
     definitions,
     planning,
@@ -1374,6 +1385,8 @@ export async function startServer(
       ...sandboxes,
       network: config.sandboxes.network,
       started: async (run: Run): Promise<void> => sandboxSync.started(run),
+      ended: async (run: Run): Promise<void> => sandboxSync.forget(run.id),
+      staging: sandboxSyncStaging,
     },
     localTasksOnHost,
     ...(config.backend.type === 'host' && config.backend.capabilities

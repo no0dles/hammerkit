@@ -1288,3 +1288,43 @@ describe('RunRegistry service runs', () => {
     expect(() => registry.submit(alice, other)).toThrow(/is another service run's/)
   })
 })
+
+describe('the changed files of a sandbox on service runs of one name', () => {
+  it('syncs only the newest of them, while the one it replaces is still up', async () => {
+    const started: { up: (targets: EndpointTarget[]) => void; signal: AbortSignal }[] = []
+    const synced: string[] = []
+    const executor: RunExecutor = {
+      excludes: (run, other) => !run.up && !other.up,
+      execute: (_run, context) =>
+        new Promise<void>((resolve) => {
+          started.push({ up: (targets) => context.up?.(targets), signal: context.signal })
+          context.signal.addEventListener('abort', () => resolve())
+        }),
+      syncFiles: (run) => {
+        synced.push(run.id)
+        return true
+      },
+    }
+    const registry = new RunRegistry({ executor, up: { maxTtl: HOUR, perCaller: 3, total: 10 } })
+    // two runs of one sandbox and name: the second one, once up, replaces the first
+    const onSandbox = (commit: string) =>
+      ({
+        ...spec('feature'),
+        source: { type: 'sandbox', id: 'sbx_1', repo: 'github.com/corp/shop', commit, tree: 't1' },
+      }) as never
+    const first = registry.submit(alice, onSandbox('1'.repeat(40)))
+    await tick()
+    started[0].up([target(4100)])
+    await vi.waitFor(() => expect(registry.get(alice, first.id)?.state).toBe('up'))
+    const second = registry.submit(alice, onSandbox('2'.repeat(40)))
+    await tick()
+    started[1].up([target(4101)])
+    await vi.waitFor(() => expect(registry.get(alice, first.id)).toMatchObject({ stoppedBy: 'replaced' }))
+    const changes: FileChanges = { dir: '/staged/1/files', written: ['a.ts'], deleted: [], restart: false }
+    expect(registry.upOn('sbx_1').map((run) => run.id)).toEqual([second.id])
+    expect(registry.syncFiles(first.id, changes)).toBe(false)
+    expect(registry.syncFiles(second.id, changes)).toBe(true)
+    expect(synced).toEqual([second.id])
+    await registry.close()
+  })
+})

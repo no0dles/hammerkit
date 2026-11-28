@@ -1,31 +1,73 @@
-import { mkdtempSync, readFileSync, rmSync, existsSync } from 'fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, existsSync, mkdirSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { FileChanges } from '../runtime/runtime'
 import type { Run } from './runs'
 import type { SandboxFiles } from './sandbox-files'
-import { SandboxSync } from './sandbox-sync'
+import { SandboxSync, unsafePath } from './sandbox-sync'
 
-const run = (id: string): Run =>
+const run = (id: string, owner = { iss: 'https://idp.corp', sub: 'alice' }): Run =>
   ({
     id,
-    owner: { iss: 'https://idp.corp', sub: 'alice' },
+    owner,
     state: 'up',
     source: { type: 'sandbox', id: 'sbx_1', repo: 'github.com/corp/shop', commit: 'c'.repeat(40), tree: 't1' },
     up: { services: ['web'], ttl: 1000, name: 'preview', endpoints: [] },
   }) as unknown as Run
 
-// the files of a sandbox as its changes say them: `changed` are the paths that differ from the commit now
-function sandboxFiles(state: { changed: { path: string; from?: string }[]; files: Record<string, string> }) {
+interface SandboxState {
+  // the paths that differ from the commit now
+  changed: { path: string; from?: string }[]
+  // every file of the sandbox, with its content
+  files: Record<string, string>
+  // a size for a file that is not its content's length
+  sizes?: Record<string, number>
+  // files that can not be read
+  unreadable?: string[]
+}
+
+// the files of a sandbox as its changes and its tree say them
+function sandboxFiles(state: SandboxState) {
   return {
     changes: async () =>
       state.changed.map((change) => ({ ...change, status: 'modified', additions: null, deletions: null })),
     stat: async (path: string) =>
-      path in state.files ? { path, type: 'file', size: 1, exec: false, modifiedAt: '' } : undefined,
-    raw: async (path: string) => ({ stat: { path }, content: Buffer.from(state.files[path]) }),
+      path in state.files
+        ? { path, type: 'file', size: state.sizes?.[path] ?? 1, exec: false, modifiedAt: '' }
+        : undefined,
+    raw: async (path: string) => {
+      if (state.unreadable?.includes(path)) {
+        throw new Error('permission denied')
+      }
+      return { stat: { path }, content: Buffer.from(state.files[path]) }
+    },
+    tree: async () => ({
+      path: '',
+      entries: Object.keys(state.files).map((path) => ({ path, type: 'file' })),
+      total: Object.keys(state.files).length,
+      truncated: false,
+      cursor: null,
+    }),
   } as unknown as SandboxFiles
 }
+
+describe('unsafePath', () => {
+  it('refuses a control character, an absolute path and a .. segment', () => {
+    expect(unsafePath('a\nb.ts')).toBeDefined()
+    expect(unsafePath('a\u0000b.ts')).toBeDefined()
+    expect(unsafePath('/etc/passwd')).toBeDefined()
+    expect(unsafePath('C:/x')).toBeDefined()
+    expect(unsafePath('../x.ts')).toBeDefined()
+    expect(unsafePath('src/../../x.ts')).toBeDefined()
+    expect(unsafePath('')).toBeDefined()
+  })
+
+  it('accepts a relative path, even one with dots in its names', () => {
+    expect(unsafePath('src/a..b/c.ts')).toBeUndefined()
+    expect(unsafePath('.env')).toBeUndefined()
+  })
+})
 
 describe('SandboxSync', () => {
   let staging: string
@@ -36,8 +78,9 @@ describe('SandboxSync', () => {
     rmSync(staging, { recursive: true, force: true })
   })
 
-  function syncing(state: Parameters<typeof sandboxFiles>[0], up: Run[], accept = () => true) {
+  function syncing(state: SandboxState, up: Run[], accept = () => true) {
     const sent: { run: string; changes: FileChanges }[] = []
+    const log = vi.fn()
     const sync = new SandboxSync({
       files: () => sandboxFiles(state),
       upOn: () => up,
@@ -45,10 +88,10 @@ describe('SandboxSync', () => {
         sent.push({ run: id, changes })
         return accept()
       },
-      staging: (id) => join(staging, id),
-      log: vi.fn(),
+      stagingRoot: staging,
+      log,
     })
-    return { sync, sent }
+    return { sync, sent, log }
   }
 
   it('sends the files that changed to each run that is up, and the paths that are gone', async () => {
@@ -84,10 +127,7 @@ describe('SandboxSync', () => {
 
   it('sends what differed when the run started, once it changes back to the commit', async () => {
     // the copy the run started from holds a change the commit does not
-    const state: Parameters<typeof sandboxFiles>[0] = {
-      changed: [{ path: 'dirty.ts' }],
-      files: { 'dirty.ts': 'dirty' },
-    }
+    const state: SandboxState = { changed: [{ path: 'dirty.ts' }], files: { 'dirty.ts': 'dirty' } }
     const { sync, sent } = syncing(state, [run('run_1')])
     await sync.started(run('run_1'))
     state.changed = []
@@ -96,14 +136,95 @@ describe('SandboxSync', () => {
     expect(sent[0].changes).toMatchObject({ written: [], deleted: ['dirty.ts'] })
   })
 
-  it('keeps a batch the services did not take for the next one', async () => {
+  it('keeps a batch the services did not take for the next one, and removes what it staged', async () => {
     const state = { changed: [{ path: 'a.ts' }], files: { 'a.ts': 'A' } }
     let accepted = false
     const { sync, sent } = syncing(state, [run('run_1')], () => accepted)
     await sync.follow('sbx_1')
+    // the services refused it: the staged folder of the batch is gone
+    expect(existsSync(sent[0].changes.dir)).toBe(false)
     accepted = true
     state.changed = []
     await sync.follow('sbx_1')
     expect(sent.map((batch) => batch.changes.written)).toEqual([['a.ts'], ['a.ts']])
   })
+
+  it('skips a path with a newline, a .. segment or a leading slash, and syncs the rest', async () => {
+    const state = {
+      changed: [{ path: 'bad\nname.ts' }, { path: '../escape.ts' }, { path: '/abs.ts' }, { path: 'good.ts' }],
+      files: { 'bad\nname.ts': 'x', '../escape.ts': 'x', '/abs.ts': 'x', 'good.ts': 'G' },
+    }
+    const { sync, sent, log } = syncing(state, [run('run_1')])
+    await sync.follow('sbx_1')
+    expect(sent[0].changes.written).toEqual(['good.ts'])
+    expect(sent[0].changes.deleted).toEqual([])
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('bad\\nname.ts'))
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('../escape.ts'))
+  })
+
+  it('skips a file that can not be read, and syncs the other files', async () => {
+    const state = {
+      changed: [{ path: 'locked.ts' }, { path: 'open.ts' }],
+      files: { 'locked.ts': 'L', 'open.ts': 'O' },
+      unreadable: ['locked.ts'],
+    }
+    const { sync, sent, log } = syncing(state, [run('run_1')])
+    await sync.follow('sbx_1')
+    expect(sent[0].changes.written).toEqual(['open.ts'])
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('locked.ts'))
+  })
+
+  it('sends every file of the sandbox to a run without a record of what it has', async () => {
+    // a server that restarted has no baseline: a file reverted to the commit must be sent too
+    const state = { changed: [], files: { 'a.ts': 'A', 'b.ts': 'B' } }
+    const { sync, sent } = syncing(state, [run('run_1')])
+    await sync.follow('sbx_1')
+    expect(sent[0].changes.written.sort()).toEqual(['a.ts', 'b.ts'])
+  })
+
+  it('stages nothing and sends nothing for a batch over the size cap', async () => {
+    const state = { changed: [{ path: 'huge.bin' }], files: { 'huge.bin': 'x' }, sizes: { 'huge.bin': 10 ** 12 } }
+    const { sync, sent, log } = syncing(state, [run('run_1')])
+    await sync.follow('sbx_1')
+    expect(sent).toEqual([])
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('keep their files'))
+    // nothing of the batch is left
+    expect(readdirOrEmpty(join(staging, 'run_1'))).toEqual([])
+  })
+
+  it('refuses a run set on more than one owner, and syncs nothing', async () => {
+    const state = { changed: [{ path: 'a.ts' }], files: { 'a.ts': 'A' } }
+    const { sync, sent, log } = syncing(state, [run('run_1'), run('run_2', { iss: 'https://idp.corp', sub: 'bob' })])
+    await sync.follow('sbx_1')
+    expect(sent).toEqual([])
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('more than one owner'))
+  })
+
+  it('queues one waiting batch per sandbox: a change before it starts is in it', async () => {
+    const state: SandboxState = { changed: [{ path: 'a.ts' }], files: { 'a.ts': 'A' } }
+    const { sync, sent } = syncing(state, [run('run_1')])
+    const first = sync.follow('sbx_1')
+    state.changed = [{ path: 'b.ts' }]
+    state.files = { 'a.ts': 'A', 'b.ts': 'B' }
+    const second = sync.follow('sbx_1')
+    await Promise.all([first, second])
+    expect(sent).toHaveLength(1)
+    expect(sent[0].changes.written.sort()).toEqual(['a.ts', 'b.ts'])
+  })
+
+  it('forget removes what was staged for a run, and sweep removes the staging root', async () => {
+    const state = { changed: [{ path: 'a.ts' }], files: { 'a.ts': 'A' } }
+    const { sync } = syncing(state, [run('run_1')], () => false)
+    mkdirSync(join(staging, 'run_1', '3'), { recursive: true })
+    writeFileSync(join(staging, 'run_1', '3', 'x'), 'x')
+    await sync.forget('run_1')
+    expect(existsSync(join(staging, 'run_1'))).toBe(false)
+    mkdirSync(join(staging, 'run_2'))
+    await sync.sweep()
+    expect(existsSync(staging)).toBe(false)
+  })
 })
+
+function readdirOrEmpty(path: string): string[] {
+  return existsSync(path) ? readdirSync(path) : []
+}

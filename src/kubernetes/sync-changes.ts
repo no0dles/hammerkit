@@ -1,12 +1,13 @@
-import { readdirSync } from 'fs'
-import { Readable } from 'stream'
+import { readdirSync, writeFileSync } from 'fs'
+import { PassThrough, Readable } from 'stream'
+import { dirname, join } from 'path'
 import { FileChanges } from '../runtime/runtime'
 import { WorkKubernetesEnvironment } from '../planner/work-environment'
 import { WorkItem } from '../planner/work-item'
 import { ContainerWorkService } from '../planner/work-service'
 import { KubernetesPersistence, LIVE_FILES_DIR } from './volumes'
 import { KubernetesInstance } from './kubernetes-instance'
-import { execInPod, getPodForPersistence } from './ensure-persistent-data'
+import { getPodForPersistence } from './ensure-persistent-data'
 import { inTransferPod } from './transfer-tools'
 import { packArchive } from '../utils/tar'
 import { getItemSelector } from './resources'
@@ -35,37 +36,74 @@ export function getChangeTarget(
 }
 
 /**
- * Applies the changes staged at `$1` to the folder `$2`: first the paths listed in `$3` (one
- * per line) are removed, unless a pod mounts them (the paths after `$3`); then each staged
- * file is written in place, and only where its content differs, so a file a pod mounts keeps
- * its inode. The staging folder goes at the end.
+ * Applies the staged batch at `$1` to the folder `$2`. Its `deleted` file lists the paths that
+ * are gone, NUL-separated, and its `files` folder the files that changed. The paths after `$2`
+ * are the ones pods mount from the folder: a deleted one of them stays.
+ * - Deletions come first. Then each file is written in place, only where its content or mode
+ *   differs, so a file a pod mounts keeps its inode.
+ * - Nothing is written or removed through a link, or where a file is in the way of a folder:
+ *   each folder on the way is checked from `$2` down, one component at a time. Such a path, and
+ *   one with a `..` segment or a leading `/`, is skipped and reported as `skipped <path>: <why>`.
+ * The staged folder goes at the end.
  */
 export const SYNC_CHANGES = `src="$1"
 dst="$2"
-gone="$3"
-shift 3
-mkdir -p "$src" || exit 1
-mkdir -p "$dst" || exit 1
-printf '%s\\n' "$gone" | while IFS= read -r p; do
-  if [ -z "$p" ]; then continue; fi
-  keep=
-  for m in "$@"; do
-    if [ "$p" = "$m" ]; then keep=1; fi
+shift 2
+mkdir -p "$src" "$dst" || exit 1
+if [ -L "$dst" ]; then echo "skipped $dst: it is a link" >&2; exit 1; fi
+# checks the folders of the relative path $1 under $dst: none may be a link or a file, and with
+# $2 set the missing ones are made. False when one is a link or a file on the way.
+walk() {
+  cur="$dst"
+  rest="$1"
+  while [ "$rest" != "\${rest#*/}" ]; do
+    comp="\${rest%%/*}"
+    rest="\${rest#*/}"
+    cur="$cur/$comp"
+    if [ -L "$cur" ]; then return 1; fi
+    if [ -e "$cur" ]; then
+      if [ ! -d "$cur" ]; then return 1; fi
+    elif [ -n "$2" ]; then
+      mkdir "$cur" || return 1
+    else
+      return 0
+    fi
   done
-  if [ -z "$keep" ]; then rm -rf "$dst/$p" || exit 1; fi
-done || exit 1
-cd "$src" || exit 1
-find . -type f | while IFS= read -r f; do
-  t="$dst/$f"
-  mkdir -p "$(dirname "$t")" || exit 1
-  if [ -L "$t" ] || [ -d "$t" ]; then rm -rf "$t" || exit 1; fi
-  if [ -e "$t" ]; then
-    if cmp -s "$f" "$t"; then continue; fi
-    cat "$f" > "$t" || exit 1
-  else
-    cp -p "$f" "$t" || exit 1
-  fi
-done || exit 1
+  return 0
+}
+if [ -f "$src/deleted" ]; then
+  tr '\\0' '\\n' < "$src/deleted" | while IFS= read -r p || [ -n "$p" ]; do
+    if [ -z "$p" ]; then continue; fi
+    case "$p" in
+      /*|..|../*|*/..|*/../*) echo "skipped $p: not a path of the sandbox"; continue ;;
+    esac
+    keep=
+    for m in "$@"; do
+      if [ "$p" = "$m" ]; then keep=1; fi
+    done
+    if [ -n "$keep" ]; then continue; fi
+    if ! walk "$p"; then echo "skipped $p: a link or a file is in its way"; continue; fi
+    rm -rf "$dst/$p" || exit 1
+  done || exit 1
+fi
+if [ -d "$src/files" ]; then
+  find "$src/files" -type f | while IFS= read -r s; do
+    f="\${s#"$src/files/"}"
+    case "$f" in
+      /*|..|../*|*/..|*/../*) echo "skipped $f: not a path of the sandbox"; continue ;;
+    esac
+    if ! walk "$f" yes; then echo "skipped $f: a link or a file is in its way"; continue; fi
+    t="$dst/$f"
+    if [ -L "$t" ] || [ -d "$t" ]; then rm -rf "$t" || exit 1; fi
+    if [ -e "$t" ]; then
+      if ! cmp -s "$s" "$t"; then cat "$s" > "$t" || exit 1; fi
+    else
+      cp -p "$s" "$t" || exit 1
+    fi
+    m=$(stat -c %a "$s") || exit 1
+    if [ "$(stat -c %a "$t")" != "$m" ]; then chmod "$m" "$t" || exit 1; fi
+  done || exit 1
+fi
 rm -rf "$src" || exit 1
 exit 0`
 
@@ -76,20 +114,16 @@ function mountedUnder(persistence: Pick<KubernetesPersistence, 'mounts'>, dir: s
   )
 }
 
-// Uploads the files staged in `dir` into `target` of the upload pod `pod`
+// Uploads the entries of the batch folder `batch` into `target` of the upload pod `pod`
 async function uploadStaged(
   instance: KubernetesInstance,
   env: WorkKubernetesEnvironment,
   pod: string,
-  dir: string,
+  batch: string,
   target: string
 ): Promise<void> {
-  const entries = readdirSync(dir)
-  // a batch of deletions only has nothing to upload
-  if (entries.length === 0) {
-    return
-  }
-  const data: Readable = Readable.from(packArchive({ cwd: dir }, entries))
+  const entries = readdirSync(batch)
+  const data: Readable = Readable.from(packArchive({ cwd: batch }, entries))
   const res = await instance.exec.exec(
     env.namespace,
     pod,
@@ -106,9 +140,44 @@ async function uploadStaged(
   })
 }
 
+// Runs `command` in the upload pod `pod`: what failed (null when it went well), and what it printed
+async function execCapturing(
+  instance: KubernetesInstance,
+  env: WorkKubernetesEnvironment,
+  pod: string,
+  command: string[]
+): Promise<{ failure: string | null; output: string }> {
+  let failure: string | null = null
+  let output = ''
+  const out = new PassThrough()
+  out.on('data', (chunk: Buffer) => (output += chunk.toString('utf8')))
+  const res = await instance.exec.exec(
+    env.namespace,
+    pod,
+    'volume',
+    inTransferPod(command),
+    out,
+    process.stderr,
+    null,
+    false,
+    (status) => {
+      if (status.status !== 'Success') {
+        failure = status.message ?? status.reason ?? 'unknown'
+      }
+    }
+  )
+  await new Promise<void>((resolve, reject) => {
+    res.on('error', reject)
+    res.on('close', () => resolve())
+  })
+  return { failure, output }
+}
+
 /**
  * Syncs the changed files of a sandbox into the folder `dir` of the claim of `service`: only
- * what changed is uploaded and applied, nothing else of the service is touched.
+ * what changed is uploaded and applied, nothing else of the service is touched. The batch
+ * folder of the changes (`dirname` of `changes.dir`) gets its `deleted` list here, NUL-separated.
+ * Returns the paths the pod skipped (see SYNC_CHANGES).
  */
 export async function syncChangedFiles(
   instance: KubernetesInstance,
@@ -117,34 +186,41 @@ export async function syncChangedFiles(
   persistence: KubernetesPersistence,
   dir: string,
   changes: FileChanges
-): Promise<void> {
+): Promise<string[]> {
   const root = `/dev/hammerkit/${service.id()}`
   const staging = `${root}/${CHANGES_STAGING_DIR}`
   const mounted = mountedUnder(persistence, dir)
+  const batch = dirname(changes.dir)
+  writeFileSync(join(batch, 'deleted'), changes.deleted.join('\0'))
+  const skipped: string[] = []
   await getPodForPersistence(instance, env, service, persistence, 'write', undefined, async (pod) => {
-    const cleared = await execInPod(instance, env, pod, ['sh', '-c', 'rm -rf "$1" && mkdir -p "$1"', 'sh', staging])
-    if (cleared) {
-      throw new Error(`unable to stage the changes of ${service.name} in ${pod}: ${cleared}`)
+    const cleared = await execCapturing(instance, env, pod, ['sh', '-c', 'rm -rf "$1" && mkdir -p "$1"', 'sh', staging])
+    if (cleared.failure) {
+      throw new Error(`unable to stage the changes of ${service.name} in ${pod}: ${cleared.failure}`)
     }
-    await uploadStaged(instance, env, pod, changes.dir, staging)
-    const failure = await execInPod(instance, env, pod, [
+    await uploadStaged(instance, env, pod, batch, staging)
+    const { failure, output } = await execCapturing(instance, env, pod, [
       'sh',
       '-c',
       SYNC_CHANGES,
       'sh',
       staging,
       `${root}/${dir}`,
-      changes.deleted.join('\n'),
       ...mounted,
     ])
+    skipped.push(...output.split('\n').filter((line) => line.startsWith('skipped ')))
     if (failure) {
       throw new Error(`unable to sync the changed files of ${service.name} into ${dir}: ${failure}`)
     }
   })
+  return skipped
 }
 
-// Starts the pods of a service again: its Deployment makes new ones from its template, which
-// mount the folder the files were synced into
+/**
+ * Starts the pods of a service again: its Deployment makes new ones from its template, which
+ * mount the folder the files were synced into. A service that keeps its files is down for the
+ * time the new pods take to start.
+ */
 export async function restartPods(
   instance: KubernetesInstance,
   env: WorkKubernetesEnvironment,

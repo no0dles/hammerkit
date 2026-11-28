@@ -1,3 +1,5 @@
+import { getErrorMessage } from '../log'
+
 // How long a sandbox must stay unchanged before its service runs follow it, and how long
 // they may wait while its files keep changing.
 const DELAY_MS = 1000
@@ -54,7 +56,7 @@ export class SandboxFollow {
     try {
       await this.options.follow(sandbox)
     } catch (e) {
-      this.options.log?.(`follow ${sandbox}: ${e instanceof Error ? e.message : String(e)}`)
+      this.options.log?.(`follow ${sandbox}: ${getErrorMessage(e)}`)
     }
   }
 }

@@ -96,9 +96,10 @@ export const SERVICE_TOOLS: ServiceTool[] = [
       'a branch), and keep them up for a person to look at: each endpoint (service:port) gets an address of its ' +
       'own behind the sign-in of the server. Answers once they are up, with the addresses and until when they ' +
       'stay. A second start with the same name replaces the first, so its addresses stay the same. Services from ' +
-      'the sandbox follow its edits a few seconds after each one: the changed files go into the services that ' +
-      'watch their files (continuous), and the others keep the files they started with, unless restart names them, ' +
-      'which starts them again with the new files.',
+      'the sandbox on a Kubernetes server follow its edits a few seconds after each one: the changed files go into ' +
+      'the services that watch their files (continuous), and the others keep the files they started with, unless ' +
+      'restart names them, which starts them again with the new files. On a host the services run on the sandbox ' +
+      'files themselves, so there is nothing to follow and restart is refused.',
     parameters: {
       services: { type: 'string[]', description: 'The services to start, as the build file names them' },
       endpoints: { type: 'string[]', description: 'The ports to publish, as service:port, such as web:8080' },

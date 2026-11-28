@@ -1275,24 +1275,6 @@ export class RunRegistry {
   // run: an approved one works on a copy of the files, any other (on a host) in the sandbox
   // itself, which edits then write in through the directories they checked (see `write` of
   // HostSandboxFiles).
-  // The service runs of a sandbox that are up: the ones whose services take its changed files. A
-  // executor that can not sync them (a host, where the sandbox's own files are live) has none.
-  upOn(sandbox: string): Run[] {
-    if (!this.options.executor.syncFiles) {
-      return []
-    }
-    return [...this.entries.values()]
-      .filter((entry) => entry.run.state === 'up' && onSandbox(entry.run, sandbox))
-      .map((entry) => this.copy(entry.run))
-  }
-
-  // Hands the changed files of a sandbox to the services of a service run that is up. False when
-  // the run is not known here or its executor can not take them.
-  syncFiles(id: string, changes: FileChanges): boolean {
-    const entry = this.entries.get(id)
-    return !!entry && (this.options.executor.syncFiles?.(this.copy(entry.run), changes) ?? false)
-  }
-
   holder(sandbox: string): string | undefined {
     return [...this.entries.values()].find(
       (entry) =>
@@ -1301,6 +1283,28 @@ export class RunRegistry {
         entry.run.state !== 'up' &&
         entry.run.state !== 'asleep'
     )?.run.id
+  }
+
+  // The service runs of a sandbox that take its changed files: up, and not replaced or stopped
+  // (a run of the same name that replaces one stops it, and it is still up until it ended, so
+  // only the newest of a name syncs). A host's executor takes none: its sandbox's files are live.
+  upOn(sandbox: string): Run[] {
+    if (!this.options.executor.syncFiles) {
+      return []
+    }
+    return [...this.entries.values()]
+      .filter((entry) => entry.run.state === 'up' && !entry.run.stoppedBy && onSandbox(entry.run, sandbox))
+      .map((entry) => this.copy(entry.run))
+  }
+
+  // Hands the changed files of a sandbox to the services of a service run that is up. False when
+  // the run is not known here, is stopped, or its executor can not take them.
+  syncFiles(id: string, changes: FileChanges): boolean {
+    const entry = this.entries.get(id)
+    if (!entry || entry.run.stoppedBy) {
+      return false
+    }
+    return this.options.executor.syncFiles?.(this.copy(entry.run), changes) ?? false
   }
 
   // Cancels every run on a sandbox and resolves when none of them runs anymore.

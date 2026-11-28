@@ -486,8 +486,13 @@ files that changed into the services a few seconds later. A burst of edits makes
   sandbox has then.
 
 Deleted files are removed from the services, except a file that a pod mounts: that one stays
-until the service starts again. A file that is changed back to the commit is synced too. A
-service run from a sandbox never sleeps.
+until the service starts again. A file that is changed back to the commit is synced too. Ignored
+files, such as `node_modules` and build outputs, are not synced. A service run from a sandbox never
+sleeps.
+
+A service that does not watch its files has a short downtime on a restart: the server writes the
+new files first, then starts its pods again. `restart` needs a server on Kubernetes. On a host the
+services run on the sandbox's own files, so the server refuses `restart` there.
 
 ## Not covered yet
 

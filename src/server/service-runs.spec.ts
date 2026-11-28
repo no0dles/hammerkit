@@ -18,6 +18,35 @@ describe('service run requests', () => {
     expect(parsed.success).toBe(true)
   })
 
+  describe('restart', () => {
+    const sandbox = { type: 'sandbox', id: 'sbx_0123456789abcdef' }
+    const issue = (request: object) => {
+      const parsed = parse(request)
+      return parsed.success ? null : parsed.error.issues[0].message
+    }
+
+    it('takes the services of a sandbox run that the run starts', () => {
+      expect(parse({ source: sandbox, services: ['web', 'api'], restart: ['api'] }).success).toBe(true)
+    })
+
+    it('is optional, so a request without it keeps its shape', () => {
+      const parsed = parse({ source: sandbox, services: ['web'] })
+      expect(parsed.success && parsed.data.restart).toBeUndefined()
+    })
+
+    it('refuses a service it does not start', () => {
+      expect(issue({ source: sandbox, services: ['web'], restart: ['db'] })).toBe(
+        'restart names services the run starts'
+      )
+    })
+
+    it('refuses restart on a run from a ref, which does not change with files', () => {
+      expect(issue({ services: ['web'], restart: ['web'] })).toBe(
+        'restart is for a service run from a sandbox, which changes with its files'
+      )
+    })
+  })
+
   it('refuses what a service run can not be', () => {
     const issue = (request: object) => {
       const parsed = parse(request)

@@ -1,13 +1,13 @@
 import { createInterface } from 'readline'
 import { rm } from 'fs/promises'
-import { dirname } from 'path'
-import type { FileChanges } from '../runtime/runtime'
+import { dirname, isAbsolute, relative, resolve, sep } from 'path'
 import { Writable } from 'stream'
 import { z } from 'zod'
 import { CliExecOptions, getCli } from '../cli'
 import { Environment } from '../executer/environment'
 import { getFileContext } from '../file/get-file-context'
 import { consoleContext, getErrorMessage } from '../log'
+import type { FileChanges } from '../runtime/runtime'
 import { createParseContext } from '../schema/schema-parser'
 import { parseReferences } from '../schema/reference-parser'
 import { getWorkContext } from '../schema/work-scope-parser'
@@ -721,10 +721,103 @@ export async function syncServices(
   up: { services: string[]; restart?: string[] },
   changes: FileChanges
 ): Promise<void> {
+  // one service that fails does not hold back the others: they are all tried, and the failures
+  // are said together
+  const failed: string[] = []
   for (const service of Object.values(workTree.services)) {
-    if (up.services.includes(service.name)) {
-      await service.runtime.syncFiles?.({ ...changes, restart: (up.restart ?? []).includes(service.name) })
+    if (!up.services.includes(service.name)) {
+      continue
     }
+    try {
+      await service.runtime.syncFiles?.({ ...changes, restart: (up.restart ?? []).includes(service.name) })
+    } catch (e) {
+      failed.push(`${service.name}: ${getErrorMessage(e)}`)
+    }
+  }
+  if (failed.length > 0) {
+    throw new Error(`the changed files were not synced to ${failed.join('; ')}`)
+  }
+}
+
+// The line `sync <json>` the server writes for a batch of changes: the folder the batch is
+// staged in (`staging`), which the batch folder must be inside to be removed after it
+export const syncLine = z
+  .object({
+    staging: z.string(),
+    changes: z
+      .object({
+        dir: z.string(),
+        written: z.array(z.string()),
+        deleted: z.array(z.string()),
+        restart: z.boolean(),
+      })
+      .strict(),
+  })
+  .strict()
+
+// Whether `path` is a folder inside `root`, not `root` itself
+export function isInside(root: string, path: string): boolean {
+  const rel = relative(resolve(root), resolve(path))
+  return rel !== '' && rel.split(sep)[0] !== '..' && !isAbsolute(rel)
+}
+
+/**
+ * Applies one batch of changes to the services that are up (`sync`). The batch folder goes
+ * afterwards, whatever came of it, but only when it is inside the staging folder. A line that
+ * does not parse is logged and nothing else is done.
+ */
+export async function applyChanges(
+  request: string,
+  sync: ((changes: FileChanges) => Promise<void>) | undefined,
+  log: (text: string) => void
+): Promise<void> {
+  let json: unknown
+  try {
+    json = JSON.parse(request)
+  } catch {
+    json = undefined
+  }
+  const parsed = syncLine.safeParse(json)
+  if (!parsed.success) {
+    log('the changed files of the sandbox could not be read')
+    return
+  }
+  const { staging, changes } = parsed.data
+  const batch = dirname(changes.dir)
+  try {
+    if (!sync) {
+      log('no service of the run is up to take the changed files of the sandbox')
+      return
+    }
+    await sync(changes)
+  } catch (e) {
+    log(`the changed files of the sandbox could not be synced: ${getErrorMessage(e)}`)
+  } finally {
+    if (isInside(staging, batch)) {
+      await rm(batch, { recursive: true, force: true }).catch((e) =>
+        log(`${batch} could not be removed: ${getErrorMessage(e)}`)
+      )
+    } else {
+      log(`${batch} is not in the staging folder of the run, it is left where it is`)
+    }
+  }
+}
+
+/**
+ * The batches of changes of a run, applied one after another in the order they came. A batch
+ * that fails does not stop the ones after it.
+ */
+export class ChangeQueue {
+  private last: Promise<void> = Promise.resolve()
+
+  constructor(
+    private readonly apply: (request: string) => Promise<void>,
+    private readonly fail: (e: unknown) => void
+  ) {}
+
+  push(request: string): Promise<void> {
+    this.last = this.last.then(() => this.apply(request)).catch((e) => this.fail(e))
+    return this.last
   }
 }
 
@@ -802,30 +895,12 @@ export async function workerMain(
   let sync: ((changes: FileChanges) => Promise<void>) | undefined
   const logLine = (text: string) =>
     say({ kind: 'event', event: { type: 'log', task: 'hammerkit', stream: 'stderr', text } })
-  const applyChanges = async (request: string): Promise<void> => {
-    let changes: FileChanges
-    try {
-      changes = JSON.parse(request) as FileChanges
-    } catch {
-      logLine('the changed files of the sandbox could not be read')
-      return
-    }
-    try {
-      if (sync) {
-        await sync(changes)
-      } else {
-        logLine('no service of the run is up to take the changed files of the sandbox')
-      }
-    } catch (e) {
-      logLine(`the changed files of the sandbox could not be synced: ${getErrorMessage(e)}`)
-    } finally {
-      // the server staged them in a folder of its own, which goes with the batch
-      await rm(dirname(changes.dir), { recursive: true, force: true }).catch(() => undefined)
-    }
-  }
-  let syncing: Promise<void> = Promise.resolve()
+  const batches = new ChangeQueue(
+    (request) => applyChanges(request, sync, logLine),
+    (e) => logLine(`the changed files of the sandbox could not be synced: ${getErrorMessage(e)}`)
+  )
   const reader = readInput(stdin, stop, (request) => {
-    syncing = syncing.then(() => applyChanges(request))
+    void batches.push(request)
   })
   let input: WorkerInput
   try {

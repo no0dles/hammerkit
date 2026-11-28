@@ -90,6 +90,10 @@ export interface SandboxRunOptions {
   // a service run on a cluster is told before its copy of the files is taken, so the changes
   // of the sandbox from then on reach its services (SandboxSync)
   started?: (run: Run) => Promise<void>
+  // a service run on a cluster is told when its execution ended, so what was kept for it goes
+  ended?: (run: Run) => Promise<void>
+  // the folder of the server the changes of the sandbox are staged in, one folder per run
+  staging?: string
 }
 
 /**
@@ -212,10 +216,12 @@ export class HostExecutor implements RunExecutor {
    */
   syncChildFiles(runId: string, changes: FileChanges): boolean {
     const child = this.children.get(runId)
-    if (!child?.stdin) {
+    const staging = this.options.sandboxes?.staging
+    if (!child?.stdin || !staging) {
       return false
     }
-    child.stdin.write(`sync ${JSON.stringify(changes)}\n`)
+    // the worker removes the batch folder only inside the staging folder of the run it is in
+    child.stdin.write(`sync ${JSON.stringify({ staging: join(staging, runId), changes })}\n`)
     return true
   }
 
@@ -513,6 +519,9 @@ export class HostExecutor implements RunExecutor {
     } finally {
       context.signal.removeEventListener('abort', abort)
       attachment?.release?.()
+      if (run.up && this.options.placement) {
+        await sandboxes?.ended?.(run)
+      }
       await this.removeRunDirectory(run, root, context)
       this.directories.delete(root)
       if (source.type === 'sandbox') {
