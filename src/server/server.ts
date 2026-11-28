@@ -46,6 +46,7 @@ import { handleProposals } from './proposals-api'
 import { ProposalRegistry } from './proposals'
 import { SourceStore } from './sources'
 import { handleSources } from './sources-api'
+import { SandboxFollow } from './sandbox-follow'
 import { Sandbox, SandboxError, SandboxRegistry } from './sandboxes'
 import { HostSandboxStorage } from './sandbox-storage'
 import { KubernetesSandboxStorage } from './kubernetes-sandbox-storage'
@@ -735,12 +736,6 @@ async function startRun(
       })
       return
     }
-  }
-  if (request.services.length > 0 && request.source.type === 'sandbox' && config.backend.type === 'kubernetes') {
-    send(res, 400, {
-      error: 'on a cluster a service run starts from a branch, push the sandbox and start it from there',
-    })
-    return
   }
   const sandbox = request.source.type === 'sandbox' ? sandboxes.registry.get(principal, request.source.id) : undefined
   if (request.source.type === 'sandbox') {
@@ -1493,6 +1488,16 @@ export async function startServer(
     holder: (id) => registry.holder(id),
     stop: (id) => registry.stopSandbox(id, 'the sandbox was deleted'),
   })
+  // A service run from a sandbox follows the files of the sandbox: a burst of edits or runs that
+  // wrote moves each of its runs once, to the files the sandbox has when the burst is over
+  const follower = new SandboxFollow({
+    follow: async (id) => {
+      const state = await sandboxes.registry.state(id)
+      registry.follow(id, { commit: state.commit, tree: state.tree })
+    },
+    log: (line) => log(`follow ${line}`),
+  })
+  sandboxes.registry.onChange((id) => follower.changed(id))
   const listener = (req: IncomingMessage, res: ServerResponse) => {
     handle(api, verifier, req, res).catch((e) => {
       if (e instanceof HttpError) {
@@ -1599,6 +1604,7 @@ export async function startServer(
       clearInterval(sweeping)
       clearInterval(sweepingArtifacts)
       proposals.close()
+      follower.close()
       await registry.close()
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()))

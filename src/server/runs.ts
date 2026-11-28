@@ -198,9 +198,10 @@ export interface RunMove {
 }
 
 // Where a service run moves to: another commit of the repository it runs from, read from
-// the same published build file, and what its tasks and services do there
+// the same published build file, and what its tasks and services do there. A service run from
+// a sandbox moves to the files its sandbox has now (RunRegistry.follow), which have a tree.
 export interface RunMoveChange {
-  source: Extract<RunSource, { type: 'ref' }>
+  source: Extract<RunSource, { type: 'ref' }> | Extract<RunSource, { type: 'sandbox' }>
   plan?: Record<string, TaskPlan>
   // how long it stays from now, if that is later than its end (ms)
   ttl?: number
@@ -561,6 +562,11 @@ function servicePlaces(runs: Run[], asleep = false): Run[] {
 
 function onSandbox(run: Run, sandbox: string): boolean {
   return run.source.type === 'sandbox' && run.source.id === sandbox
+}
+
+// What a move names as its ref: the branch of a ref, the sandbox of files that followed it
+function moveRef(source: RunMoveChange['source']): string {
+  return source.type === 'ref' ? source.ref : `sandbox ${source.id}`
 }
 
 // How long a server that stops waits for the executions it detaches: a pod gets 30s by
@@ -2014,10 +2020,47 @@ export class RunRegistry {
         entry.run.up.ttl = Math.max(entry.run.up.ttl, change.ttl)
       }
     }
+    return this.moveEntry(entry, change)
+  }
+
+  /**
+   * Follows the files of a sandbox: each service run from it that is not over moves to the tree
+   * the sandbox has now, as a move to a commit does (see move). Its services stay up while the
+   * new ones start beside them, and the runs of other sandboxes and the runs from branches stay
+   * as they are. Only where the executor moves a run beside itself (RunExecutor.movesBeside): a
+   * service run on a host works in the sandbox's own files, which are live already. Returns the
+   * runs that moved.
+   */
+  follow(sandbox: string, state: { commit: string; tree: string }): Run[] {
+    if (this.closed) {
+      return []
+    }
+    const moved: Run[] = []
+    for (const entry of [...this.entries.values()]) {
+      const { run } = entry
+      if (
+        !run.up ||
+        !onSandbox(run, sandbox) ||
+        run.source.type !== 'sandbox' ||
+        run.source.tree === state.tree ||
+        isFinal(run.state) ||
+        run.state === 'awaiting-approval' ||
+        !this.options.executor.movesBeside?.(this.copy(run))
+      ) {
+        continue
+      }
+      moved.push(this.moveEntry(entry, { source: { ...run.source, commit: state.commit, tree: state.tree } }))
+    }
+    return moved
+  }
+
+  // Moves a run of the caller to the change: at once when it does not execute, else once it is up
+  private moveEntry(entry: Entry, change: RunMoveChange): Run {
+    const state = entry.run.state
     if (state === 'queued' && entry.landing && !entry.landing.recorded) {
       // it starts again at the commit of a move: at this one instead
       entry.landing.change = change
-      entry.run.moving = { commit: change.source.commit, ref: change.source.ref, since: this.timestamp() }
+      entry.run.moving = { commit: change.source.commit, ref: moveRef(change.source), since: this.timestamp() }
       return this.copy(entry.run)
     }
     if (state === 'queued' || state === 'asleep') {
@@ -2037,7 +2080,7 @@ export class RunRegistry {
     }
     // running or up: once it is up, beside its services
     entry.pendingMove = change
-    entry.run.moving = { commit: change.source.commit, ref: change.source.ref, since: this.timestamp() }
+    entry.run.moving = { commit: change.source.commit, ref: moveRef(change.source), since: this.timestamp() }
     // one that executes goes, the newer commit is what is wanted
     entry.mover?.abort.abort()
     if (state === 'up') {
@@ -2052,7 +2095,7 @@ export class RunRegistry {
   private moveTo(entry: Entry, change: RunMoveChange, error?: string): void {
     const move: RunMove = {
       commit: change.source.commit,
-      ref: change.source.ref,
+      ref: moveRef(change.source),
       at: this.timestamp(),
       ...(error ? { error } : {}),
     }
@@ -2098,7 +2141,7 @@ export class RunRegistry {
       return
     }
     entry.pendingMove = undefined
-    entry.run.moving = { commit: change.source.commit, ref: change.source.ref, since: this.timestamp() }
+    entry.run.moving = { commit: change.source.commit, ref: moveRef(change.source), since: this.timestamp() }
     this.record(entry, {
       type: 'log',
       task: 'hammerkit',
@@ -2240,7 +2283,7 @@ export class RunRegistry {
       from: this.landingFrom(entry),
       recorded: false,
     }
-    entry.run.moving = { commit: restart.source.commit, ref: restart.source.ref, since: this.timestamp() }
+    entry.run.moving = { commit: restart.source.commit, ref: moveRef(restart.source), since: this.timestamp() }
     this.requeue(entry)
   }
 

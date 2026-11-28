@@ -95,8 +95,8 @@ export const SERVICE_TOOLS: ServiceTool[] = [
       'Start services of the published build file on the hammerkit server, with the files of the sandbox (or of ' +
       'a branch), and keep them up for a person to look at: each endpoint (service:port) gets an address of its ' +
       'own behind the sign-in of the server. Answers once they are up, with the addresses and until when they ' +
-      'stay. A second start with the same name replaces the first, so its addresses stay the same. A server on ' +
-      'Kubernetes starts services from a branch only: push the sandbox and pass branch.',
+      'stay. A second start with the same name replaces the first, so its addresses stay the same. Services from ' +
+      'the sandbox follow its edits: the server moves them to the files the sandbox has a few seconds after an edit.',
     parameters: {
       services: { type: 'string[]', description: 'The services to start, as the build file names them' },
       endpoints: { type: 'string[]', description: 'The ports to publish, as service:port, such as web:8080' },

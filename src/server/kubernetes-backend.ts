@@ -464,10 +464,8 @@ export class KubernetesExecutor implements RunExecutor {
 
   private async executeOn(run: Run, context: RunContext): Promise<void> {
     if (run.up) {
-      if (run.source.type === 'sandbox') {
-        throw new Error('on a cluster a service run starts from a branch, push the sandbox and start it from there')
-      }
-      // in a namespace of its own, apart from the caller's runs and their claims
+      // in a namespace of its own, apart from the caller's runs and their claims, from a branch
+      // or from the files of a sandbox (copied, see HostExecutor.execute)
       return this.host.execute(run, context)
     }
     // it executes: its objects are kept from a tidy as those of any run that executes

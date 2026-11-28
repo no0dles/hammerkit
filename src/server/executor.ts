@@ -332,12 +332,17 @@ export class HostExecutor implements RunExecutor {
       // does a run that was approved: what was approved is those files, and the sandbox has
       // more (its ignored files, node_modules, outputs), which its owner and their runs write
       // while the run waits and runs.
-      const copied = source.type === 'sandbox' && (source.check || (run.approvals?.length ?? 0) > 0)
+      // A service run from a sandbox on a cluster gets a copy of the files too: its pods mount no
+      // claim of the sandbox, and the files of later edits reach it by a move (RunRegistry.follow)
+      const approved = (run.approvals?.length ?? 0) > 0
+      const onCluster = !!run.up && !!this.options.placement
+      const copied = source.type === 'sandbox' && (source.check || approved || onCluster)
       // (`source.type` again: TypeScript narrows `source` by it, not by `copied`)
       if (source.type === 'sandbox' && copied) {
         const { registry, network } = sandboxes as SandboxRunOptions
-        const what = source.check ? 'the check' : 'the approved run'
-        if (!source.check) {
+        const kind = source.check ? 'check' : approved ? 'approved run' : 'service run'
+        const what = `the ${kind}`
+        if (!source.check && approved) {
           // what was approved is what runs: the files may have changed since, by a run
           // before this one on the sandbox (the copy checks it again, under the sandbox's lock)
           const state = await registry.state(source.id, abortCtrl.signal)
@@ -364,9 +369,7 @@ export class HostExecutor implements RunExecutor {
           type: 'log',
           task: 'hammerkit',
           stream: 'stdout',
-          text: `${source.check ? 'check' : 'approved run'} of sandbox ${source.id} of ${source.repo}: files ${
-            source.tree
-          }, fetched at ${source.commit}`,
+          text: `${kind} of sandbox ${source.id} of ${source.repo}: files ${source.tree}, fetched at ${source.commit}`,
         })
         // the tasks see the published build files in place of the sandbox's own
         await this.writeBundle(work, bundle.files)

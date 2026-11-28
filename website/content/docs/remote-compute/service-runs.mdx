@@ -471,14 +471,19 @@ for one. Before the namespace goes, the server writes into the log of a failed r
 cluster said: the pods that were not as they should be, and the warning events of the
 namespace.
 
-On a cluster a service run starts from a branch, not from a sandbox, whose claim is in the
-caller's namespace: push the sandbox to a branch and start that.
+On a cluster a service run from a sandbox starts from a copy of its files, as they are when it
+starts. No claim of the sandbox is mounted into its pods. After each edit of the sandbox, or
+run that wrote to it, the server moves the run to the files the sandbox has then, a few seconds
+later: a burst of edits makes one move. The services stay up while the new ones start beside
+them, as they do for a move to a new commit.
 
 ## Not covered yet
 
 - The app's own sign-in at a provider that wants its redirect URIs registered, see
   [What the app gets](#what-the-app-gets).
-- A service run from a sandbox on Kubernetes.
+- Services that are not `continuous` keep the files they started with, and a `restart` list
+  that restarts them after an edit: not built yet. A move from a sandbox starts every service
+  with the new files, as a move to a new commit does.
 - Services that answer during a restart of the server: on Kubernetes their pods keep running,
   but the endpoints are reached through the server, and answer again once the run resumed.
 - A run that follows its branch on its own: a move happens on `remote up`, a wake starts the

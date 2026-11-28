@@ -825,6 +825,59 @@ describe('RunRegistry service runs', () => {
     }
   })
 
+  describe('a service run from a sandbox', () => {
+    const fromSandbox = (sandbox: string, name: string) => ({
+      ...spec(name),
+      source: {
+        type: 'sandbox' as const,
+        id: sandbox,
+        repo: 'github.com/corp/shop',
+        commit: 'c'.repeat(40),
+        tree: 't1',
+      },
+    })
+
+    it('moves to the files its sandbox has after an edit, and keeps its services up while it does', async () => {
+      const { executor, started } = keeping(false, true)
+      const registry = new RunRegistry({ executor })
+      const run = registry.submit(alice, fromSandbox('sbx_1', 'preview'))
+      await tick()
+      started[0].up([target(4100)])
+      const moved = registry.follow('sbx_1', { commit: 'd'.repeat(40), tree: 't2' })
+      expect(moved.map((candidate) => candidate.id)).toEqual([run.id])
+      await tick()
+      expect(started).toHaveLength(2)
+      expect(started[1].run).toMatchObject({ id: run.id, source: { type: 'sandbox', tree: 't2' } })
+      // until the new ones are up, the old ones answer
+      expect(registry.endpoint('preview-80-abcdef')?.target).toEqual(target(4100))
+      started[1].up([target(4200)])
+      expect(registry.get(alice, run.id)).toMatchObject({ state: 'up', source: { tree: 't2' } })
+    })
+
+    it('moves nothing when the files did not change, nor the runs of other sandboxes', async () => {
+      const { executor, started } = keeping(false, true)
+      const registry = new RunRegistry({ executor })
+      const run = registry.submit(alice, fromSandbox('sbx_1', 'preview'))
+      await tick()
+      started[0].up([target(4100)])
+      expect(registry.follow('sbx_1', { commit: 'c'.repeat(40), tree: 't1' })).toEqual([])
+      expect(registry.follow('sbx_2', { commit: 'd'.repeat(40), tree: 't2' })).toEqual([])
+      expect(registry.get(alice, run.id)?.moves).toBeUndefined()
+      expect(started).toHaveLength(1)
+    })
+
+    it('ends with its sandbox when the sandbox is stopped', async () => {
+      const { executor, started } = services()
+      const registry = new RunRegistry({ executor })
+      const run = registry.submit(alice, fromSandbox('sbx_1', 'preview'))
+      await tick()
+      started[0].up([target(4100)])
+      await registry.stopSandbox('sbx_1', 'the sandbox was deleted')
+      expect(started[0].signal.aborted).toBe(true)
+      expect(registry.get(alice, run.id)?.state).not.toBe('up')
+    })
+  })
+
   describe('a move to another commit', () => {
     const at = (commit: string) => ({
       source: { type: 'ref' as const, repo: 'github.com/corp/shop', ref: 'feature', commit: commit.repeat(40) },

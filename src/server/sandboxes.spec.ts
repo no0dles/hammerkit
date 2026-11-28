@@ -583,6 +583,17 @@ describe('SandboxRegistry', () => {
     expect(registryWith({ bytes: sandbox.bytes }).overLimit(alice)).toBeUndefined()
   })
 
+  it('tells the listeners of a change after an edit and after a run wrote to the files', async () => {
+    const sandboxes = registryWith()
+    const sandbox = await sandboxes.create(alice, REPO, 'main')
+    const changed: string[] = []
+    sandboxes.onChange((id) => changed.push(id))
+    await sandboxes.edit(alice, sandbox.id, [{ op: 'write', path: 'notes/new.txt', content: 'hi' }])
+    expect(changed).toEqual([sandbox.id])
+    await sandboxes.measure(sandbox.id)
+    expect(changed).toEqual([sandbox.id, sandbox.id])
+  })
+
   it('keeps edits within the server total, and counts what they free', async () => {
     const sandbox = await registryWith().create(alice, REPO, 'main')
     const full = registryWith({ total: sandbox.bytes + 10 })

@@ -102,6 +102,8 @@ export class SandboxRegistry {
   // the measures of runs that are over, which a run's result does not wait for
   private readonly measuring = new Map<string, Promise<void>>()
   private readonly locks = new Map<string, Promise<unknown>>()
+  // what hears of the files of a sandbox changing: an edit, or a run that wrote to them
+  private readonly listeners = new Set<(id: string) => void>()
   private readonly now: () => number
   private runs: SandboxRuns = { holder: () => undefined, stop: async () => undefined }
 
@@ -112,6 +114,18 @@ export class SandboxRegistry {
   // The runs are made after the executor, which needs the sandboxes.
   useRuns(runs: SandboxRuns): void {
     this.runs = runs
+  }
+
+  // Calls `listener` with the id of a sandbox whose files may have changed: after each edit,
+  // and after each run that wrote to them (measure). It may come when nothing changed.
+  onChange(listener: (id: string) => void): void {
+    this.listeners.add(listener)
+  }
+
+  private changed(id: string): void {
+    for (const listener of this.listeners) {
+      listener(id)
+    }
   }
 
   get limits(): SandboxLimits {
@@ -559,6 +573,7 @@ export class SandboxRegistry {
       sandbox.bytes = Math.max(0, sandbox.bytes + plan.bytes)
       sandbox.lastUsedAt = this.timestamp()
       await this.save(sandbox)
+      this.changed(id)
       return plan.files
     })
   }
@@ -596,6 +611,7 @@ export class SandboxRegistry {
       }
       sandbox.bytes = await this.options.storage.usage(keyOf(sandbox))
       await this.save(sandbox)
+      this.changed(id)
     })
     const settled = measure.catch(() => undefined)
     this.measuring.set(id, settled)
