@@ -103,10 +103,13 @@ commit and nothing before it.
 A sandbox stays until it is deleted. Nothing expires and nothing is removed on its own,
 `lastUsedAt` says when a run or a fetch last used it.
 
-`fetch` moves a sandbox only while nothing changed its files (files that `.gitignore` leaves
-out, such as `node_modules`, are not changes and stay) and no run holds it, else it is
-`409`. While the caller's sandboxes take their limit of bytes, a fetch is `413`, and while
-all sandboxes take the server's total it is `507`. The creates and fetches of one caller
+`fetch` moves a sandbox only while nothing changed its files and no run holds it, else it is
+`409`. Files that `.gitignore` leaves out, such as `node_modules`, are not changes and stay,
+unless the ref has a file at the same path, or above or below it: then the fetch is `409` as well, and
+names the file.
+While the caller's sandboxes take their limit of bytes, a fetch is `413`, and while all sandboxes
+take the server's total it is `507`. A fetch or a write whose answer is lost is not sent again:
+the caller checks with a `GET` or sends it again itself. The creates and fetches of one caller
 run one at a time, so each sees what the one before it added. A fetch that takes the caller over
 their limit is kept and measured: their next create, edit that adds bytes, or run on a
 sandbox is refused until they delete one.
@@ -116,7 +119,7 @@ sandbox is refused until they delete one.
 | `400`  | The body is malformed, the repository is not `host/path`, the server can not read it, or `ref` is not a branch of it (a tag or a commit).                        |
 | `403`  | No entry in the `sandboxes` of the caller's entitlements covers the repository, or none of its branch patterns covers the branch. `scope=all` without `observe`. |
 | `404`  | The sandbox does not exist or is somebody else's. With `observe`, only a fetch or a delete of somebody else's.                                                   |
-| `409`  | A fetch of a sandbox with changes, or one a run holds.                                                                                                           |
+| `409`  | A fetch of a sandbox with changes, one a run holds, or one whose ignored file the ref has at the same path, or above or below it.                                |
 | `413`  | The caller is at their limit of sandboxes or bytes.                                                                                                              |
 | `502`  | The server could not reach the repository.                                                                                                                       |
 | `507`  | All sandboxes together take what the server allows.                                                                                                              |

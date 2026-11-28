@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { createServer, IncomingMessage, ServerResponse } from 'http'
 import { AddressInfo } from 'net'
@@ -22,7 +23,7 @@ import {
 } from './sandbox-client'
 import { Reconnecting, showUrl } from './reconnect'
 import { RETRY_HEADER } from '../server/http'
-import { getHarnessEnvironment } from './connect'
+import { getHarnessEnvironment, reuseSandbox } from './connect'
 import { getTokenSource } from '../remote/token-source'
 
 describe('sandbox paths', () => {
@@ -118,6 +119,60 @@ async function withRestart(
     server.closeAllConnections()
     await new Promise((resolve) => server.close(resolve))
   }
+}
+
+// a proxy to the server at `url`: the first request `lost` picks is answered by the server, which
+// takes it, and `onLost` runs before the connection breaks, so the client never hears the answer.
+// fn gets the proxy's address and every request it was sent, as `METHOD path`.
+async function withLostAnswer(
+  url: string,
+  lost: (req: IncomingMessage) => boolean,
+  onLost: () => Promise<void>,
+  fn: (proxy: string, sent: string[]) => Promise<void>
+): Promise<void> {
+  const sent: string[] = []
+  let dropped = false
+  await withHttp(
+    (req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (chunk) => chunks.push(chunk))
+      req.on('end', async () => {
+        try {
+          sent.push(`${req.method} ${req.url}`)
+          const body = Buffer.concat(chunks)
+          const contentType = req.headers['content-type'] ?? 'application/json'
+          const answer = await fetch(`${url}${req.url}`, {
+            method: req.method,
+            headers: { authorization: req.headers.authorization ?? '', 'content-type': contentType },
+            body: body.length > 0 ? body : undefined,
+          })
+          if (!dropped && lost(req)) {
+            dropped = true
+            await onLost()
+            res.socket?.destroy()
+            return
+          }
+          res
+            .writeHead(answer.status, { 'content-type': 'application/json' })
+            .end(Buffer.from(await answer.arrayBuffer()))
+        } catch (e) {
+          // a proxy that fails answers 500, so the request fails the test instead of hanging it
+          res.writeHead(500).end(String(e))
+        }
+      })
+    },
+    (proxy) => fn(proxy, sent)
+  )
+}
+
+// a branch of the repository of a test server, one commit from its main that changes input.txt
+function branchFrom(repository: string, branch: string, content: string): void {
+  const git = (...args: string[]) =>
+    execFileSync('git', ['-C', repository, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args])
+  git('checkout', '--quiet', '-b', branch)
+  writeFileSync(join(repository, 'input.txt'), content)
+  git('commit', '--quiet', '-am', branch)
+  git('checkout', '--quiet', 'main')
 }
 
 const QUICK = { windowMs: 5_000, firstDelayMs: 20, maxDelayMs: 100 }
@@ -299,14 +354,24 @@ describe('reconnecting to a server that restarts', () => {
   it('asks for a new token within the window of the call, not on top of it', async () => {
     let asked = 0
     let renewed = 0
+    let renewedAt = 0
     const started = Date.now()
     await withHttp(
-      (req, res) => (Date.now() - started > 300 && ++asked === 1 ? json(res, 401, {}) : res.writeHead(503).end()),
+      // away for two tries, then refuses the token of the third: the tries are counted, not timed,
+      // so a slow runner that spends its window on the way gets the same answers in the same order
+      (req, res) => (++asked === 3 ? json(res, 401, {}) : res.writeHead(503).end()),
       async (url) => {
-        const connection = quick(url, { reconnect: { ...QUICK, windowMs: 400 }, renew: async () => void renewed++ })
-        await expect(SandboxClient.get(connection, 'sbx_1')).rejects.toThrow(`${url} did not come back within 400ms`)
+        const connection = quick(url, {
+          reconnect: { ...QUICK, windowMs: 1_000 },
+          renew: async () => {
+            renewedAt = Date.now() - started
+            renewed++
+          },
+        })
+        await expect(SandboxClient.get(connection, 'sbx_1')).rejects.toThrow(`${url} did not come back within 1s`)
         expect(renewed).toBe(1)
-        expect(Date.now() - started).toBeLessThan(600)
+        expect(renewedAt).toBeLessThan(1_000)
+        expect(Date.now() - started).toBeLessThan(1_500)
       }
     )
   })
@@ -848,6 +913,71 @@ describe('sandbox client', () => {
       ])
       expect(await client.diff('diff')).toContain('+export const answer = 42')
       await expect(client.read('../outside')).rejects.toThrow(/outside of the sandbox/)
+    })
+  })
+
+  it('keeps an edit made after a fetch whose answer was lost, when the agent sends the fetch again', async () => {
+    await withSandboxServer('harness-client-fetch-replay', async ({ url, connection, client, repository }) => {
+      branchFrom(repository, 'agent/next', 'from-next\n')
+      await withLostAnswer(
+        url,
+        (req) => req.url?.endsWith('/fetch') === true,
+        () => client.edit([{ op: 'write', path: 'notes.txt', content: 'mine\n' }]).then(() => undefined),
+        async (proxy, sent) => {
+          // the lost answer is an error, and the fetch is not sent again on its own
+          await expect(SandboxClient.fetch({ ...connection, url: proxy }, client.id, 'agent/next')).rejects.toThrow(
+            /unable to reach/
+          )
+          expect(sent.filter((line) => line.endsWith('/fetch'))).toHaveLength(1)
+          // the agent's own retry is refused over its edit, and the edit stays
+          await expect(
+            SandboxClient.fetch({ ...connection, url: proxy }, client.id, 'agent/next')
+          ).rejects.toMatchObject({
+            status: 409,
+          })
+          expect((await client.read('notes.txt')).content).toBe('     1\tmine')
+        }
+      )
+    })
+  })
+
+  it('stops at a lost answer to the fetch of a reused sandbox, and creates no other sandbox', async () => {
+    await withSandboxServer('harness-client-reuse-fetch', async ({ url, connection, client, repository }) => {
+      branchFrom(repository, 'agent/next', 'from-next\n')
+      // the sandbox is at the branch, so a start with the same repository and ref reuses it
+      await SandboxClient.fetch(connection, client.id, 'agent/next')
+      await withLostAnswer(
+        url,
+        (req) => req.url?.endsWith('/fetch') === true,
+        async () => undefined,
+        async (proxy, sent) => {
+          await expect(reuseSandbox({ ...connection, url: proxy }, SANDBOX_REPO, 'agent/next')).rejects.toThrow(
+            /unable to reach/
+          )
+          expect(sent.filter((line) => line.endsWith('/fetch'))).toHaveLength(1)
+          expect((await SandboxClient.list(connection)).map((sandbox) => sandbox.id)).toEqual([client.id])
+        }
+      )
+    })
+  })
+
+  it('does not write a file again over an edit made after a write whose answer was lost', async () => {
+    await withSandboxServer('harness-client-write-replay', async ({ url, connection, client }) => {
+      await withLostAnswer(
+        url,
+        (req) => req.method === 'PUT',
+        // the write went through: the agent edits what it wrote
+        () =>
+          client
+            .edit([{ op: 'replace', path: 'input.txt', old_string: 'first', new_string: 'agent' }])
+            .then(() => undefined),
+        async (proxy) => {
+          const sandbox = new SandboxClient({ ...connection, url: proxy }, client.sandbox, client.build)
+          // the lost answer is an error: the write is not sent again over the agent's edit
+          await expect(sandbox.writeRaw('input.txt', 'first\n')).rejects.toThrow(/unable to reach/)
+          expect((await client.readRaw('input.txt')).toString()).toBe('agent\n')
+        }
+      )
     })
   })
 

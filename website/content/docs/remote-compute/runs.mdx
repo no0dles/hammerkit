@@ -543,7 +543,9 @@ or the server itself answered `503` because it was shutting down, which it marks
 `hammerkit-retry: safe`. A `503` of a proxy in front of the server doesn't count, as the server may already
 have taken the call. So a run is never submitted twice, and a retry starts no second run. A call that gets no
 answer in time counts as lost: a read that takes over 10 seconds, or a write such as a publish upload that takes
-over 30, is sent again when repeating it is allowed, so a slow server can hold the command for up to 10 minutes.
+over 30, is sent again when repeating it is allowed, so a slow server can hold the command for up to 10
+minutes. A [sandbox](/docs/remote-compute/sandboxes) fetch or a write of a file is sent again only when the
+server certainly did not take it; otherwise the caller gets the error and decides what to do next.
 `status` does not wait for its capacity: that is best effort, and it is printed after the overview.
 
 A [service run](/docs/remote-compute/service-runs) that is up gives its place back: it counts
