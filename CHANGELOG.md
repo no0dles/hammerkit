@@ -1,3 +1,10 @@
+# [2.1.0-next.17](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.16...v2.1.0-next.17) (2026-11-28)
+
+
+### Features
+
+* **remote:** one-shot commands retry through a server restart ([#187](https://github.com/no0dles/hammerkit/issues/187)) ([0058139](https://github.com/no0dles/hammerkit/commit/005813987d5d4191dfc2daa6aadcaf33bf83eaf5))
+
 # [2.1.0-next.16](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.15...v2.1.0-next.16) (2026-11-22)
 
 
