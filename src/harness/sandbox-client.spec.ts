@@ -354,14 +354,24 @@ describe('reconnecting to a server that restarts', () => {
   it('asks for a new token within the window of the call, not on top of it', async () => {
     let asked = 0
     let renewed = 0
+    let renewedAt = 0
     const started = Date.now()
     await withHttp(
-      (req, res) => (Date.now() - started > 300 && ++asked === 1 ? json(res, 401, {}) : res.writeHead(503).end()),
+      // away for two tries, then refuses the token of the third: the tries are counted, not timed,
+      // so a slow runner that spends its window on the way gets the same answers in the same order
+      (req, res) => (++asked === 3 ? json(res, 401, {}) : res.writeHead(503).end()),
       async (url) => {
-        const connection = quick(url, { reconnect: { ...QUICK, windowMs: 400 }, renew: async () => void renewed++ })
-        await expect(SandboxClient.get(connection, 'sbx_1')).rejects.toThrow(`${url} did not come back within 400ms`)
+        const connection = quick(url, {
+          reconnect: { ...QUICK, windowMs: 1_000 },
+          renew: async () => {
+            renewedAt = Date.now() - started
+            renewed++
+          },
+        })
+        await expect(SandboxClient.get(connection, 'sbx_1')).rejects.toThrow(`${url} did not come back within 1s`)
         expect(renewed).toBe(1)
-        expect(Date.now() - started).toBeLessThan(600)
+        expect(renewedAt).toBeLessThan(1_000)
+        expect(Date.now() - started).toBeLessThan(1_500)
       }
     )
   })
