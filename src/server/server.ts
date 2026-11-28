@@ -47,6 +47,7 @@ import { ProposalRegistry } from './proposals'
 import { SourceStore } from './sources'
 import { handleSources } from './sources-api'
 import { SandboxFollow } from './sandbox-follow'
+import { SandboxSync } from './sandbox-sync'
 import { Sandbox, SandboxError, SandboxRegistry } from './sandboxes'
 import { HostSandboxStorage } from './sandbox-storage'
 import { KubernetesSandboxStorage } from './kubernetes-sandbox-storage'
@@ -899,6 +900,7 @@ async function startRun(
             getEndpointHosts(serviceName, principal, request.endpoints),
             endpointUrl
           ),
+          ...(request.restart?.length ? { restart: request.restart } : {}),
         }
       : undefined
   // a run that may sleep keeps what its owner is entitled by, for the check of a wake
@@ -1352,6 +1354,15 @@ export async function startServer(
   }
   // a local task of a host runs as the user of this server: what it can write is never served
   const localTasksOnHost = config.backend.type === 'host' && config.runtimes.includes('local')
+  // a service run from a sandbox on a cluster gets the changed files of the sandbox into its
+  // services, batched (SandboxFollow), as the changes that differ from the commit
+  const sandboxSync: SandboxSync = new SandboxSync({
+    files: (owner, id) => sandboxes.registry.files(owner, id),
+    upOn: (id) => registry.upOn(id),
+    send: (run, changes) => registry.syncFiles(run, changes),
+    staging: (run) => join(storage, 'sandboxes', 'sync', run),
+    log,
+  })
   const executorOptions = {
     definitions,
     planning,
@@ -1359,7 +1370,11 @@ export async function startServer(
     directory: join(storage, 'runs'),
     cache: join(storage, 'cache'),
     worker: options.worker,
-    sandboxes: { ...sandboxes, network: config.sandboxes.network },
+    sandboxes: {
+      ...sandboxes,
+      network: config.sandboxes.network,
+      started: async (run: Run): Promise<void> => sandboxSync.started(run),
+    },
     localTasksOnHost,
     ...(config.backend.type === 'host' && config.backend.capabilities
       ? { capabilityRuntime: config.backend.capabilities.runtime }
@@ -1489,12 +1504,9 @@ export async function startServer(
     stop: (id) => registry.stopSandbox(id, 'the sandbox was deleted'),
   })
   // A service run from a sandbox follows the files of the sandbox: a burst of edits or runs that
-  // wrote moves each of its runs once, to the files the sandbox has when the burst is over
+  // wrote is synced once, when the sandbox has been quiet for a moment (SandboxFollow)
   const follower = new SandboxFollow({
-    follow: async (id) => {
-      const state = await sandboxes.registry.state(id)
-      registry.follow(id, { commit: state.commit, tree: state.tree })
-    },
+    follow: (id) => sandboxSync.follow(id),
     log: (line) => log(`follow ${line}`),
   })
   sandboxes.registry.onChange((id) => follower.changed(id))

@@ -3,6 +3,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { EndpointTarget, QuotaError, Run, RunError, RunExecutor, RunRegistry, ServiceRunSpec } from './runs'
 import { FileRunStore } from './run-store'
+import type { FileChanges } from '../runtime/runtime'
 
 const alice = { iss: 'https://idp.corp', sub: 'alice' }
 const bob = { iss: 'https://idp.corp', sub: 'bob' }
@@ -837,33 +838,45 @@ describe('RunRegistry service runs', () => {
       },
     })
 
-    it('moves to the files its sandbox has after an edit, and keeps its services up while it does', async () => {
-      const { executor, started } = keeping(false, true)
+    it('lists the runs that are up on a sandbox, and hands them changed files without a move', async () => {
+      const synced: string[] = []
+      const base = keeping(false, true)
+      const executor = {
+        ...base.executor,
+        syncFiles: (run: Run, changes: FileChanges) => {
+          synced.push(`${run.id} ${changes.dir} ${changes.written.join(',')}`)
+          return true
+        },
+      }
       const registry = new RunRegistry({ executor })
       const run = registry.submit(alice, fromSandbox('sbx_1', 'preview'))
       await tick()
-      started[0].up([target(4100)])
-      const moved = registry.follow('sbx_1', { commit: 'd'.repeat(40), tree: 't2' })
-      expect(moved.map((candidate) => candidate.id)).toEqual([run.id])
-      await tick()
-      expect(started).toHaveLength(2)
-      expect(started[1].run).toMatchObject({ id: run.id, source: { type: 'sandbox', tree: 't2' } })
-      // until the new ones are up, the old ones answer
-      expect(registry.endpoint('preview-80-abcdef')?.target).toEqual(target(4100))
-      started[1].up([target(4200)])
-      expect(registry.get(alice, run.id)).toMatchObject({ state: 'up', source: { tree: 't2' } })
+      // not yet: its services are not up, so they can not take the files
+      expect(registry.upOn('sbx_1')).toEqual([])
+      base.started[0].up([target(4100)])
+      expect(registry.upOn('sbx_1').map((candidate) => candidate.id)).toEqual([run.id])
+      expect(registry.upOn('sbx_2')).toEqual([])
+      expect(registry.syncFiles(run.id, { dir: '/s/1/files', written: ['a.ts'], deleted: [], restart: false })).toBe(
+        true
+      )
+      expect(synced).toEqual([`${run.id} /s/1/files a.ts`])
+      // no move: the run stays at its tree, and its services are the same
+      expect(registry.get(alice, run.id)).toMatchObject({ state: 'up', source: { tree: 't1' } })
+      expect(registry.get(alice, run.id)?.moves).toBeUndefined()
+      expect(base.started).toHaveLength(1)
+      expect(registry.syncFiles('run_unknown', { dir: '/s', written: [], deleted: [], restart: false })).toBe(false)
     })
 
-    it('moves nothing when the files did not change, nor the runs of other sandboxes', async () => {
+    it('takes the restart list with its services, and keeps it as they were named', async () => {
       const { executor, started } = keeping(false, true)
       const registry = new RunRegistry({ executor })
-      const run = registry.submit(alice, fromSandbox('sbx_1', 'preview'))
+      const run = registry.submit(alice, {
+        ...fromSandbox('sbx_1', 'preview'),
+        up: { ...up('preview'), restart: ['web'] },
+      })
       await tick()
       started[0].up([target(4100)])
-      expect(registry.follow('sbx_1', { commit: 'c'.repeat(40), tree: 't1' })).toEqual([])
-      expect(registry.follow('sbx_2', { commit: 'd'.repeat(40), tree: 't2' })).toEqual([])
-      expect(registry.get(alice, run.id)?.moves).toBeUndefined()
-      expect(started).toHaveLength(1)
+      expect(registry.get(alice, run.id)?.up?.restart).toEqual(['web'])
     })
 
     it('ends with its sandbox when the sandbox is stopped', async () => {

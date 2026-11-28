@@ -1,5 +1,5 @@
 import { AbortError } from '../executer/abort'
-import { ArchiveOptions, ArchiveWritten, ExecuteOptions, WorkRuntime } from '../runtime/runtime'
+import { ArchiveOptions, ArchiveWritten, ExecuteOptions, FileChanges, WorkRuntime } from '../runtime/runtime'
 import { ContainerWorkService, KubernetesWorkService } from './work-service'
 import { ServiceState } from '../executer/scheduler/service-state'
 import { TaskState } from '../executer/scheduler/task-state'
@@ -35,12 +35,14 @@ import {
 import { NETWORK_GATE_CONTAINER } from '../kubernetes/network-gate'
 import { awaitJobCompletion, deleteJob, deleteJobAndWait, stopJob } from '../kubernetes/await-running-state'
 import {
+  getItemFilesDir,
   getKubernetesPersistence,
   getStateFilesDir,
   getVolumeName,
   getWorkspacePodSpec,
   isLiveService,
 } from '../kubernetes/volumes'
+import { getChangeTarget, restartPods, syncChangedFiles } from '../kubernetes/sync-changes'
 import { serviceRollouts } from '../kubernetes/service-rollouts'
 import { getItemLabels, getItemSelector, getResourceName } from '../kubernetes/resources'
 import { ensureHttpRoute, HTTP_ROUTE_API_VERSION, HTTP_ROUTE_KIND } from '../kubernetes/ensure-http-route'
@@ -949,6 +951,23 @@ export function kubernetesServiceRuntime(
         stateKey: deployment.metadata.labels?.['hammerkit.dev/state'] ?? '',
         remote: null,
       })
+    },
+    // The files of the sandbox changed while the service of a service run is up (FileChanges):
+    // synced into the folder its pod mounts, which the service sees, and its pods start again
+    // when it restarts. A service that keeps its files takes nothing.
+    async syncFiles(changes: FileChanges): Promise<void> {
+      const stateDir = kubernetes.server?.serviceRun ? getItemFilesDir(service, undefined) : undefined
+      const target = stateDir
+        ? getChangeTarget(isLiveService(service, kubernetes), changes.restart, stateDir)
+        : undefined
+      if (!target) {
+        return
+      }
+      const persistence = await getKubernetesPersistence(service, kubernetes)
+      await syncChangedFiles(instance, kubernetes, service, persistence, target.dir, changes)
+      if (target.rollout) {
+        await restartPods(instance, kubernetes, service)
+      }
     },
     async restore(environment: Environment, path: string): Promise<void> {
       await restoreKubernetesData(service, kubernetes, instance, environment, path)

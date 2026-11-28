@@ -182,6 +182,8 @@ export interface ServiceRunRequest {
   name?: string
   // start from this branch of the sandbox's repository instead of the sandbox
   branch?: string
+  // services that start again with the files of the sandbox after an edit of it
+  restart?: string[]
 }
 
 export interface TaskRun {
@@ -375,6 +377,7 @@ export class SandboxClient {
       ...(request.ttl ? { ttl: request.ttl } : {}),
       ...(request.sleepTtl ? { sleepTtl: request.sleepTtl } : {}),
       ...(request.name ? { name: request.name } : {}),
+      ...(request.restart?.length ? { restart: request.restart } : {}),
       source: request.branch
         ? { type: 'ref', repo: this.sandbox.repo, ref: request.branch }
         : { type: 'sandbox', id: this.id },

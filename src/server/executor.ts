@@ -13,6 +13,7 @@ import { RepoAccess } from './repo-access'
 import { CLOSE_TIMEOUT, isDetached, Run, RunContext, RunExecutor, RunPhaseName } from './runs'
 import { PlanContext, planRun, refuseArguments } from './run-plan'
 import { PlanPolicy } from './plan'
+import { FileChanges } from '../runtime/runtime'
 import { SandboxRegistry } from './sandboxes'
 import { SandboxAttachment, SandboxClaim } from './sandbox-storage'
 import { NetworkSchema } from '../schema/network-schema'
@@ -86,6 +87,9 @@ export interface SandboxRunOptions {
   policy: PlanPolicy
   // the most open network a task or service of such a run gets
   network: NetworkSchema
+  // a service run on a cluster is told before its copy of the files is taken, so the changes
+  // of the sandbox from then on reach its services (SandboxSync)
+  started?: (run: Run) => Promise<void>
 }
 
 /**
@@ -197,8 +201,23 @@ export async function removeServiceRunVolumes(
 export class HostExecutor implements RunExecutor {
   // the directories of the executions that run now
   private readonly directories = new Set<string>()
+  // the processes of the runs that run now, by run id, while they take input
+  private readonly children = new Map<string, ReturnType<typeof spawn>>()
 
   constructor(private readonly options: HostExecutorOptions) {}
+
+  /**
+   * Hands the changed files of a sandbox to the process of a service run that is up here, which
+   * syncs them into its services (see run-worker). False when no process of the run runs here.
+   */
+  syncChildFiles(runId: string, changes: FileChanges): boolean {
+    const child = this.children.get(runId)
+    if (!child?.stdin) {
+      return false
+    }
+    child.stdin.write(`sync ${JSON.stringify(changes)}\n`)
+    return true
+  }
 
   // the docker daemon the runs' services are on, as their processes reach it
   private docker(): Dockerode {
@@ -339,8 +358,12 @@ export class HostExecutor implements RunExecutor {
       const copied = source.type === 'sandbox' && (source.check || approved || onCluster)
       // (`source.type` again: TypeScript narrows `source` by it, not by `copied`)
       if (source.type === 'sandbox' && copied) {
-        const { registry, network } = sandboxes as SandboxRunOptions
+        const { registry, network, started } = sandboxes as SandboxRunOptions
         const kind = source.check ? 'check' : approved ? 'approved run' : 'service run'
+        if (onCluster) {
+          // before the copy: a change from here on is one the services have not got
+          await started?.(run)
+        }
         const what = `the ${kind}`
         if (!source.check && approved) {
           // what was approved is what runs: the files may have changed since, by a run
@@ -462,6 +485,7 @@ export class HostExecutor implements RunExecutor {
                   up: {
                     services: run.up.services,
                     endpoints: run.up.endpoints.map(({ service, port }) => ({ service, port })),
+                    ...(run.up.restart ? { restart: run.up.restart } : {}),
                   },
                 }
               : {}),
@@ -472,7 +496,8 @@ export class HostExecutor implements RunExecutor {
           { ...withRunSource(this.processEnvironment(home, cache), run.source), ...placed?.env },
           context,
           abortCtrl.signal,
-          !!placed
+          !!placed,
+          run.id
         )
       } finally {
         if (placement && placed) {
@@ -562,7 +587,8 @@ export class HostExecutor implements RunExecutor {
     env: NodeJS.ProcessEnv,
     context: RunContext,
     signal: AbortSignal,
-    onCluster: boolean
+    onCluster: boolean,
+    runId: string
   ): Promise<void> {
     return new Promise((resolvePromise, reject) => {
       const child = spawn(command[0], command.slice(1), {
@@ -574,6 +600,7 @@ export class HostExecutor implements RunExecutor {
       child.stdin.on('error', () => undefined)
       // the run first, so a cancel comes after it; kept open, it is how a cancel reaches the process
       child.stdin.write(`${JSON.stringify(input)}\n`)
+      this.children.set(runId, child)
       let result: Extract<WorkerMessage, { kind: 'result' }> | undefined
       let stderr = ''
       let killTimer: NodeJS.Timeout | undefined
@@ -608,6 +635,7 @@ export class HostExecutor implements RunExecutor {
           } else if (message.kind === 'result') {
             result = message
             // nothing left to tell the process
+            this.children.delete(runId)
             child.stdin.end()
           }
         } catch {
@@ -625,6 +653,9 @@ export class HostExecutor implements RunExecutor {
       child.on('close', (code, killed) => {
         signal.removeEventListener('abort', stop)
         clearTimeout(killTimer)
+        if (this.children.get(runId) === child) {
+          this.children.delete(runId)
+        }
         if (result?.ok) {
           resolvePromise()
         } else if (result) {

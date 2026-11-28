@@ -49,7 +49,8 @@ install packages run first.
 | `ttl` | How long the run lasts once its services are ready, such as `8h` or `3d`, asleep or not; then they are removed. `runs.up.ttl` when left out (`8h`), at most `runs.up.maxTtl` (`72h`). |
 | `sleepTtl` | How long the services stay up without a request to one of its endpoints, such as `30m`; then they [sleep](#sleeping) until the next request wakes them. `runs.up.sleepTtl` when left out; without either, they never sleep. A run from a ref only. |
 | `name` | Lower case letters, digits and `-`, at most 40, which the addresses carry. The branch of the source when left out (`feature/login` is `feature-login`). |
-| `source` | A ref, or a [sandbox](/docs/remote-compute/sandboxes) on a host backend. |
+| `restart` | Services of the run that start again with the files of their sandbox after an edit of it, such as `["api"]`. Each one is one the run starts; a run from a sandbox only. The others keep the files they started with. |
+| `source` | A ref, or a [sandbox](/docs/remote-compute/sandboxes). |
 
 The run goes through the states of every run, with two more: `up` once every service it
 names is ready (its healthcheck passed), and `asleep` while its services sleep. From then on its time counts, and it no longer
@@ -472,18 +473,26 @@ cluster said: the pods that were not as they should be, and the warning events o
 namespace.
 
 On a cluster a service run from a sandbox starts from a copy of its files, as they are when it
-starts. No claim of the sandbox is mounted into its pods. After each edit of the sandbox, or
-run that wrote to it, the server moves the run to the files the sandbox has then, a few seconds
-later: a burst of edits makes one move. The services stay up while the new ones start beside
-them, as they do for a move to a new commit.
+starts. No claim of the sandbox is mounted into its pods, and nothing of the run moves when the
+files change. After an edit of the sandbox, or a run that wrote to it, the server syncs the
+files that changed into the services a few seconds later. A burst of edits makes one sync.
+
+- A service that watches its files (`continuous: true`) gets the changed files in the folder its
+  pod mounts, so its dev server sees them and rebuilds. It does not restart.
+- A service that does not watch its files keeps the files it started with, and is not touched.
+  Name it in `restart` in `services_up`, and it starts again with the new files after an edit.
+  A service that watches its files and is named in `restart` also starts again.
+- A new `services_up` with the same `name` replaces the run, which starts with the files the
+  sandbox has then.
+
+Deleted files are removed from the services, except a file that a pod mounts: that one stays
+until the service starts again. A file that is changed back to the commit is synced too. A
+service run from a sandbox never sleeps.
 
 ## Not covered yet
 
 - The app's own sign-in at a provider that wants its redirect URIs registered, see
   [What the app gets](#what-the-app-gets).
-- Services that are not `continuous` keep the files they started with, and a `restart` list
-  that restarts them after an edit: not built yet. A move from a sandbox starts every service
-  with the new files, as a move to a new commit does.
 - Services that answer during a restart of the server: on Kubernetes their pods keep running,
   but the endpoints are reached through the server, and answer again once the run resumed.
 - A run that follows its branch on its own: a move happens on `remote up`, a wake starts the

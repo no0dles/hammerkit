@@ -7,6 +7,7 @@ import type { RunStore } from './run-store'
 import { LogIndex } from './run-logs'
 import { formatDuration } from '../utils/units'
 import type { PodLogCursor } from '../kubernetes/follow-pod-logs'
+import type { FileChanges } from '../runtime/runtime'
 
 export type RunState =
   | 'awaiting-approval'
@@ -88,6 +89,10 @@ export interface ServiceRunSpec {
   name: string
   // the ports published at hosts of their own
   endpoints: RunEndpoint[]
+  // the services that start again with the files of their sandbox when it changes, as those of
+  // a service run from a sandbox on a cluster do (see RunRegistry.syncFiles); the others keep
+  // the files they started with
+  restart?: string[]
 }
 
 export interface RunEndpoint {
@@ -198,10 +203,9 @@ export interface RunMove {
 }
 
 // Where a service run moves to: another commit of the repository it runs from, read from
-// the same published build file, and what its tasks and services do there. A service run from
-// a sandbox moves to the files its sandbox has now (RunRegistry.follow), which have a tree.
+// the same published build file, and what its tasks and services do there
 export interface RunMoveChange {
-  source: Extract<RunSource, { type: 'ref' }> | Extract<RunSource, { type: 'sandbox' }>
+  source: Extract<RunSource, { type: 'ref' }>
   plan?: Record<string, TaskPlan>
   // how long it stays from now, if that is later than its end (ms)
   ttl?: number
@@ -346,6 +350,10 @@ export interface RunExecutor {
   // services it finds unchanged once the others are ready. Without, the services stop, their
   // volumes kept, and start again at the commit.
   movesBeside?(run: Run): boolean
+  // Hands the changed files of a sandbox to the services of a service run that is up, which
+  // sync them in place (see RunRegistry.syncFiles). False when the run's services can not take
+  // them here.
+  syncFiles?(run: Run, changes: FileChanges): boolean
 }
 
 // The server can not take the run now; `status` is what the caller is told
@@ -562,11 +570,6 @@ function servicePlaces(runs: Run[], asleep = false): Run[] {
 
 function onSandbox(run: Run, sandbox: string): boolean {
   return run.source.type === 'sandbox' && run.source.id === sandbox
-}
-
-// What a move names as its ref: the branch of a ref, the sandbox of files that followed it
-function moveRef(source: RunMoveChange['source']): string {
-  return source.type === 'ref' ? source.ref : `sandbox ${source.id}`
 }
 
 // How long a server that stops waits for the executions it detaches: a pod gets 30s by
@@ -1272,6 +1275,24 @@ export class RunRegistry {
   // run: an approved one works on a copy of the files, any other (on a host) in the sandbox
   // itself, which edits then write in through the directories they checked (see `write` of
   // HostSandboxFiles).
+  // The service runs of a sandbox that are up: the ones whose services take its changed files. A
+  // executor that can not sync them (a host, where the sandbox's own files are live) has none.
+  upOn(sandbox: string): Run[] {
+    if (!this.options.executor.syncFiles) {
+      return []
+    }
+    return [...this.entries.values()]
+      .filter((entry) => entry.run.state === 'up' && onSandbox(entry.run, sandbox))
+      .map((entry) => this.copy(entry.run))
+  }
+
+  // Hands the changed files of a sandbox to the services of a service run that is up. False when
+  // the run is not known here or its executor can not take them.
+  syncFiles(id: string, changes: FileChanges): boolean {
+    const entry = this.entries.get(id)
+    return !!entry && (this.options.executor.syncFiles?.(this.copy(entry.run), changes) ?? false)
+  }
+
   holder(sandbox: string): string | undefined {
     return [...this.entries.values()].find(
       (entry) =>
@@ -2020,47 +2041,10 @@ export class RunRegistry {
         entry.run.up.ttl = Math.max(entry.run.up.ttl, change.ttl)
       }
     }
-    return this.moveEntry(entry, change)
-  }
-
-  /**
-   * Follows the files of a sandbox: each service run from it that is not over moves to the tree
-   * the sandbox has now, as a move to a commit does (see move). Its services stay up while the
-   * new ones start beside them, and the runs of other sandboxes and the runs from branches stay
-   * as they are. Only where the executor moves a run beside itself (RunExecutor.movesBeside): a
-   * service run on a host works in the sandbox's own files, which are live already. Returns the
-   * runs that moved.
-   */
-  follow(sandbox: string, state: { commit: string; tree: string }): Run[] {
-    if (this.closed) {
-      return []
-    }
-    const moved: Run[] = []
-    for (const entry of [...this.entries.values()]) {
-      const { run } = entry
-      if (
-        !run.up ||
-        !onSandbox(run, sandbox) ||
-        run.source.type !== 'sandbox' ||
-        run.source.tree === state.tree ||
-        isFinal(run.state) ||
-        run.state === 'awaiting-approval' ||
-        !this.options.executor.movesBeside?.(this.copy(run))
-      ) {
-        continue
-      }
-      moved.push(this.moveEntry(entry, { source: { ...run.source, commit: state.commit, tree: state.tree } }))
-    }
-    return moved
-  }
-
-  // Moves a run of the caller to the change: at once when it does not execute, else once it is up
-  private moveEntry(entry: Entry, change: RunMoveChange): Run {
-    const state = entry.run.state
     if (state === 'queued' && entry.landing && !entry.landing.recorded) {
       // it starts again at the commit of a move: at this one instead
       entry.landing.change = change
-      entry.run.moving = { commit: change.source.commit, ref: moveRef(change.source), since: this.timestamp() }
+      entry.run.moving = { commit: change.source.commit, ref: change.source.ref, since: this.timestamp() }
       return this.copy(entry.run)
     }
     if (state === 'queued' || state === 'asleep') {
@@ -2080,7 +2064,7 @@ export class RunRegistry {
     }
     // running or up: once it is up, beside its services
     entry.pendingMove = change
-    entry.run.moving = { commit: change.source.commit, ref: moveRef(change.source), since: this.timestamp() }
+    entry.run.moving = { commit: change.source.commit, ref: change.source.ref, since: this.timestamp() }
     // one that executes goes, the newer commit is what is wanted
     entry.mover?.abort.abort()
     if (state === 'up') {
@@ -2095,7 +2079,7 @@ export class RunRegistry {
   private moveTo(entry: Entry, change: RunMoveChange, error?: string): void {
     const move: RunMove = {
       commit: change.source.commit,
-      ref: moveRef(change.source),
+      ref: change.source.ref,
       at: this.timestamp(),
       ...(error ? { error } : {}),
     }
@@ -2141,7 +2125,7 @@ export class RunRegistry {
       return
     }
     entry.pendingMove = undefined
-    entry.run.moving = { commit: change.source.commit, ref: moveRef(change.source), since: this.timestamp() }
+    entry.run.moving = { commit: change.source.commit, ref: change.source.ref, since: this.timestamp() }
     this.record(entry, {
       type: 'log',
       task: 'hammerkit',
@@ -2283,7 +2267,7 @@ export class RunRegistry {
       from: this.landingFrom(entry),
       recorded: false,
     }
-    entry.run.moving = { commit: restart.source.commit, ref: moveRef(restart.source), since: this.timestamp() }
+    entry.run.moving = { commit: restart.source.commit, ref: restart.source.ref, since: this.timestamp() }
     this.requeue(entry)
   }
 

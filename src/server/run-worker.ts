@@ -1,4 +1,7 @@
 import { createInterface } from 'readline'
+import { rm } from 'fs/promises'
+import { dirname } from 'path'
+import type { FileChanges } from '../runtime/runtime'
 import { Writable } from 'stream'
 import { z } from 'zod'
 import { CliExecOptions, getCli } from '../cli'
@@ -93,6 +96,7 @@ export const workerInputSchema = z
       .object({
         services: z.array(z.string()).min(1),
         endpoints: z.array(z.object({ service: z.string(), port: z.number().int() }).strict()),
+        restart: z.array(z.string()).optional(),
       })
       .strict()
       .optional(),
@@ -306,7 +310,10 @@ export async function runTasks(
   // a service run: its services are ready, at these addresses
   up?: (targets: EndpointTarget[]) => void,
   // its commands in a sandbox's runner
-  commands: RunnerCommands = getRunnerCommands(input, emit)
+  commands: RunnerCommands = getRunnerCommands(input, emit),
+  // a service run: hands the changed files of its sandbox to the services that are up while
+  // they are up (undefined once they are not)
+  register?: (sync?: (changes: FileChanges) => Promise<void>) => void
 ): Promise<void> {
   const secrets = createSecretRegistry()
   const status = statusConsole(emptyWritable(), secrets)
@@ -401,6 +408,10 @@ export async function runTasks(
       const execution = input.up
         ? cli.up({ ...execOptions, workers: cli.defaultWorkers(), daemon: false, wait: 'ready' })
         : cli.exec({ ...execOptions, workers: cli.defaultWorkers() })
+      if (input.up) {
+        const up = input.up
+        register?.((changes) => syncServices(workTree, up, changes))
+      }
       const seen = new Map<string, Seen>()
       const failedServices = new Set<string>()
       let ready = false
@@ -473,6 +484,9 @@ export async function runTasks(
         }
       } finally {
         watch.close()
+        if (input.up) {
+          register?.(undefined)
+        }
         if (input.up && input.kubernetes?.server?.serviceRun && !ready && serviceRollouts.size > 0) {
           // a move (or a start) whose services did not all get up: the run stays where it was
           await serviceRollouts.undo(createKubernetesInstances(input.kubernetes), (text) =>
@@ -697,13 +711,32 @@ function reportTasks(
   }
 }
 
+/**
+ * Hands the files of a sandbox that changed to the services of a service run that are up:
+ * each one that takes files (its runtime says so) syncs them, and starts again when the run
+ * lists it in `restart`. The other services are not touched.
+ */
+export async function syncServices(
+  workTree: WorkTree,
+  up: { services: string[]; restart?: string[] },
+  changes: FileChanges
+): Promise<void> {
+  for (const service of Object.values(workTree.services)) {
+    if (up.services.includes(service.name)) {
+      await service.runtime.syncFiles?.({ ...changes, restart: (up.restart ?? []).includes(service.name) })
+    }
+  }
+}
+
 // The run is the first line of the standard input. The server keeps it open and writes
 // `cancel` on it to stop the run: that works the same on every platform, where a signal
-// on Windows ends the process without letting it stop its tasks.
+// on Windows ends the process without letting it stop its tasks. It writes `sync <json>` on
+// it for the files of a sandbox that changed (FileChanges), which `sync` takes.
 // `onEnd` is told when the input ends before the run does: the server is gone.
 export function readInput(
   stdin: NodeJS.ReadableStream,
-  cancel: () => void
+  cancel: () => void,
+  sync: (changes: string) => void = () => undefined
 ): { input: Promise<string>; close: () => void; onEnd: (listener: () => void) => void } {
   const lines = createInterface({ input: stdin, crlfDelay: Infinity })
   let first: string | undefined
@@ -717,6 +750,8 @@ export function readInput(
         resolve(line)
       } else if (line.trim() === 'cancel') {
         cancel()
+      } else if (line.startsWith('sync ')) {
+        sync(line.slice('sync '.length))
       }
     })
     lines.on('close', () => {
@@ -763,7 +798,35 @@ export async function workerMain(
   }
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const
   signals.forEach((signal) => process.on(signal, stop))
-  const reader = readInput(stdin, stop)
+  // the changes of the sandbox, one batch after the other, for the services that are up
+  let sync: ((changes: FileChanges) => Promise<void>) | undefined
+  const logLine = (text: string) =>
+    say({ kind: 'event', event: { type: 'log', task: 'hammerkit', stream: 'stderr', text } })
+  const applyChanges = async (request: string): Promise<void> => {
+    let changes: FileChanges
+    try {
+      changes = JSON.parse(request) as FileChanges
+    } catch {
+      logLine('the changed files of the sandbox could not be read')
+      return
+    }
+    try {
+      if (sync) {
+        await sync(changes)
+      } else {
+        logLine('no service of the run is up to take the changed files of the sandbox')
+      }
+    } catch (e) {
+      logLine(`the changed files of the sandbox could not be synced: ${getErrorMessage(e)}`)
+    } finally {
+      // the server staged them in a folder of its own, which goes with the batch
+      await rm(dirname(changes.dir), { recursive: true, force: true }).catch(() => undefined)
+    }
+  }
+  let syncing: Promise<void> = Promise.resolve()
+  const reader = readInput(stdin, stop, (request) => {
+    syncing = syncing.then(() => applyChanges(request))
+  })
   let input: WorkerInput
   try {
     input = workerInputSchema.parse(JSON.parse(await reader.input))
@@ -796,7 +859,10 @@ export async function workerMain(
         () => cancelled,
         emit,
         (targets) => say({ kind: 'up', targets }),
-        commands
+        commands,
+        (handler) => {
+          sync = handler
+        }
       )
       result = { kind: 'result', ok: true }
     } catch (e) {
