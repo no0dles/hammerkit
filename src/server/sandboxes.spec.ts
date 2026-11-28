@@ -251,7 +251,7 @@ describe('SandboxRegistry', () => {
     })
   })
 
-  it('does not write over a file the sandbox has, that it does not count as a change', async () => {
+  it('refuses a fetch over an ignored file the ref has', async () => {
     // an ignored file is no change: the sandbox is clean with it, and the checkout over the
     // tracked file of the ref would overwrite it
     writeFileSync(join(repository, '.gitignore'), 'node_modules\nlocal.cfg\n')
@@ -265,12 +265,63 @@ describe('SandboxRegistry', () => {
     const sandbox = await sandboxes.create(alice, REPO, 'main')
     const local = join((await sandboxes.attach(sandbox.id, root)).directory, 'local.cfg')
     writeFileSync(local, 'mine\n')
-    expect((await sandboxes.state(sandbox.id)).clean).toBe(true)
+    const before = await sandboxes.state(sandbox.id)
+    expect(before.clean).toBe(true)
     await expect(sandboxes.fetch(alice, sandbox.id, 'next')).rejects.toMatchObject({
       status: 409,
-      message: expect.stringMatching(/local\.cfg/),
+      message: expect.stringMatching(/"local\.cfg"/),
     })
     expect(readFileSync(local, 'utf8')).toBe('mine\n')
+    expect(sandboxes.get(alice, sandbox.id)?.ref).toBe('main')
+    expect(await sandboxes.state(sandbox.id)).toEqual(before)
+  })
+
+  it('refuses a fetch over an ignored directory the ref has as a file', async () => {
+    writeFileSync(join(repository, '.gitignore'), 'node_modules\nbuild/\n')
+    git(repository, 'commit', '--quiet', '-am', 'ignore build')
+    git(repository, 'checkout', '--quiet', 'next')
+    writeFileSync(join(repository, 'build'), 'from-next\n')
+    git(repository, 'add', 'build')
+    git(repository, 'commit', '--quiet', '-m', 'track build')
+    git(repository, 'checkout', '--quiet', 'main')
+    const sandboxes = registryWith()
+    const sandbox = await sandboxes.create(alice, REPO, 'main')
+    const files = (await sandboxes.attach(sandbox.id, root)).directory
+    mkdirSync(join(files, 'build'))
+    writeFileSync(join(files, 'build', 'out.txt'), 'mine\n')
+    const before = await sandboxes.state(sandbox.id)
+    expect(before.clean).toBe(true)
+    await expect(sandboxes.fetch(alice, sandbox.id, 'next')).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringMatching(/"build\/out\.txt"/),
+    })
+    expect(readFileSync(join(files, 'build', 'out.txt'), 'utf8')).toBe('mine\n')
+    expect(sandboxes.get(alice, sandbox.id)?.ref).toBe('main')
+    expect(await sandboxes.state(sandbox.id)).toEqual(before)
+  })
+
+  it('refuses a fetch over an ignored file the ref has as a directory', async () => {
+    writeFileSync(join(repository, '.gitignore'), 'node_modules\nlocal.cfg\n')
+    git(repository, 'commit', '--quiet', '-am', 'ignore local.cfg')
+    git(repository, 'checkout', '--quiet', 'next')
+    mkdirSync(join(repository, 'local.cfg'))
+    writeFileSync(join(repository, 'local.cfg', 'inner.txt'), 'from-next\n')
+    git(repository, 'add', 'local.cfg')
+    git(repository, 'commit', '--quiet', '-m', 'track local.cfg/inner.txt')
+    git(repository, 'checkout', '--quiet', 'main')
+    const sandboxes = registryWith()
+    const sandbox = await sandboxes.create(alice, REPO, 'main')
+    const local = join((await sandboxes.attach(sandbox.id, root)).directory, 'local.cfg')
+    writeFileSync(local, 'mine\n')
+    const before = await sandboxes.state(sandbox.id)
+    expect(before.clean).toBe(true)
+    await expect(sandboxes.fetch(alice, sandbox.id, 'next')).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringMatching(/"local\.cfg"/),
+    })
+    expect(readFileSync(local, 'utf8')).toBe('mine\n')
+    expect(sandboxes.get(alice, sandbox.id)?.ref).toBe('main')
+    expect(await sandboxes.state(sandbox.id)).toEqual(before)
   })
 
   it('says what is wrong with a ref', async () => {

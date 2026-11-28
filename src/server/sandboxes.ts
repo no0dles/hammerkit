@@ -353,7 +353,7 @@ export class SandboxRegistry {
     } catch (e) {
       // a file of the sandbox in the way of the ref, which a checkout would overwrite
       if (e instanceof SandboxFileError && e.status === 409) {
-        throw new SandboxError(409, e.message)
+        throw new SandboxError(409, repos.scrub(e, credentials.values).message)
       }
       throw new SandboxError(502, repos.scrub(e, credentials.values).message)
     }

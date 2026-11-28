@@ -23,9 +23,8 @@ import {
 } from './sandbox-client'
 import { Reconnecting, showUrl } from './reconnect'
 import { RETRY_HEADER } from '../server/http'
-import { getHarnessEnvironment } from './connect'
+import { getHarnessEnvironment, reuseSandbox } from './connect'
 import { getTokenSource } from '../remote/token-source'
-import { reuseSandbox } from './connect'
 
 describe('sandbox paths', () => {
   it('maps the working directory of a harness onto the root of the sandbox', () => {
@@ -138,22 +137,28 @@ async function withLostAnswer(
       const chunks: Buffer[] = []
       req.on('data', (chunk) => chunks.push(chunk))
       req.on('end', async () => {
-        sent.push(`${req.method} ${req.url}`)
-        const body = Buffer.concat(chunks)
-        const answer = await fetch(`${url}${req.url}`, {
-          method: req.method,
-          headers: { authorization: req.headers.authorization ?? '', 'content-type': 'application/json' },
-          body: body.length > 0 ? body : undefined,
-        })
-        if (!dropped && lost(req)) {
-          dropped = true
-          await onLost()
-          res.socket?.destroy()
-          return
+        try {
+          sent.push(`${req.method} ${req.url}`)
+          const body = Buffer.concat(chunks)
+          const contentType = req.headers['content-type'] ?? 'application/json'
+          const answer = await fetch(`${url}${req.url}`, {
+            method: req.method,
+            headers: { authorization: req.headers.authorization ?? '', 'content-type': contentType },
+            body: body.length > 0 ? body : undefined,
+          })
+          if (!dropped && lost(req)) {
+            dropped = true
+            await onLost()
+            res.socket?.destroy()
+            return
+          }
+          res
+            .writeHead(answer.status, { 'content-type': 'application/json' })
+            .end(Buffer.from(await answer.arrayBuffer()))
+        } catch (e) {
+          // a proxy that fails answers 500, so the request fails the test instead of hanging it
+          res.writeHead(500).end(String(e))
         }
-        res
-          .writeHead(answer.status, { 'content-type': 'application/json' })
-          .end(Buffer.from(await answer.arrayBuffer()))
       })
     },
     (proxy) => fn(proxy, sent)
