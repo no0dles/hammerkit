@@ -1,3 +1,10 @@
+# [2.1.0-next.18](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.17...v2.1.0-next.18) (2026-11-28)
+
+
+### Bug Fixes
+
+* **harness:** a fetch or write whose answer is lost is not sent again ([#188](https://github.com/no0dles/hammerkit/issues/188)) ([d53809d](https://github.com/no0dles/hammerkit/commit/d53809dfc43087f0a49abe1c83806dfc62d275f2))
+
 # [2.1.0-next.17](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.16...v2.1.0-next.17) (2026-11-28)
 
 
