@@ -7,7 +7,7 @@ import { displayName, Principal } from './oauth'
 import { RepoAccess } from './repo-access'
 import { SANDBOX_ID_PATTERN } from './runs'
 import { matchesRef } from './repo'
-import { EditedFile, EditOp, PatchAuthor, SandboxFiles } from './sandbox-files'
+import { EditedFile, EditOp, PatchAuthor, SandboxFileError, SandboxFiles } from './sandbox-files'
 import {
   SandboxAttachment,
   SandboxKey,
@@ -351,6 +351,10 @@ export class SandboxRegistry {
         signal,
       })
     } catch (e) {
+      // a file of the sandbox in the way of the ref, which a checkout would overwrite
+      if (e instanceof SandboxFileError && e.status === 409) {
+        throw new SandboxError(409, e.message)
+      }
       throw new SandboxError(502, repos.scrub(e, credentials.values).message)
     }
     sandbox.ref = ref
