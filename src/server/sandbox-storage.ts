@@ -359,7 +359,7 @@ export class HostSandboxStorage implements SandboxStorage {
       }
       throw new SandboxFileError(
         409,
-        `${JSON.stringify(ignored)} is ignored in the sandbox and ${fetch.ref} has a file in its place: ` +
+        `${JSON.stringify(ignored)} is ignored in the sandbox and ${fetch.ref} has something in its place: ` +
           'a fetch would overwrite it, move or delete it first'
       )
     }
