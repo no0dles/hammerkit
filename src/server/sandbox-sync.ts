@@ -1,6 +1,6 @@
 import { createWriteStream } from 'fs'
-import { chmod, mkdir, readdir, rm, writeFile } from 'fs/promises'
-import { join } from 'path'
+import { chmod, mkdir, readdir, rm, stat as statPath, writeFile } from 'fs/promises'
+import { dirname, join } from 'path'
 import { pipeline } from 'stream/promises'
 import type { FileChanges } from '../runtime/runtime'
 import { getErrorMessage } from '../log'
@@ -13,9 +13,20 @@ export const MAX_BATCH_BYTES = 128 * 1024 * 1024
 export const MAX_BATCH_FILES = 10_000
 // how deep a walk of the files of a sandbox goes (the API takes at most this)
 const WALK_DEPTH = 64
-// how long a batch waits before the sync is tried again, while the worker of a run has not
-// applied the batch before it
+// how long a sync waits before it is tried again while a run has a batch its worker did not
+// apply: the first wait, doubled on each try up to RETRY_MAX_MS
 const RETRY_MS = 500
+const RETRY_MAX_MS = 10_000
+// a batch staged that long ago and still not applied is stuck: it is removed, and sent again
+const PENDING_MAX_MS = 5 * 60 * 1000
+
+/**
+ * How long the next retry of a sync waits, after one that waited `previous` ms (undefined for
+ * the first): `base` at first, then doubled up to RETRY_MAX_MS.
+ */
+export function nextRetryMs(previous: number | undefined, base: number): number {
+  return previous === undefined ? Math.min(base, RETRY_MAX_MS) : Math.min(previous * 2, RETRY_MAX_MS)
+}
 
 // a batch with more than MAX_BATCH_BYTES or MAX_BATCH_FILES is not staged at all
 class BatchTooLargeError extends Error {
@@ -42,7 +53,7 @@ export interface SandboxSyncOptions {
 
 /**
  * Why a path of the sandbox can not be a path of a service's folder, or none. A name with a
- * control character (a newline in particular), an absolute path or a `..` segment is refused.
+ * control character (a newline in particular), an absolute path or a `.` or `..` segment is refused.
  */
 export function unsafePath(path: string): string | undefined {
   if (path === '') {
@@ -77,8 +88,12 @@ export class SandboxSync {
   // change that comes meanwhile is in it too
   private readonly waiting = new Map<string, Promise<void>>()
   private batch = 0
-  // the retry of a sandbox's sync that waits for a batch a run did not apply yet
+  // the retry of a sandbox's sync that waits for a batch a run did not apply yet, and how long
+  // the last one waited
   private readonly retries = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly retryDelays = new Map<string, number>()
+  // the runs that were told their changed files are over the cap, once each
+  private readonly overCap = new Set<string>()
 
   constructor(private readonly options: SandboxSyncOptions) {}
 
@@ -93,9 +108,23 @@ export class SandboxSync {
     this.differing.set(run.id, await this.changedOf(this.options.files(run.owner, run.source.id)))
   }
 
+  // Stops the retries of the syncs that wait for a batch to be applied: nothing is synced after it
+  close(): void {
+    for (const timer of this.retries.values()) {
+      clearTimeout(timer)
+    }
+    this.retries.clear()
+    this.retryDelays.clear()
+  }
+
   // A run that ended: nothing is synced for it any more, and what was staged for it goes
   async forget(run: string): Promise<void> {
     this.differing.delete(run)
+    for (const key of [...this.overCap]) {
+      if (key.startsWith(`${run}/`)) {
+        this.overCap.delete(key)
+      }
+    }
     await this.remove(join(this.options.stagingRoot, run))
   }
 
@@ -157,22 +186,53 @@ export class SandboxSync {
     }
   }
 
-  // Whether the worker of a run has not applied a batch yet: a batch is removed once applied
+  /**
+   * Whether the worker of a run has not applied a batch yet: the worker removes a batch once it
+   * applied it. A batch staged longer than PENDING_MAX_MS ago is stuck (a worker that failed to
+   * remove it): it is removed here, and the changes are sent again with a fresh batch.
+   */
   private async pending(run: string): Promise<boolean> {
-    return (await readdir(join(this.options.stagingRoot, run)).catch(() => [])).length > 0
+    const folder = join(this.options.stagingRoot, run)
+    let pending = false
+    for (const batch of await readdir(folder).catch(() => [] as string[])) {
+      const path = join(folder, batch)
+      const modified = await statPath(path).then(
+        (found) => found.mtimeMs,
+        () => Date.now()
+      )
+      if (Date.now() - modified > PENDING_MAX_MS) {
+        this.log(`the batch ${batch} of ${run} was not applied in five minutes, it is removed and sent again`)
+        await this.remove(path)
+      } else {
+        pending = true
+      }
+    }
+    return pending
   }
 
-  // Tries the sync of a sandbox again later, once: the batch of a run that is pending goes then
+  // Tries the sync of a sandbox again later, once: the batch of a run that is pending goes then.
+  // Each try waits longer than the one before, up to RETRY_MAX_MS, until a batch is sent.
   private retryLater(sandbox: string): void {
     if (this.retries.has(sandbox)) {
       return
     }
+    const delay = nextRetryMs(this.retryDelays.get(sandbox), this.options.retryMs ?? RETRY_MS)
+    this.retryDelays.set(sandbox, delay)
     const timer = setTimeout(() => {
       this.retries.delete(sandbox)
       void this.follow(sandbox)
-    }, this.options.retryMs ?? RETRY_MS)
+    }, delay)
     timer.unref?.()
     this.retries.set(sandbox, timer)
+  }
+
+  // Says once per run and kind that its changed files are over the cap
+  private logOverCap(run: string, kind: 'more' | 'alone', line: string): void {
+    const key = `${run}/${kind}`
+    if (!this.overCap.has(key)) {
+      this.overCap.add(key)
+      this.log(line)
+    }
   }
 
   /**
@@ -197,14 +257,26 @@ export class SandboxSync {
         this.log(`the changes of ${sandbox} are not synced to ${run.id}: ${getErrorMessage(e)}`)
         return
       }
-      this.log(
+      this.logOverCap(
+        run.id,
+        'more',
         `the files of ${sandbox} are more than a batch takes, ${run.id} gets the changed files only: a file reverted to the commit may be stale`
       )
       paths = changed
       try {
         changes = await this.stage(run.id, files, [...paths])
       } catch (again) {
-        this.log(`the changes of ${sandbox} are not synced to ${run.id}: ${getErrorMessage(again)}`)
+        if (!(again instanceof BatchTooLargeError)) {
+          this.log(`the changes of ${sandbox} are not synced to ${run.id}: ${getErrorMessage(again)}`)
+          return
+        }
+        // the changed files alone are over the cap: they are the record from now, and nothing is sent
+        this.logOverCap(
+          run.id,
+          'alone',
+          `the changed files of ${sandbox} alone are more than a batch takes: ${run.id} gets none of them, they are its baseline`
+        )
+        this.differing.set(run.id, changed)
         return
       }
     }
@@ -214,10 +286,12 @@ export class SandboxSync {
     }
     if (this.options.send(run.id, changes)) {
       this.differing.set(run.id, changed)
+      // a batch went: the next wait starts short again
+      this.retryDelays.delete(sandbox)
     } else {
       // the services did not take them: the next batch has them still
       this.differing.set(run.id, paths)
-      await this.remove(join(changes.dir, '..'))
+      await this.remove(dirname(changes.dir))
     }
   }
 
@@ -261,48 +335,53 @@ export class SandboxSync {
   /**
    * Writes the files of `paths` that are there now into a folder of the batch, and says which
    * paths are gone. A path that is unsafe, or whose file can not be read, is skipped and logged;
-   * the rest is synced. Undefined when none of the paths is left to say. Throws, with the folder
-   * removed, when the batch is too large.
+   * the rest is synced. Undefined when none of the paths is left to say. Throws when the batch is
+   * too large, before anything is written: the sizes are summed first.
    */
   private async stage(run: string, files: SandboxFiles, paths: string[]): Promise<FileChanges | undefined> {
+    const writes: { path: string; exec: boolean }[] = []
+    const deleted: string[] = []
+    let bytes = 0
+    for (const path of paths) {
+      const problem = unsafePath(path)
+      if (problem) {
+        this.log(`skipped ${JSON.stringify(path)} of the sandbox: ${problem}`)
+        continue
+      }
+      try {
+        const stat = await files.stat(path)
+        if (stat?.type !== 'file') {
+          deleted.push(path)
+          continue
+        }
+        bytes += stat.size
+        writes.push({ path, exec: stat.exec })
+      } catch (e) {
+        this.log(`skipped ${JSON.stringify(path)} of the sandbox: ${getErrorMessage(e)}`)
+      }
+    }
+    if (writes.length > MAX_BATCH_FILES || bytes > MAX_BATCH_BYTES) {
+      throw new BatchTooLargeError()
+    }
     const folder = join(this.options.stagingRoot, run, `${++this.batch}`)
     const dir = join(folder, 'files')
     const written: string[] = []
-    const deleted: string[] = []
-    let bytes = 0
     try {
-      for (const path of paths) {
-        const problem = unsafePath(path)
-        if (problem) {
-          this.log(`skipped ${JSON.stringify(path)} of the sandbox: ${problem}`)
-          continue
-        }
+      for (const { path, exec } of writes) {
         try {
-          const stat = await files.stat(path)
-          if (stat?.type !== 'file') {
-            deleted.push(path)
-            continue
-          }
-          bytes += stat.size
-          if (bytes > MAX_BATCH_BYTES || written.length >= MAX_BATCH_FILES) {
-            throw new BatchTooLargeError()
-          }
           const raw = await files.raw(path)
           const target = join(dir, path)
-          await mkdir(join(target, '..'), { recursive: true })
+          await mkdir(dirname(target), { recursive: true })
           if (raw.content) {
             await writeFile(target, raw.content)
           } else if (raw.stream) {
             await pipeline(raw.stream, createWriteStream(target))
           }
           // the exec bit is kept: a script the services run is still executable after the sync
-          await chmod(target, stat.exec ? 0o755 : 0o644)
+          await chmod(target, exec ? 0o755 : 0o644)
           written.push(path)
         } catch (e) {
           // a file that changed or can not be read: the next batch brings it
-          if (e instanceof BatchTooLargeError) {
-            throw e
-          }
           this.log(`skipped ${JSON.stringify(path)} of the sandbox: ${getErrorMessage(e)}`)
         }
       }

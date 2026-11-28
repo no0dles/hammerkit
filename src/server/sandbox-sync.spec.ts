@@ -1,11 +1,24 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync, existsSync, mkdirSync, statSync, writeFileSync } from 'fs'
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  existsSync,
+  mkdirSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { FileChanges } from '../runtime/runtime'
 import type { Run } from './runs'
 import type { SandboxFiles } from './sandbox-files'
-import { MAX_BATCH_BYTES, SandboxSync, unsafePath } from './sandbox-sync'
+import { MAX_BATCH_BYTES, nextRetryMs, SandboxSync, unsafePath } from './sandbox-sync'
+
+// the exec bit is a mode on Unix only: Windows reports every file as 0o666
+const itUnix = process.platform === 'win32' ? it.skip : it
 
 const run = (id: string, owner = { iss: 'https://idp.corp', sub: 'alice' }): Run =>
   ({
@@ -27,6 +40,8 @@ interface SandboxState {
   unreadable?: string[]
   // the files with the exec bit
   execs?: string[]
+  // the paths whose content was read, in order
+  reads?: string[]
 }
 
 // the files of a sandbox as its changes and its tree say them
@@ -45,6 +60,7 @@ function sandboxFiles(state: SandboxState) {
           }
         : undefined,
     raw: async (path: string) => {
+      state.reads?.push(path)
       if (state.unreadable?.includes(path)) {
         throw new Error('permission denied')
       }
@@ -200,7 +216,7 @@ describe('SandboxSync', () => {
     const { sync, sent, log } = syncing(state, [run('run_1')])
     await sync.follow('sbx_1')
     expect(sent).toEqual([])
-    expect(log).toHaveBeenCalledWith(expect.stringContaining('keep their files'))
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('alone are more than a batch takes'))
     // nothing of the batch is left
     expect(readdirOrEmpty(join(staging, 'run_1'))).toEqual([])
   })
@@ -225,7 +241,7 @@ describe('SandboxSync', () => {
     expect(sent[0].changes.written.sort()).toEqual(['a.ts', 'b.ts'])
   })
 
-  it('stages an executable file with the exec bit, and any other file without it', async () => {
+  itUnix('stages an executable file with the exec bit, and any other file without it', async () => {
     const state: SandboxState = {
       changed: [{ path: 'run.sh' }, { path: 'a.ts' }],
       files: { 'run.sh': 'echo', 'a.ts': 'A' },
@@ -284,6 +300,72 @@ describe('SandboxSync', () => {
     state.files = { ...state.files, 'c.ts': 'C' }
     await sync.follow('sbx_1')
     expect(sent[1].changes.written.sort()).toEqual(['a.ts', 'c.ts'])
+  })
+
+  it('takes a batch that is never applied away after five minutes, and sends a fresh one', async () => {
+    const state: SandboxState = { changed: [{ path: 'a.ts' }], files: { 'a.ts': 'A' } }
+    const { sync, sent, log } = syncing(state, [run('run_1')])
+    // a batch the worker never removes, staged ten minutes ago
+    const stuck = join(staging, 'run_1', '99')
+    mkdirSync(join(stuck, 'files'), { recursive: true })
+    writeFileSync(join(stuck, 'deleted'), '')
+    const old = new Date(Date.now() - 10 * 60 * 1000)
+    utimesSync(stuck, old, old)
+    utimesSync(join(staging, 'run_1'), old, old)
+    await sync.follow('sbx_1')
+    expect(existsSync(stuck)).toBe(false)
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('was not applied'))
+    expect(sent).toHaveLength(1)
+    expect(sent[0].changes.written).toEqual(['a.ts'])
+  })
+
+  it('backs off the retry of a pending batch, doubling up to ten seconds', () => {
+    expect(nextRetryMs(undefined, 500)).toBe(500)
+    expect(nextRetryMs(500, 500)).toBe(1000)
+    expect(nextRetryMs(4000, 500)).toBe(8000)
+    expect(nextRetryMs(8000, 500)).toBe(10_000)
+    expect(nextRetryMs(10_000, 500)).toBe(10_000)
+  })
+
+  it('stops the retries of a pending batch when it is closed', async () => {
+    const state: SandboxState = { changed: [{ path: 'a.ts' }], files: { 'a.ts': 'A' } }
+    const { sync, sent } = syncing(state, [run('run_1')], () => true, 10)
+    await sync.follow('sbx_1')
+    state.changed = [{ path: 'b.ts' }]
+    state.files = { 'a.ts': 'A', 'b.ts': 'B' }
+    await sync.follow('sbx_1')
+    sync.close()
+    rmSync(join(staging, 'run_1'), { recursive: true, force: true })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(sent).toHaveLength(1)
+  })
+
+  it('reads nothing of a batch over the cap, but of the changed files when it falls back to them', async () => {
+    const state: SandboxState = {
+      changed: [{ path: 'a.ts' }],
+      files: { 'big.bin': 'x', 'a.ts': 'A' },
+      sizes: { 'big.bin': MAX_BATCH_BYTES + 1 },
+      reads: [],
+    }
+    const { sync } = syncing(state, [run('run_1')])
+    await sync.follow('sbx_1')
+    expect(state.reads).toEqual(['a.ts'])
+  })
+
+  it('logs once per run that the changed files alone are over the cap, and records them as the baseline', async () => {
+    const state: SandboxState = {
+      changed: [{ path: 'huge.bin' }],
+      files: { 'huge.bin': 'x' },
+      sizes: { 'huge.bin': MAX_BATCH_BYTES + 1 },
+    }
+    const { sync, sent, log } = syncing(state, [run('run_1')])
+    await sync.follow('sbx_1')
+    state.changed = [{ path: 'huge.bin' }, { path: 'other.bin' }]
+    state.files = { 'huge.bin': 'x', 'other.bin': 'y' }
+    await sync.follow('sbx_1')
+    expect(sent).toEqual([])
+    const overCap = log.mock.calls.filter(([line]) => String(line).includes('alone are more than a batch takes'))
+    expect(overCap).toHaveLength(1)
   })
 
   it('forget removes what was staged for a run, and sweep removes the staging root', async () => {

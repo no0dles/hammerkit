@@ -95,7 +95,19 @@ describe('applyChanges', () => {
     await applyChanges('{not json', sync, log)
     await applyChanges(JSON.stringify({ staging, changes: { dir: '/x', written: [], deleted: [] } }), sync, log)
     expect(sync).not.toHaveBeenCalled()
-    expect(log).toHaveBeenCalledTimes(2)
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('could not be read'))
+    // the batch it names is outside the staging folder: it is left where it is
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('is left where it is'))
+  })
+
+  it('removes the batch of a line that does not match the schema, when it is in the staging folder', async () => {
+    const { staging: root, changes: batched } = batch('6')
+    const log = vi.fn()
+    // no `restart` field: the line is refused, but the folder it names is the server's to remove
+    const refused = { staging: root, changes: { dir: batched.dir, written: [], deleted: [] } }
+    await applyChanges(JSON.stringify(refused), async () => undefined, log)
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('could not be read'))
+    expect(existsSync(join(root, '6'))).toBe(false)
   })
 
   it('logs it when no service of the run is up, and removes the batch anyway', async () => {

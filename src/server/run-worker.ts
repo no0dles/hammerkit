@@ -755,6 +755,10 @@ export const syncLine = z
   })
   .strict()
 
+// The staging folder and the batch of a sync line, as far as they are named: what a refused line
+// still names, so its batch can be removed (see applyChanges)
+const batchOf = z.object({ staging: z.string(), changes: z.object({ dir: z.string() }) })
+
 // Whether `path` is a folder inside `root`, not `root` itself
 export function isInside(root: string, path: string): boolean {
   const rel = relative(resolve(root), resolve(path))
@@ -780,6 +784,11 @@ export async function applyChanges(
   const parsed = syncLine.safeParse(json)
   if (!parsed.success) {
     log('the changed files of the sandbox could not be read')
+    // the batch is still the server's to see gone: a line that does not match names it loosely
+    const named = batchOf.safeParse(json)
+    if (named.success) {
+      await removeBatch(named.data.staging, dirname(named.data.changes.dir), log)
+    }
     return
   }
   const { staging, changes } = parsed.data
@@ -793,14 +802,20 @@ export async function applyChanges(
   } catch (e) {
     log(`the changed files of the sandbox could not be synced: ${getErrorMessage(e)}`)
   } finally {
-    if (isInside(staging, batch)) {
-      await rm(batch, { recursive: true, force: true }).catch((e) =>
-        log(`${batch} could not be removed: ${getErrorMessage(e)}`)
-      )
-    } else {
-      log(`${batch} is not in the staging folder of the run, it is left where it is`)
-    }
+    await removeBatch(staging, batch, log)
   }
+}
+
+// Removes a batch folder once it was applied or refused, when it is inside the staging folder
+// of its run. Outside, it is left where it is: it is not the server's to remove.
+async function removeBatch(staging: string, batch: string, log: (text: string) => void): Promise<void> {
+  if (!isInside(staging, batch)) {
+    log(`${batch} is not in the staging folder of the run, it is left where it is`)
+    return
+  }
+  await rm(batch, { recursive: true, force: true }).catch((e) =>
+    log(`${batch} could not be removed: ${getErrorMessage(e)}`)
+  )
 }
 
 /**
