@@ -144,6 +144,19 @@ describe('SYNC_CHANGES', () => {
     }
   })
 
+  itUnix('skips a deleted path with a . segment, which is not a path of the sandbox either', () => {
+    const { root, dst, src } = claim()
+    try {
+      writeFileSync(join(dst, 'src', 'inside.ts'), 'inside')
+      const out = run(src, dst, ['./src/inside.ts', 'src/./inside.ts'])
+      expect(existsSync(join(dst, 'src', 'inside.ts'))).toBe(true)
+      expect(out).toContain('skipped ./src/inside.ts')
+      expect(out).toContain('skipped src/./inside.ts')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   itUnix('a newline in a name can not make a deletion reach outside the claim', () => {
     const { root, dst, src } = claim()
     try {

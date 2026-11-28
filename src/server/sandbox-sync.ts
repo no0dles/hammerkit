@@ -1,5 +1,5 @@
 import { createWriteStream } from 'fs'
-import { mkdir, rm, writeFile } from 'fs/promises'
+import { chmod, mkdir, readdir, rm, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { pipeline } from 'stream/promises'
 import type { FileChanges } from '../runtime/runtime'
@@ -13,6 +13,9 @@ export const MAX_BATCH_BYTES = 128 * 1024 * 1024
 export const MAX_BATCH_FILES = 10_000
 // how deep a walk of the files of a sandbox goes (the API takes at most this)
 const WALK_DEPTH = 64
+// how long a batch waits before the sync is tried again, while the worker of a run has not
+// applied the batch before it
+const RETRY_MS = 500
 
 // a batch with more than MAX_BATCH_BYTES or MAX_BATCH_FILES is not staged at all
 class BatchTooLargeError extends Error {
@@ -32,6 +35,8 @@ export interface SandboxSyncOptions {
   send(run: string, changes: FileChanges): boolean
   // the folder of the server where the batches are staged: one folder per run, one per batch
   stagingRoot: string
+  // how long a sync waits before it tries again, while a run has a batch it did not apply yet
+  retryMs?: number
   log?(line: string): void
 }
 
@@ -49,8 +54,8 @@ export function unsafePath(path: string): string | undefined {
   if (path.startsWith('/') || /^[A-Za-z]:/.test(path)) {
     return 'it is not relative to the sandbox'
   }
-  if (path.split('/').some((segment) => segment === '..')) {
-    return 'it has a .. segment'
+  if (path.split('/').some((segment) => segment === '..' || segment === '.')) {
+    return 'it has a . or .. segment'
   }
   return undefined
 }
@@ -72,6 +77,8 @@ export class SandboxSync {
   // change that comes meanwhile is in it too
   private readonly waiting = new Map<string, Promise<void>>()
   private batch = 0
+  // the retry of a sandbox's sync that waits for a batch a run did not apply yet
+  private readonly retries = new Map<string, ReturnType<typeof setTimeout>>()
 
   constructor(private readonly options: SandboxSyncOptions) {}
 
@@ -136,35 +143,81 @@ export class SandboxSync {
     }
     const files = this.options.files(owner, sandbox)
     const changed = await this.changedOf(files)
-    let everything: string[] | undefined
     for (const run of runs) {
-      let paths: Set<string>
-      if (this.differing.has(run.id)) {
-        paths = new Set([...(this.differing.get(run.id) ?? []), ...changed])
-      } else {
-        // no record of what the services have: every file may differ from what they got
-        everything ??= await this.allFiles(files)
-        paths = new Set([...everything, ...changed])
+      const known = this.differing.get(run.id)
+      if (await this.pending(run.id)) {
+        // the worker has not applied the last batch of the run: these paths go with the next one
+        if (known) {
+          this.differing.set(run.id, new Set([...known, ...changed]))
+        }
+        this.retryLater(sandbox)
+        continue
       }
-      let changes: FileChanges | undefined
+      await this.sendTo(run, sandbox, files, known, changed)
+    }
+  }
+
+  // Whether the worker of a run has not applied a batch yet: a batch is removed once applied
+  private async pending(run: string): Promise<boolean> {
+    return (await readdir(join(this.options.stagingRoot, run)).catch(() => [])).length > 0
+  }
+
+  // Tries the sync of a sandbox again later, once: the batch of a run that is pending goes then
+  private retryLater(sandbox: string): void {
+    if (this.retries.has(sandbox)) {
+      return
+    }
+    const timer = setTimeout(() => {
+      this.retries.delete(sandbox)
+      void this.follow(sandbox)
+    }, this.options.retryMs ?? RETRY_MS)
+    timer.unref?.()
+    this.retries.set(sandbox, timer)
+  }
+
+  /**
+   * Stages and sends the batch of one run. Without a record of what the services have, every
+   * file of the sandbox goes. A batch over the caps is not staged: then only the changed paths
+   * go, which may leave a file reverted to the commit stale, and they are the record from now.
+   */
+  private async sendTo(
+    run: Run,
+    sandbox: string,
+    files: SandboxFiles,
+    known: Set<string> | undefined,
+    changed: Set<string>
+  ): Promise<void> {
+    // no record of what the services have: every file may differ from what they got
+    let paths = known ? new Set([...known, ...changed]) : new Set([...(await this.allFiles(files)), ...changed])
+    let changes: FileChanges | undefined
+    try {
+      changes = await this.stage(run.id, files, [...paths])
+    } catch (e) {
+      if (!(e instanceof BatchTooLargeError)) {
+        this.log(`the changes of ${sandbox} are not synced to ${run.id}: ${getErrorMessage(e)}`)
+        return
+      }
+      this.log(
+        `the files of ${sandbox} are more than a batch takes, ${run.id} gets the changed files only: a file reverted to the commit may be stale`
+      )
+      paths = changed
       try {
         changes = await this.stage(run.id, files, [...paths])
-      } catch (e) {
-        // what is staged is removed: the next batch brings these paths again
-        this.log(`the changes of ${sandbox} are not synced to ${run.id}: ${getErrorMessage(e)}`)
-        continue
+      } catch (again) {
+        this.log(`the changes of ${sandbox} are not synced to ${run.id}: ${getErrorMessage(again)}`)
+        return
       }
-      if (!changes) {
-        this.differing.set(run.id, changed)
-        continue
-      }
-      if (this.options.send(run.id, changes)) {
-        this.differing.set(run.id, changed)
-      } else {
-        // the services did not take them: the next batch has them still
-        this.differing.set(run.id, paths)
-        await this.remove(join(changes.dir, '..'))
-      }
+    }
+    if (!changes) {
+      this.differing.set(run.id, changed)
+      return
+    }
+    if (this.options.send(run.id, changes)) {
+      this.differing.set(run.id, changed)
+    } else {
+      // the services did not take them: the next batch has them still
+      this.differing.set(run.id, paths)
+      await this.remove(join(changes.dir, '..'))
     }
   }
 
@@ -242,6 +295,8 @@ export class SandboxSync {
           } else if (raw.stream) {
             await pipeline(raw.stream, createWriteStream(target))
           }
+          // the exec bit is kept: a script the services run is still executable after the sync
+          await chmod(target, stat.exec ? 0o755 : 0o644)
           written.push(path)
         } catch (e) {
           // a file that changed or can not be read: the next batch brings it

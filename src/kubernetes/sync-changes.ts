@@ -43,7 +43,7 @@ export function getChangeTarget(
  *   differs, so a file a pod mounts keeps its inode.
  * - Nothing is written or removed through a link, or where a file is in the way of a folder:
  *   each folder on the way is checked from `$2` down, one component at a time. Such a path, and
- *   one with a `..` segment or a leading `/`, is skipped and reported as `skipped <path>: <why>`.
+ *   one with a `.` or `..` segment or a leading `/`, is skipped and reported as `skipped <path>: <why>`.
  * The staged folder goes at the end.
  */
 export const SYNC_CHANGES = `src="$1"
@@ -75,7 +75,7 @@ if [ -f "$src/deleted" ]; then
   tr '\\0' '\\n' < "$src/deleted" | while IFS= read -r p || [ -n "$p" ]; do
     if [ -z "$p" ]; then continue; fi
     case "$p" in
-      /*|..|../*|*/..|*/../*) echo "skipped $p: not a path of the sandbox"; continue ;;
+      /*|.|./*|*/.|*/./*|..|../*|*/..|*/../*) echo "skipped $p: not a path of the sandbox"; continue ;;
     esac
     keep=
     for m in "$@"; do
@@ -90,7 +90,7 @@ if [ -d "$src/files" ]; then
   find "$src/files" -type f | while IFS= read -r s; do
     f="\${s#"$src/files/"}"
     case "$f" in
-      /*|..|../*|*/..|*/../*) echo "skipped $f: not a path of the sandbox"; continue ;;
+      /*|.|./*|*/.|*/./*|..|../*|*/..|*/../*) echo "skipped $f: not a path of the sandbox"; continue ;;
     esac
     if ! walk "$f" yes; then echo "skipped $f: a link or a file is in its way"; continue; fi
     t="$dst/$f"

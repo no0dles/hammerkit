@@ -1,11 +1,11 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync, existsSync, mkdirSync, writeFileSync } from 'fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, existsSync, mkdirSync, statSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { FileChanges } from '../runtime/runtime'
 import type { Run } from './runs'
 import type { SandboxFiles } from './sandbox-files'
-import { SandboxSync, unsafePath } from './sandbox-sync'
+import { MAX_BATCH_BYTES, SandboxSync, unsafePath } from './sandbox-sync'
 
 const run = (id: string, owner = { iss: 'https://idp.corp', sub: 'alice' }): Run =>
   ({
@@ -25,6 +25,8 @@ interface SandboxState {
   sizes?: Record<string, number>
   // files that can not be read
   unreadable?: string[]
+  // the files with the exec bit
+  execs?: string[]
 }
 
 // the files of a sandbox as its changes and its tree say them
@@ -34,7 +36,13 @@ function sandboxFiles(state: SandboxState) {
       state.changed.map((change) => ({ ...change, status: 'modified', additions: null, deletions: null })),
     stat: async (path: string) =>
       path in state.files
-        ? { path, type: 'file', size: state.sizes?.[path] ?? 1, exec: false, modifiedAt: '' }
+        ? {
+            path,
+            type: 'file',
+            size: state.sizes?.[path] ?? 1,
+            exec: state.execs?.includes(path) ?? false,
+            modifiedAt: '',
+          }
         : undefined,
     raw: async (path: string) => {
       if (state.unreadable?.includes(path)) {
@@ -60,6 +68,8 @@ describe('unsafePath', () => {
     expect(unsafePath('C:/x')).toBeDefined()
     expect(unsafePath('../x.ts')).toBeDefined()
     expect(unsafePath('src/../../x.ts')).toBeDefined()
+    expect(unsafePath('./x.ts')).toBeDefined()
+    expect(unsafePath('src/./x.ts')).toBeDefined()
     expect(unsafePath('')).toBeDefined()
   })
 
@@ -78,7 +88,7 @@ describe('SandboxSync', () => {
     rmSync(staging, { recursive: true, force: true })
   })
 
-  function syncing(state: SandboxState, up: Run[], accept = () => true) {
+  function syncing(state: SandboxState, up: Run[], accept = () => true, retryMs = 60_000) {
     const sent: { run: string; changes: FileChanges }[] = []
     const log = vi.fn()
     const sync = new SandboxSync({
@@ -89,6 +99,7 @@ describe('SandboxSync', () => {
         return accept()
       },
       stagingRoot: staging,
+      retryMs,
       log,
     })
     return { sync, sent, log }
@@ -110,6 +121,8 @@ describe('SandboxSync', () => {
     const state = { changed: [{ path: 'a.ts' }], files: { 'a.ts': 'A' } }
     const { sync, sent } = syncing(state, [run('run_1')])
     await sync.follow('sbx_1')
+    // the worker applies the batch and removes it
+    rmSync(join(staging, 'run_1'), { recursive: true, force: true })
     state.changed = []
     await sync.follow('sbx_1')
     // a file that is back at the commit is sent once more, so the services get it too
@@ -210,6 +223,67 @@ describe('SandboxSync', () => {
     await Promise.all([first, second])
     expect(sent).toHaveLength(1)
     expect(sent[0].changes.written.sort()).toEqual(['a.ts', 'b.ts'])
+  })
+
+  it('stages an executable file with the exec bit, and any other file without it', async () => {
+    const state: SandboxState = {
+      changed: [{ path: 'run.sh' }, { path: 'a.ts' }],
+      files: { 'run.sh': 'echo', 'a.ts': 'A' },
+      execs: ['run.sh'],
+    }
+    const { sync, sent } = syncing(state, [run('run_1')])
+    await sync.follow('sbx_1')
+    const dir = sent[0].changes.dir
+    expect(statSync(join(dir, 'run.sh')).mode & 0o777).toBe(0o755)
+    expect(statSync(join(dir, 'a.ts')).mode & 0o777).toBe(0o644)
+  })
+
+  it('keeps one batch unapplied per run: a batch waits while the last one is still staged, and carries its paths', async () => {
+    const state: SandboxState = { changed: [{ path: 'a.ts' }], files: { 'a.ts': 'A' } }
+    const { sync, sent } = syncing(state, [run('run_1')])
+    await sync.follow('sbx_1')
+    expect(sent).toHaveLength(1)
+    // the worker has not applied the first batch: its folder is still staged
+    state.changed = [{ path: 'b.ts' }]
+    state.files = { 'a.ts': 'A', 'b.ts': 'B' }
+    await sync.follow('sbx_1')
+    expect(sent).toHaveLength(1)
+    // the worker applied it, and removes the folder: the next batch carries a.ts and b.ts
+    rmSync(join(staging, 'run_1'), { recursive: true, force: true })
+    state.changed = []
+    await sync.follow('sbx_1')
+    expect(sent).toHaveLength(2)
+    expect(sent[1].changes.written.sort()).toEqual(['a.ts', 'b.ts'])
+  })
+
+  it('sends the waiting changes by itself once the worker applied the batch, without another change', async () => {
+    const state: SandboxState = { changed: [{ path: 'a.ts' }], files: { 'a.ts': 'A' } }
+    const { sync, sent } = syncing(state, [run('run_1')], () => true, 10)
+    await sync.follow('sbx_1')
+    state.changed = [{ path: 'b.ts' }]
+    state.files = { 'a.ts': 'A', 'b.ts': 'B' }
+    await sync.follow('sbx_1')
+    rmSync(join(staging, 'run_1'), { recursive: true, force: true })
+    await vi.waitFor(() => expect(sent).toHaveLength(2))
+    expect(sent[1].changes.written.sort()).toEqual(['a.ts', 'b.ts'])
+  })
+
+  it('sends only the changed files when the whole sandbox is over the cap, and records them as the baseline', async () => {
+    const state: SandboxState = {
+      changed: [{ path: 'a.ts' }],
+      files: { 'big.bin': 'x', 'a.ts': 'A' },
+      sizes: { 'big.bin': MAX_BATCH_BYTES + 1 },
+    }
+    const { sync, sent, log } = syncing(state, [run('run_1')])
+    await sync.follow('sbx_1')
+    expect(sent.map((batch) => batch.changes.written)).toEqual([['a.ts']])
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('may be stale'))
+    // the record is the changed paths now, so the next batch does not try the whole tree again
+    rmSync(join(staging, 'run_1'), { recursive: true, force: true })
+    state.changed = [{ path: 'c.ts' }]
+    state.files = { ...state.files, 'c.ts': 'C' }
+    await sync.follow('sbx_1')
+    expect(sent[1].changes.written.sort()).toEqual(['a.ts', 'c.ts'])
   })
 
   it('forget removes what was staged for a run, and sweep removes the staging root', async () => {

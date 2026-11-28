@@ -84,6 +84,16 @@ describe.runIf(busybox)('the scripts of the runner, under a real busybox', () =>
     expect(condition(), what).toBe(true)
   }
 
+  // whether the process group `pid` exists (signal 0 only asks)
+  function groupAlive(pid: number): boolean {
+    try {
+      process.kill(-pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+
   it('runs a command apart, follows a partial line from an offset, and writes the exit code after the output', async () => {
     expect(start(`printf 'one\\ntw'; sleep 1; printf 'o\\n'; echo oops >&2; exit 7`)).toBe('started')
     expect(status()).toBe('running')
@@ -124,7 +134,8 @@ describe.runIf(busybox)('the scripts of the runner, under a real busybox', () =>
   it('kills the process group of a cancelled command, and marks it cancelled', async () => {
     expect(start(`sleep 30 & sleep 30`)).toBe('started')
     const pid = Number(readFileSync(join(directory, 'pid'), 'utf8').split(' ')[1])
-    expect(() => process.kill(-pid, 0)).not.toThrow()
+    // the pid is written as the start runs `setsid` in the background, which makes the group a moment later
+    await until(() => groupAlive(pid), 'the group of the command runs')
     expect(sh(scripts.cancel, [directory]).status).toBe(0)
     await until(() => {
       try {

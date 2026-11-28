@@ -508,6 +508,23 @@ describe('sandboxes api', () => {
       })
     })
 
+    it('refuses restart on a host, whose services run on the files of the sandbox already', async () => {
+      const accepting: RunExecutor = { execute: async () => undefined }
+      await withApi('sandboxes-api-restart', accepting, async (api) => {
+        const sandbox = await (await create(api)).json()
+        const hash = await publishService(api, ['    envs: { AT: "eu" }'])
+        const refused = await api.call('POST', '/v1/runs', {
+          sub: 'alice',
+          body: { definition: hash, services: ['web'], restart: ['web'], source: { type: 'sandbox', id: sandbox.id } },
+        })
+        expect(refused.status).toBe(400)
+        expect((await refused.json()).error).toMatch(/restart: this server \(backend host\) has no file sync/)
+        // without restart the same run starts
+        const plain = await serviceOn(api, sandbox.id, hash)
+        expect(plain.status).toBeLessThan(300)
+      })
+    })
+
     it('keeps a service that reads a secret off its endpoints, as runs.secretNetwork says', async () => {
       const accepting: RunExecutor = { execute: async () => undefined }
       // no network of its own: a service with the default network asks for open, which this policy refuses first
