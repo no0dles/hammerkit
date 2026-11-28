@@ -251,6 +251,28 @@ describe('SandboxRegistry', () => {
     })
   })
 
+  it('does not write over a file the sandbox has, that it does not count as a change', async () => {
+    // an ignored file is no change: the sandbox is clean with it, and the checkout over the
+    // tracked file of the ref would overwrite it
+    writeFileSync(join(repository, '.gitignore'), 'node_modules\nlocal.cfg\n')
+    git(repository, 'commit', '--quiet', '-am', 'ignore local.cfg')
+    git(repository, 'checkout', '--quiet', 'next')
+    writeFileSync(join(repository, 'local.cfg'), 'from-next\n')
+    git(repository, 'add', '-f', 'local.cfg')
+    git(repository, 'commit', '--quiet', '-m', 'track local.cfg')
+    git(repository, 'checkout', '--quiet', 'main')
+    const sandboxes = registryWith()
+    const sandbox = await sandboxes.create(alice, REPO, 'main')
+    const local = join((await sandboxes.attach(sandbox.id, root)).directory, 'local.cfg')
+    writeFileSync(local, 'mine\n')
+    expect((await sandboxes.state(sandbox.id)).clean).toBe(true)
+    await expect(sandboxes.fetch(alice, sandbox.id, 'next')).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringMatching(/local\.cfg/),
+    })
+    expect(readFileSync(local, 'utf8')).toBe('mine\n')
+  })
+
   it('says what is wrong with a ref', async () => {
     const sandboxes = registryWith()
     await expect(sandboxes.create(alice, REPO, 'missing')).rejects.toMatchObject({

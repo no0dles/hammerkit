@@ -104,7 +104,11 @@ export async function connectSandbox(
 // A client that starts with a repository and ref takes a sandbox of the caller's of the same
 // that nobody changed and no run holds, checked out at the ref again, rather than creating
 // one on every start: sandboxes stay until they are deleted, and only a few are allowed.
-async function reuseSandbox(connection: ServerConnection, repo: string, ref: string): Promise<SandboxView | undefined> {
+export async function reuseSandbox(
+  connection: ServerConnection,
+  repo: string,
+  ref: string
+): Promise<SandboxView | undefined> {
   const build = { hash: '', shell: DEFAULT_SHELL_TASK }
   for (const candidate of await SandboxClient.list(connection)) {
     if (candidate.repo !== repo || candidate.ref !== ref || candidate.busy) {

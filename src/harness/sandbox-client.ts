@@ -232,12 +232,14 @@ export class SandboxClient {
     return (await json<{ sandboxes: SandboxView[] }>(await call(connection, 'GET', '/v1/sandboxes'))).sandboxes
   }
 
-  // checks out the ref again, what changed in the sandbox is gone: the same however often it comes
+  // checks out the ref again, and the server refuses that over changes of the sandbox. Not sent
+  // again after a lost answer: the server may have moved the sandbox already, and a second
+  // fetch would move it again, past what the agent did since.
   static async fetch(connection: ServerConnection, id: string, ref: string): Promise<SandboxView> {
     return json(
       await call(connection, 'POST', `/v1/sandboxes/${encodeURIComponent(id)}/fetch`, {
         body: { ref },
-        repeat: 'always',
+        repeat: 'unsent',
       })
     )
   }
@@ -259,8 +261,9 @@ export class SandboxClient {
     return Buffer.from(await response.arrayBuffer())
   }
 
+  // not sent again after a lost answer: a write sent again would write over what the agent did since
   async writeRaw(path: string, content: string | Uint8Array): Promise<EditedFile> {
-    return json(await call(this.connection, 'PUT', this.file(path), { raw: content }))
+    return json(await call(this.connection, 'PUT', this.file(path), { raw: content, repeat: 'unsent' }))
   }
 
   // numbered lines, like `cat -n`

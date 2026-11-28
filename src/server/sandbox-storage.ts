@@ -4,7 +4,7 @@ import { chmod, copyFile, lstat, mkdir, readdir, readlink, rm, stat, utimes } fr
 import { join, relative, sep } from 'path'
 import { git, isValidRef } from './git-checkout'
 import { SandboxContainers } from './sandbox-docker'
-import { HostSandboxFiles, PatchAuthor, SandboxFiles, SandboxGit } from './sandbox-files'
+import { HostSandboxFiles, PatchAuthor, SandboxFileError, SandboxFiles, SandboxGit } from './sandbox-files'
 
 // how many directories the walk reads at once, and how many entries of one it looks at at once
 const WALK_DIRECTORIES = 16
@@ -335,14 +335,45 @@ export class HostSandboxStorage implements SandboxStorage {
       fetch.signal,
       'fetch'
     )
-    await this.git(
-      id,
-      ['checkout', '--quiet', ...(force ? ['--force'] : []), 'FETCH_HEAD'],
-      fetch.env,
-      fetch.signal,
-      'check out'
-    )
+    try {
+      // git takes an ignored file of the sandbox for expendable and writes over it, which the
+      // state of the sandbox does not count as a change: it refuses that instead
+      await this.git(
+        id,
+        ['checkout', '--quiet', ...(force ? ['--force'] : ['--no-overwrite-ignore']), 'FETCH_HEAD'],
+        fetch.env,
+        fetch.signal,
+        'check out'
+      )
+    } catch (e) {
+      const ignored = force ? undefined : await this.ignoredInTheWay(id, fetch)
+      if (ignored === undefined) {
+        throw e
+      }
+      throw new SandboxFileError(
+        409,
+        `${ignored} is ignored in the sandbox and ${fetch.ref} has it too: a fetch would overwrite it, ` +
+          'move or delete it first'
+      )
+    }
     return (await this.git(id, ['rev-parse', 'HEAD'], fetch.env, fetch.signal, 'read')).trim()
+  }
+
+  // The first file the sandbox has that `.gitignore` leaves out and the ref has, which a
+  // checkout over it would write over. Read only once a checkout was refused.
+  private async ignoredInTheWay(id: string, fetch: SandboxFetch): Promise<string | undefined> {
+    // a sandbox with node_modules lists many files
+    const list = (args: string[]) =>
+      this.git(id, args, fetch.env, fetch.signal, 'read', { maxBuffer: 64 * 1024 * 1024 }).then(
+        (out) => out.split('\0'),
+        () => [] as string[]
+      )
+    const ignored = await list(['ls-files', '-z', '--others', '--ignored', '--exclude-standard'])
+    if (ignored.every((path) => path === '')) {
+      return undefined
+    }
+    const tracked = new Set(await list(['ls-tree', '-r', '-z', '--name-only', 'FETCH_HEAD']))
+    return ignored.find((path) => path !== '' && tracked.has(path))
   }
 
   // One hold of the sandbox from the commit to the push: a prune in between would remove the
