@@ -1,3 +1,10 @@
+# [2.1.0](https://github.com/no0dles/hammerkit/compare/v2.0.0...v2.1.0) (2026-11-29)
+
+
+### Features
+
+* **server:** public paths of an endpoint skip the server's sign-in ([#193](https://github.com/no0dles/hammerkit/issues/193)) ([6bed57d](https://github.com/no0dles/hammerkit/commit/6bed57d40f26f8590e4fae30d06ade747ab4f076))
+
 # [2.1.0-next.22](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.21...v2.1.0-next.22) (2026-11-29)
 
 

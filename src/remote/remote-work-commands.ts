@@ -27,7 +27,7 @@ import {
 import type { LogLine } from '../server/run-logs'
 import { formatDuration, formatSize } from '../utils/units'
 import type { Run } from '../server/runs'
-import { parseEndpoint } from '../harness/service-tools'
+import { parseEndpoint, parsePublicPath } from '../harness/service-tools'
 import { showUrl } from '../harness/reconnect'
 import { dirname, join, posix, resolve } from 'path'
 import { mkdir, mkdtemp, rm } from 'fs/promises'
@@ -909,6 +909,13 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
     )
     .addOption(
       new Option(
+        '--public-path <run:service:port=paths>',
+        'paths of an endpoint that need no sign-in of the server, for an app that signs in on its own, such as ' +
+          'preview:web:8080=/mcp,/.well-known; the run is the --name of this run; may be given more than once'
+      ).argParser(collectOption)
+    )
+    .addOption(
+      new Option(
         '--ttl <duration>',
         'how long they stay once ready, such as 2h, then they are removed; the server default when left out'
       )
@@ -958,6 +965,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
       guarded('Remote up was not successful', async (services: string[], options) => {
         const { definition, local } = await runDefinition(options)
         const endpoints = ((options.endpoint ?? []) as string[]).map(parseEndpoint)
+        const publicPaths = ((options.publicPath ?? []) as string[]).map(parsePublicPath)
         const source = await refSource(options)
         const { name: serverName, server } = await getServer(options.server, 'with --server <name>')
         const connection = getServerConnection(environment, serverName, server)
@@ -967,6 +975,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
             definition,
             services,
             endpoints,
+            ...(publicPaths.length > 0 ? { publicPaths } : {}),
             ...(options.ttl ? { ttl: options.ttl } : {}),
             ...(options.sleepTtl ? { sleepTtl: options.sleepTtl } : {}),
             ...(options.name ? { name: options.name } : {}),

@@ -62,6 +62,8 @@ import {
   mayOpenEndpoints,
   mayPublishEndpoints,
   refuseEndpoints,
+  refusePublicPaths,
+  refusePublicSecrets,
   toRunEndpoints,
 } from './service-runs'
 import { formatDuration, parseDuration, parseSize } from '../utils/units'
@@ -514,8 +516,16 @@ export function runsTheSame(
 ): boolean {
   const sorted = (values: string[]) => JSON.stringify([...values].sort())
   const options = (value: object | undefined) => JSON.stringify(value ?? {}, Object.keys(value ?? {}).sort())
+  // the public paths are part of an endpoint: a run that opens other paths is not the same run
   const endpoints = (spec: Pick<ServiceRunSpec, 'endpoints'>) =>
-    JSON.stringify(spec.endpoints.map((endpoint) => [endpoint.service, endpoint.port, endpoint.host]))
+    JSON.stringify(
+      spec.endpoints.map((endpoint) => [
+        endpoint.service,
+        endpoint.port,
+        endpoint.host,
+        sorted(endpoint.publicPaths ?? []),
+      ])
+    )
   return (
     !!run.up &&
     run.source.type === 'ref' &&
@@ -784,6 +794,17 @@ async function startRun(
       return
     }
   }
+  // a service run is named after its branch unless it says, and its endpoints after that
+  const serviceName =
+    request.services.length > 0
+      ? request.name ??
+        getServiceRunName(request.source.type === 'ref' ? request.source.ref : (sandbox as Sandbox | undefined)?.ref)
+      : ''
+  const misnamed = refusePublicPaths(request, serviceName)
+  if (misnamed) {
+    send(res, 400, { error: misnamed })
+    return
+  }
   // the accounts of a run are read from the files it is pinned to, with the engine
   const bundle = version.plan ? await definitions.files(version) : undefined
   if (!version.plan || !bundle) {
@@ -814,7 +835,8 @@ async function startRun(
   }
   const refused =
     refuseArguments(request, planned.plan, sandbox ? sandboxes.policy : planning.policy) ??
-    refuseEndpoints(request, planned.plan, config.runs.secretNetwork === 'open')
+    refuseEndpoints(request, planned.plan, config.runs.secretNetwork === 'open') ??
+    refusePublicSecrets(request, planned.plan)
   if (refused) {
     log(`refuse run iss=${principal.iss} sub=${principal.sub}: ${refused}`)
     send(res, 400, { error: refused })
@@ -891,12 +913,6 @@ async function startRun(
     }
     planned = pinned
   }
-  // a service run is named after its branch unless it says, and its endpoints after that
-  const serviceName =
-    request.services.length > 0
-      ? request.name ??
-        getServiceRunName(request.source.type === 'ref' ? request.source.ref : (sandbox as Sandbox | undefined)?.ref)
-      : ''
   const up =
     request.services.length > 0
       ? {
@@ -907,7 +923,8 @@ async function startRun(
           endpoints: toRunEndpoints(
             request.endpoints,
             getEndpointHosts(serviceName, principal, request.endpoints),
-            endpointUrl
+            endpointUrl,
+            request.publicPaths
           ),
           ...(request.restart?.length ? { restart: request.restart } : {}),
         }
