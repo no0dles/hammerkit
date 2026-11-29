@@ -844,7 +844,7 @@ describe('RunRegistry service runs', () => {
       const executor = {
         ...base.executor,
         syncFiles: (run: Run, changes: FileChanges) => {
-          synced.push(`${run.id} ${changes.dir} ${changes.written.join(',')}`)
+          synced.push(`${run.id} ${changes.written.join(',')}`)
           return true
         },
       }
@@ -856,15 +856,17 @@ describe('RunRegistry service runs', () => {
       base.started[0].up([target(4100)])
       expect(registry.upOn('sbx_1').map((candidate) => candidate.id)).toEqual([run.id])
       expect(registry.upOn('sbx_2')).toEqual([])
-      expect(registry.syncFiles(run.id, { dir: '/s/1/files', written: ['a.ts'], deleted: [], restart: false })).toBe(
-        true
-      )
-      expect(synced).toEqual([`${run.id} /s/1/files a.ts`])
+      expect(
+        registry.syncFiles(run.id, { archive: Buffer.alloc(0), written: ['a.ts'], deleted: [], restart: false })
+      ).toBe(true)
+      expect(synced).toEqual([`${run.id} a.ts`])
       // no move: the run stays at its tree, and its services are the same
       expect(registry.get(alice, run.id)).toMatchObject({ state: 'up', source: { tree: 't1' } })
       expect(registry.get(alice, run.id)?.moves).toBeUndefined()
       expect(base.started).toHaveLength(1)
-      expect(registry.syncFiles('run_unknown', { dir: '/s', written: [], deleted: [], restart: false })).toBe(false)
+      expect(
+        registry.syncFiles('run_unknown', { archive: Buffer.alloc(0), written: [], deleted: [], restart: false })
+      ).toBe(false)
     })
 
     it('takes the restart list with its services, and keeps it as they were named', async () => {
@@ -1320,7 +1322,7 @@ describe('the changed files of a sandbox on service runs of one name', () => {
     await tick()
     started[1].up([target(4101)])
     await vi.waitFor(() => expect(registry.get(alice, first.id)).toMatchObject({ stoppedBy: 'replaced' }))
-    const changes: FileChanges = { dir: '/staged/1/files', written: ['a.ts'], deleted: [], restart: false }
+    const changes: FileChanges = { archive: Buffer.alloc(0), written: ['a.ts'], deleted: [], restart: false }
     expect(registry.upOn('sbx_1').map((run) => run.id)).toEqual([second.id])
     expect(registry.syncFiles(first.id, changes)).toBe(false)
     expect(registry.syncFiles(second.id, changes)).toBe(true)

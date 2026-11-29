@@ -92,8 +92,6 @@ export interface SandboxRunOptions {
   started?: (run: Run) => Promise<void>
   // a service run on a cluster is told when its execution ended, so what was kept for it goes
   ended?: (run: Run) => Promise<void>
-  // the folder of the server the changes of the sandbox are staged in, one folder per run
-  staging?: string
 }
 
 /**
@@ -212,16 +210,15 @@ export class HostExecutor implements RunExecutor {
 
   /**
    * Hands the changed files of a sandbox to the process of a service run that is up here, which
-   * syncs them into its services (see run-worker). False when no process of the run runs here.
+   * syncs them into its services (see run-worker). The archive goes in the line itself, so
+   * nothing is staged on this server. False when no process of the run runs here.
    */
   syncChildFiles(runId: string, changes: FileChanges): boolean {
     const child = this.children.get(runId)
-    const staging = this.options.sandboxes?.staging
-    if (!child?.stdin || !staging) {
+    if (!child?.stdin) {
       return false
     }
-    // the worker removes the batch folder only inside the staging folder of the run it is in
-    child.stdin.write(`sync ${JSON.stringify({ staging: join(staging, runId), changes })}\n`)
+    child.stdin.write(`sync ${JSON.stringify({ ...changes, archive: changes.archive.toString('base64') })}\n`)
     return true
   }
 

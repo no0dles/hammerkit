@@ -1363,17 +1363,13 @@ export async function startServer(
   // a local task of a host runs as the user of this server: what it can write is never served
   const localTasksOnHost = config.backend.type === 'host' && config.runtimes.includes('local')
   // a service run from a sandbox on a cluster gets the changed files of the sandbox into its
-  // services, batched (SandboxFollow), as the changes that differ from the commit
-  const sandboxSyncStaging = join(storage, 'sandboxes', 'sync')
+  // services, batched (SandboxFollow), as the files that changed since the services last got theirs
   const sandboxSync: SandboxSync = new SandboxSync({
     files: (owner, id) => sandboxes.registry.files(owner, id),
     upOn: (id) => registry.upOn(id),
     send: (run, changes) => registry.syncFiles(run, changes),
-    stagingRoot: sandboxSyncStaging,
     log,
   })
-  // what a server that stopped staged is no batch of any run now
-  await sandboxSync.sweep()
   const executorOptions = {
     definitions,
     planning,
@@ -1386,7 +1382,6 @@ export async function startServer(
       network: config.sandboxes.network,
       started: async (run: Run): Promise<void> => sandboxSync.started(run),
       ended: async (run: Run): Promise<void> => sandboxSync.forget(run.id),
-      staging: sandboxSyncStaging,
     },
     localTasksOnHost,
     ...(config.backend.type === 'host' && config.backend.capabilities
@@ -1630,7 +1625,6 @@ export async function startServer(
       clearInterval(sweepingArtifacts)
       proposals.close()
       follower.close()
-      sandboxSync.close()
       await registry.close()
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()))
