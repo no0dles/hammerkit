@@ -1038,15 +1038,22 @@ describe('kubernetes backend', () => {
     const up = { services: ['web'], ttl: 1000, name: 'main', endpoints: [] }
     const context: RunContext = { emit: () => undefined, signal: new AbortController().signal }
 
-    it('holds nothing of the caller, and starts from a branch only', async () => {
+    it('holds nothing of the caller', async () => {
       const executor = new KubernetesExecutor(config(), {}, {} as any)
       const serviceRun = { id: 'run_1', owner, source: ref, up } as unknown as Run
       expect(executor.excludes(serviceRun, { ...serviceRun, id: 'run_3' })).toBe(false)
       expect(executor.excludes(serviceRun, { id: 'run_4', owner, source: ref } as unknown as Run)).toBe(false)
+    })
+
+    it('accepts a service run from a sandbox, which runs in its namespace on the files it has', async () => {
+      const executor = new KubernetesExecutor(config(), {}, {} as any)
+      const started: unknown[][] = []
+      ;(executor as any).host = { execute: async (...args: unknown[]) => void started.push(args) }
       const sandbox = { type: 'sandbox', id: 'sbx_1', repo: 'r', commit: 'c', tree: 't' } as Run['source']
-      await expect(
-        executor.execute({ id: 'run_2', owner, source: sandbox, up } as unknown as Run, context)
-      ).rejects.toThrow(/starts from a branch/)
+      const serviceRun = { id: 'run_2', owner, source: sandbox, up } as unknown as Run
+      await executor.execute(serviceRun, context)
+      expect(started).toEqual([[serviceRun, context]])
+      expect(executor.movesBeside(serviceRun)).toBe(true)
     })
 
     it('removes the namespaces of service runs no run is in when the server starts', async () => {

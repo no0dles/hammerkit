@@ -328,15 +328,15 @@ the app up for a person to check the change, or to try it out itself:
 
 | Tool | Parameters | What it does |
 | --- | --- | --- |
-| `services_up` | `services`, `endpoints` (`service:port`, such as `web:8080`), `ttl`, `sleepTtl`, `name`, `branch` | Starts the services of the published build file with the files of the sandbox, or of a pushed `branch` of its repository, and answers once they are up: the address of each endpoint and until when they stay. The same `name` again replaces the run and keeps its addresses. |
+| `services_up` | `services`, `endpoints` (`service:port`, such as `web:8080`), `ttl`, `sleepTtl`, `name`, `branch`, `restart` | Starts the services of the published build file with the files of the sandbox, or of a pushed `branch` of its repository, and answers once they are up: the address of each endpoint and until when they stay. On a Kubernetes server, services from the sandbox follow its edits, a few seconds after each one: the changed files go into the services that watch their files, and the services named in `restart` start again with them. The same `name` again replaces the run and keeps its addresses. |
 | `endpoint_get` | `run`, `path`, `service` | A `GET` of a path of an endpoint of the run, signed in as the agent: its status and the first 20000 characters of the body (at most 256 KiB of it is read, the rest is not downloaded). Only at the addresses the server gave the run, so the token goes nowhere else. |
 | `services_stop` | `run` | Takes the services down. |
 
 The agent's identity needs an `endpoints` level `publish` for the repository to name
 endpoints, and the people who look need `open`, see
 [Who opens an endpoint](/docs/remote-compute/service-runs#who-opens-an-endpoint). On a
-Kubernetes backend a service run starts from a branch only: `push` first, then
-`services_up` with that `branch`.
+Kubernetes backend a service run starts from the files of the sandbox as they are, with no
+`push` first; `branch` starts it from a pushed branch instead.
 
 ## What is not covered yet
 

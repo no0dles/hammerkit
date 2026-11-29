@@ -7,6 +7,7 @@ import type { RunStore } from './run-store'
 import { LogIndex } from './run-logs'
 import { formatDuration } from '../utils/units'
 import type { PodLogCursor } from '../kubernetes/follow-pod-logs'
+import type { FileChanges } from '../runtime/runtime'
 
 export type RunState =
   | 'awaiting-approval'
@@ -88,6 +89,10 @@ export interface ServiceRunSpec {
   name: string
   // the ports published at hosts of their own
   endpoints: RunEndpoint[]
+  // the services that start again with the files of their sandbox when it changes, as those of
+  // a service run from a sandbox on a cluster do (see RunRegistry.syncFiles); the others keep
+  // the files they started with
+  restart?: string[]
 }
 
 export interface RunEndpoint {
@@ -345,6 +350,10 @@ export interface RunExecutor {
   // services it finds unchanged once the others are ready. Without, the services stop, their
   // volumes kept, and start again at the commit.
   movesBeside?(run: Run): boolean
+  // Hands the changed files of a sandbox to the services of a service run that is up, which
+  // sync them in place (see RunRegistry.syncFiles). False when the run's services can not take
+  // them here.
+  syncFiles?(run: Run, changes: FileChanges): boolean
 }
 
 // The server can not take the run now; `status` is what the caller is told
@@ -1274,6 +1283,28 @@ export class RunRegistry {
         entry.run.state !== 'up' &&
         entry.run.state !== 'asleep'
     )?.run.id
+  }
+
+  // The service runs of a sandbox that take its changed files: up, and not replaced or stopped
+  // (a run of the same name that replaces one stops it, and it is still up until it ended, so
+  // only the newest of a name syncs). A host's executor takes none: its sandbox's files are live.
+  upOn(sandbox: string): Run[] {
+    if (!this.options.executor.syncFiles) {
+      return []
+    }
+    return [...this.entries.values()]
+      .filter((entry) => entry.run.state === 'up' && !entry.run.stoppedBy && onSandbox(entry.run, sandbox))
+      .map((entry) => this.copy(entry.run))
+  }
+
+  // Hands the changed files of a sandbox to the services of a service run that is up. False when
+  // the run is not known here, is stopped, or its executor can not take them.
+  syncFiles(id: string, changes: FileChanges): boolean {
+    const entry = this.entries.get(id)
+    if (!entry || entry.run.stoppedBy) {
+      return false
+    }
+    return this.options.executor.syncFiles?.(this.copy(entry.run), changes) ?? false
   }
 
   // Cancels every run on a sandbox and resolves when none of them runs anymore.

@@ -1155,6 +1155,41 @@ describe('HostExecutor', () => {
       expect(text).not.toContain('changed-after-the-approval')
     })
 
+    it('copies the files of a service run on a cluster, and mounts no claim of the sandbox', async () => {
+      const hash = await publish({ '.hammerkit.yaml': 'services:\n  web:\n    image: node:22\n    cmd: sleep 60\n' })
+      writeFileSync(join(files, 'input.txt'), 'edited-in-the-sandbox')
+      const tree = (await sandboxes.state(sandboxId)).tree
+      // what the placement gets: the claim, and the copy of the files it takes up, read before the run ends
+      const prepared: { claim: unknown; input: string }[] = []
+      const placement: HostExecutorOptions['placement'] = {
+        prepare: async (_run, _context, where) => {
+          const { root, claim } = where as { root: string; claim?: unknown }
+          prepared.push({ claim, input: readFileSync(join(root, 'input.txt'), 'utf8') })
+          throw new Error('the cluster is not here')
+        },
+        release: async () => undefined,
+      }
+      const executor = new HostExecutor({
+        ...options,
+        placement,
+        sandboxes: {
+          registry: sandboxes,
+          policy: { ...options.planning.policy, runtimes: ['docker', 'local'] },
+          network: 'open',
+        },
+      })
+      const serviceRun = sandboxRun(hash, {
+        source: { type: 'sandbox', id: sandboxId, repo: REPO, commit, tree },
+        tasks: [],
+        up: { services: ['web'], ttl: 60_000, name: 'preview', endpoints: [] },
+      })
+      const { error } = await executeWith(executor, serviceRun)
+      expect(error?.message).toBe('the cluster is not here')
+      expect(prepared).toHaveLength(1)
+      expect(prepared[0].claim).toBeUndefined()
+      expect(prepared[0].input).toBe('edited-in-the-sandbox')
+    })
+
     it('runs an approved run on a copy of the approved files, without the ignored files of the sandbox', async () => {
       // the last command reads the ignored file, and fails where it is not
       const hash = await publish({

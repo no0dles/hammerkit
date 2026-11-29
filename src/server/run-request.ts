@@ -130,6 +130,9 @@ export const runRequestSchema = z
       .array(z.object({ service: name, port: z.number().int().min(1).max(65535) }).strict())
       .max(MAX_ENDPOINTS)
       .default([]),
+    // the services that start again with the files of their sandbox after an edit of it; the
+    // others keep the files they started with (see ServiceRunSpec.restart)
+    restart: z.array(name).max(20).optional(),
   })
   .strict()
   .refine(
@@ -162,6 +165,14 @@ export const runRequestSchema = z
         request.endpoints.length === 0),
     { message: 'ttl, sleepTtl, name and endpoints are for a run of services', path: ['services'] }
   )
+  .refine((request) => (request.restart ?? []).every((service) => request.services.includes(service)), {
+    message: 'restart names services the run starts',
+    path: ['restart'],
+  })
+  .refine((request) => !request.restart?.length || request.source.type === 'sandbox', {
+    message: 'restart is for a service run from a sandbox, which changes with its files',
+    path: ['restart'],
+  })
   .refine(
     (request) =>
       new Set(request.endpoints.map((endpoint) => `${endpoint.service}:${endpoint.port}`)).size ===

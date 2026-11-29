@@ -33,7 +33,20 @@ export interface ArchiveWritten {
   root: string
 }
 
+// The files of a sandbox that changed while a service run that is up runs from it, as the
+// server stages them: `dir` holds each file that is there now at its path, `deleted` lists
+// the paths that are gone. `restart`: the service starts again with the files after the sync.
+export interface FileChanges {
+  dir: string
+  written: string[]
+  deleted: string[]
+  restart: boolean
+}
+
 export interface WorkRuntime<S> {
+  // a service of a service run that can take changed files of its sandbox (FileChanges); the
+  // runtimes that can't have none
+  syncFiles?(changes: FileChanges): Promise<void>
   initialize(item: State<S>): Promise<void>
   remove(environment: Environment): Promise<void>
   execute(environment: Environment, options: ExecuteOptions<S>): Promise<void>

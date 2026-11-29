@@ -144,7 +144,13 @@ describe('sandboxes api', () => {
 
   afterEach(() => rmSync(repository, { recursive: true, force: true }))
 
-  async function withApi(name: string, executor: RunExecutor | undefined, fn: (api: Api) => Promise<void>) {
+  async function withApi(
+    name: string,
+    executor: RunExecutor | undefined,
+    fn: (api: Api) => Promise<void>,
+    // changes the policy of the server for one test, and whether the test's build file is published
+    { change = (text: string) => text, publish = true }: { change?: (text: string) => string; publish?: boolean } = {}
+  ) {
     const key = createTestKey('ES256', 'k1')
     const idp = await startTestIssuer([key])
     try {
@@ -154,7 +160,7 @@ describe('sandboxes api', () => {
           file,
           `listen: { port: 0 }\nstorage: { directory: ${JSON.stringify(
             join(cwd, 'server-data')
-          )} }\nissuers:\n  - { issuer: "${idp.url}", audience: hammerkit }\n${policy.replace(
+          )} }\nissuers:\n  - { issuer: "${idp.url}", audience: hammerkit }\n${change(policy).replace(
             /ISSUER/g,
             `"${idp.url}"`
           )}`
@@ -186,16 +192,20 @@ describe('sandboxes api', () => {
             body: options.body === undefined ? undefined : JSON.stringify(options.body),
           }) as Promise<JsonResponse>
         try {
-          const published = await call('POST', '/v1/definitions', {
-            sub: 'bob',
-            body: { files: { '.hammerkit.yaml': buildFile } },
-          })
-          expect(published.status).toBe(201)
+          let hash = ''
+          if (publish) {
+            const published = await call('POST', '/v1/definitions', {
+              sub: 'bob',
+              body: { files: { '.hammerkit.yaml': buildFile } },
+            })
+            expect(published.status).toBe(201)
+            hash = (await published.json()).hash
+          }
           await fn({
             call,
             url: server.url,
             auth: () => auth(),
-            hash: (await published.json()).hash,
+            hash,
             log,
             files: (id) => join(cwd, 'server-data', 'sandboxes', 'files', id, 'files'),
             entitle: (change) => {
@@ -449,6 +459,100 @@ describe('sandboxes api', () => {
       expect(refused.status).toBe(400)
       expect((await refused.json()).error).toMatch(
         /region: reads \$REGION of the server, which it does not list in sandboxes.env.allow/
+      )
+    })
+  })
+
+  describe('a service run from a sandbox', () => {
+    // a build file of one service, with the lines of its definition
+    const publishService = async (api: Api, lines: string[]): Promise<string> => {
+      const published = await api.call('POST', '/v1/definitions', {
+        sub: 'bob',
+        body: {
+          files: {
+            '.hammerkit.yaml': [
+              'tasks:',
+              '  build:',
+              '    cmds: [echo build]',
+              'services:',
+              '  web:',
+              '    image: node:22',
+              '    cmd: sleep 60',
+              ...lines,
+              '',
+            ].join('\n'),
+          },
+        },
+      })
+      const answer = await published.json()
+      expect(published.status, JSON.stringify(answer)).toBe(201)
+      return answer.hash
+    }
+    const serviceOn = (api: Api, id: string, hash: string, endpoints: unknown[] = []) =>
+      api.call('POST', '/v1/runs', {
+        sub: 'alice',
+        body: { definition: hash, services: ['web'], endpoints, source: { type: 'sandbox', id } },
+      })
+
+    it('gives it the variables of the server that sandboxes.env lists, and no more', async () => {
+      const accepting: RunExecutor = { execute: async () => undefined }
+      await withApi('sandboxes-api-service-env', accepting, async (api) => {
+        const sandbox = await (await create(api)).json()
+        const refused = await serviceOn(api, sandbox.id, await publishService(api, ['    envs: { AT: "${REGION}" }']))
+        expect(refused.status).toBe(400)
+        expect((await refused.json()).error).toMatch(
+          /reads \$REGION of the server, which it does not list in sandboxes.env.allow/
+        )
+        const plain = await serviceOn(api, sandbox.id, await publishService(api, ['    envs: { AT: "eu" }']))
+        expect(plain.status).toBeLessThan(300)
+      })
+    })
+
+    it('refuses restart on a host, whose services run on the files of the sandbox already', async () => {
+      const accepting: RunExecutor = { execute: async () => undefined }
+      await withApi('sandboxes-api-restart', accepting, async (api) => {
+        const sandbox = await (await create(api)).json()
+        const hash = await publishService(api, ['    envs: { AT: "eu" }'])
+        const refused = await api.call('POST', '/v1/runs', {
+          sub: 'alice',
+          body: { definition: hash, services: ['web'], restart: ['web'], source: { type: 'sandbox', id: sandbox.id } },
+        })
+        expect(refused.status).toBe(400)
+        expect((await refused.json()).error).toMatch(/restart: this server \(backend host\) has no file sync/)
+        // without restart the same run starts
+        const plain = await serviceOn(api, sandbox.id, hash)
+        expect(plain.status).toBeLessThan(300)
+      })
+    })
+
+    it('keeps a service that reads a secret off its endpoints, as runs.secretNetwork says', async () => {
+      const accepting: RunExecutor = { execute: async () => undefined }
+      // no network of its own: a service with the default network asks for open, which this policy refuses first
+      const secret = [
+        '    network: none',
+        '    secrets:',
+        '      - { from: "echo:dev", account: dev, env: TOKEN }',
+        '    ports: ["8080:80"]',
+      ]
+      await withApi(
+        'sandboxes-api-service-secret',
+        accepting,
+        async (api) => {
+          const sandbox = await (await create(api)).json()
+          const hash = await publishService(api, secret)
+          const refused = await serviceOn(api, sandbox.id, hash, [{ service: 'web', port: 80 }])
+          expect(refused.status).toBe(400)
+          expect((await refused.json()).error).toMatch(/web reads the secret TOKEN/)
+        },
+        {
+          // the default build file has local tasks with secrets, which this network refuses
+          change: (text) =>
+            `${text.replace(
+              'runs: { env',
+              'runs: { secretNetwork: none, env'
+            )}\nendpoints: { domain: endpoints.test }\n`,
+          publish: false,
+        }
       )
     })
   })

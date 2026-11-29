@@ -95,8 +95,11 @@ export const SERVICE_TOOLS: ServiceTool[] = [
       'Start services of the published build file on the hammerkit server, with the files of the sandbox (or of ' +
       'a branch), and keep them up for a person to look at: each endpoint (service:port) gets an address of its ' +
       'own behind the sign-in of the server. Answers once they are up, with the addresses and until when they ' +
-      'stay. A second start with the same name replaces the first, so its addresses stay the same. A server on ' +
-      'Kubernetes starts services from a branch only: push the sandbox and pass branch.',
+      'stay. A second start with the same name replaces the first, so its addresses stay the same. Services from ' +
+      'the sandbox on a Kubernetes server follow its edits a few seconds after each one: the changed files go into ' +
+      'the services that watch their files (continuous), and the others keep the files they started with, unless ' +
+      'restart names them, which starts them again with the new files. On a host the services run on the sandbox ' +
+      'files themselves, so there is nothing to follow and restart is refused.',
     parameters: {
       services: { type: 'string[]', description: 'The services to start, as the build file names them' },
       endpoints: { type: 'string[]', description: 'The ports to publish, as service:port, such as web:8080' },
@@ -119,6 +122,12 @@ export const SERVICE_TOOLS: ServiceTool[] = [
         type: 'string',
         description: 'Start from this pushed branch of the repository instead of the files of the sandbox',
       },
+      restart: {
+        type: 'string[]',
+        description:
+          'The services that start again with the files of the sandbox after an edit of it; the others keep ' +
+          'the files they started with. Only with the sandbox, not with branch',
+      },
     },
     required: ['services'],
     async call(client, args, signal) {
@@ -130,6 +139,7 @@ export const SERVICE_TOOLS: ServiceTool[] = [
           sleepTtl: args.sleepTtl || undefined,
           name: args.name || undefined,
           branch: args.branch || undefined,
+          restart: args.restart?.length ? args.restart : undefined,
         },
         { signal }
       )

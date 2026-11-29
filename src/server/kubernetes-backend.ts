@@ -29,6 +29,7 @@ import { cacheNamespace, HostExecutor, HostExecutorOptions, RunPlacement } from 
 import { expireKeptClaims, sweepKeptClaims } from '../kubernetes/kept-claims'
 import { parseDuration } from '../utils/units'
 import { isDetached, Run, RunContext, RunExecutor } from './runs'
+import type { FileChanges } from '../runtime/runtime'
 import { getMaxVolumeSize, KubernetesBackend, ServerConfig } from './server-config'
 
 // the name of the quota and limit range the server keeps in a caller's namespace
@@ -464,10 +465,8 @@ export class KubernetesExecutor implements RunExecutor {
 
   private async executeOn(run: Run, context: RunContext): Promise<void> {
     if (run.up) {
-      if (run.source.type === 'sandbox') {
-        throw new Error('on a cluster a service run starts from a branch, push the sandbox and start it from there')
-      }
-      // in a namespace of its own, apart from the caller's runs and their claims
+      // in a namespace of its own, apart from the caller's runs and their claims, from a branch
+      // or from the files of a sandbox (copied, see HostExecutor.execute)
       return this.host.execute(run, context)
     }
     // it executes: its objects are kept from a tidy as those of any run that executes
@@ -496,6 +495,12 @@ export class KubernetesExecutor implements RunExecutor {
           .catch((e) => this.log?.(`the quotas could not be worked out again: ${getErrorMessage(e)}`))
       }
     }
+  }
+
+  // The changed files of a sandbox for the services of a service run here: they are synced in
+  // place, nothing of the run moves (see RunExecutor.syncFiles)
+  syncFiles(run: Run, changes: FileChanges): boolean {
+    return !!run.up && this.host.syncChildFiles(run.id, changes)
   }
 
   // A service run moves to another commit in its namespace: unchanged services stay, the

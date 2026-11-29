@@ -3,6 +3,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { EndpointTarget, QuotaError, Run, RunError, RunExecutor, RunRegistry, ServiceRunSpec } from './runs'
 import { FileRunStore } from './run-store'
+import type { FileChanges } from '../runtime/runtime'
 
 const alice = { iss: 'https://idp.corp', sub: 'alice' }
 const bob = { iss: 'https://idp.corp', sub: 'bob' }
@@ -825,6 +826,71 @@ describe('RunRegistry service runs', () => {
     }
   })
 
+  describe('a service run from a sandbox', () => {
+    const fromSandbox = (sandbox: string, name: string) => ({
+      ...spec(name),
+      source: {
+        type: 'sandbox' as const,
+        id: sandbox,
+        repo: 'github.com/corp/shop',
+        commit: 'c'.repeat(40),
+        tree: 't1',
+      },
+    })
+
+    it('lists the runs that are up on a sandbox, and hands them changed files without a move', async () => {
+      const synced: string[] = []
+      const base = keeping(false, true)
+      const executor = {
+        ...base.executor,
+        syncFiles: (run: Run, changes: FileChanges) => {
+          synced.push(`${run.id} ${changes.dir} ${changes.written.join(',')}`)
+          return true
+        },
+      }
+      const registry = new RunRegistry({ executor })
+      const run = registry.submit(alice, fromSandbox('sbx_1', 'preview'))
+      await tick()
+      // not yet: its services are not up, so they can not take the files
+      expect(registry.upOn('sbx_1')).toEqual([])
+      base.started[0].up([target(4100)])
+      expect(registry.upOn('sbx_1').map((candidate) => candidate.id)).toEqual([run.id])
+      expect(registry.upOn('sbx_2')).toEqual([])
+      expect(registry.syncFiles(run.id, { dir: '/s/1/files', written: ['a.ts'], deleted: [], restart: false })).toBe(
+        true
+      )
+      expect(synced).toEqual([`${run.id} /s/1/files a.ts`])
+      // no move: the run stays at its tree, and its services are the same
+      expect(registry.get(alice, run.id)).toMatchObject({ state: 'up', source: { tree: 't1' } })
+      expect(registry.get(alice, run.id)?.moves).toBeUndefined()
+      expect(base.started).toHaveLength(1)
+      expect(registry.syncFiles('run_unknown', { dir: '/s', written: [], deleted: [], restart: false })).toBe(false)
+    })
+
+    it('takes the restart list with its services, and keeps it as they were named', async () => {
+      const { executor, started } = keeping(false, true)
+      const registry = new RunRegistry({ executor })
+      const run = registry.submit(alice, {
+        ...fromSandbox('sbx_1', 'preview'),
+        up: { ...up('preview'), restart: ['web'] },
+      })
+      await tick()
+      started[0].up([target(4100)])
+      expect(registry.get(alice, run.id)?.up?.restart).toEqual(['web'])
+    })
+
+    it('ends with its sandbox when the sandbox is stopped', async () => {
+      const { executor, started } = services()
+      const registry = new RunRegistry({ executor })
+      const run = registry.submit(alice, fromSandbox('sbx_1', 'preview'))
+      await tick()
+      started[0].up([target(4100)])
+      await registry.stopSandbox('sbx_1', 'the sandbox was deleted')
+      expect(started[0].signal.aborted).toBe(true)
+      expect(registry.get(alice, run.id)?.state).not.toBe('up')
+    })
+  })
+
   describe('a move to another commit', () => {
     const at = (commit: string) => ({
       source: { type: 'ref' as const, repo: 'github.com/corp/shop', ref: 'feature', commit: commit.repeat(40) },
@@ -1220,5 +1286,45 @@ describe('RunRegistry service runs', () => {
     const other = spec('other')
     other.up.endpoints = [{ ...other.up.endpoints[0], host: 'feature-80-abcdef' }]
     expect(() => registry.submit(alice, other)).toThrow(/is another service run's/)
+  })
+})
+
+describe('the changed files of a sandbox on service runs of one name', () => {
+  it('syncs only the newest of them, while the one it replaces is still up', async () => {
+    const started: { up: (targets: EndpointTarget[]) => void; signal: AbortSignal }[] = []
+    const synced: string[] = []
+    const executor: RunExecutor = {
+      excludes: (run, other) => !run.up && !other.up,
+      execute: (_run, context) =>
+        new Promise<void>((resolve) => {
+          started.push({ up: (targets) => context.up?.(targets), signal: context.signal })
+          context.signal.addEventListener('abort', () => resolve())
+        }),
+      syncFiles: (run) => {
+        synced.push(run.id)
+        return true
+      },
+    }
+    const registry = new RunRegistry({ executor, up: { maxTtl: HOUR, perCaller: 3, total: 10 } })
+    // two runs of one sandbox and name: the second one, once up, replaces the first
+    const onSandbox = (commit: string) =>
+      ({
+        ...spec('feature'),
+        source: { type: 'sandbox', id: 'sbx_1', repo: 'github.com/corp/shop', commit, tree: 't1' },
+      }) as never
+    const first = registry.submit(alice, onSandbox('1'.repeat(40)))
+    await tick()
+    started[0].up([target(4100)])
+    await vi.waitFor(() => expect(registry.get(alice, first.id)?.state).toBe('up'))
+    const second = registry.submit(alice, onSandbox('2'.repeat(40)))
+    await tick()
+    started[1].up([target(4101)])
+    await vi.waitFor(() => expect(registry.get(alice, first.id)).toMatchObject({ stoppedBy: 'replaced' }))
+    const changes: FileChanges = { dir: '/staged/1/files', written: ['a.ts'], deleted: [], restart: false }
+    expect(registry.upOn('sbx_1').map((run) => run.id)).toEqual([second.id])
+    expect(registry.syncFiles(first.id, changes)).toBe(false)
+    expect(registry.syncFiles(second.id, changes)).toBe(true)
+    expect(synced).toEqual([second.id])
+    await registry.close()
   })
 })
