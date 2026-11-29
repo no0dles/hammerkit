@@ -1,3 +1,10 @@
+# [2.1.0-next.22](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.21...v2.1.0-next.22) (2026-11-29)
+
+
+### Bug Fixes
+
+* a sandbox's files pod is not reused and deleted under a request while it goes ([#190](https://github.com/no0dles/hammerkit/issues/190)) ([ee24498](https://github.com/no0dles/hammerkit/commit/ee24498681d61e2e5b753c0382f2a597df71d379)), closes [#189](https://github.com/no0dles/hammerkit/issues/189)
+
 # [2.1.0-next.21](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.20...v2.1.0-next.21) (2026-11-29)
 
 
