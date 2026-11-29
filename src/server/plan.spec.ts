@@ -1,6 +1,7 @@
 import { tmpdir } from 'os'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
+import { parse, stringify } from 'yaml'
 import { environmentMock } from '../executer/environment-mock'
 import { Environment } from '../executer/environment'
 import { Bundle } from '../remote/bundle'
@@ -974,24 +975,30 @@ tasks:
 })
 
 describe("hammerkit's own build files on a server", () => {
-  // the build file a server publishes for sandboxes of this repository: a standalone entry
-  // that has to load under the policy of a locked-down server
+  // the root build file, as a server publishes it for sandboxes of this repository: its tasks
+  // without `publish: false` have to load under the policy of a locked-down server
   it('publishes the sandbox build file under a production-like policy', async () => {
-    const content = readFileSync(join(__dirname, '..', '..', '.hammerkit.sandbox.yaml'), 'utf8')
+    const content = readFileSync(join(__dirname, '..', '..', '.hammerkit.yaml'), 'utf8')
     const strict = {
       ...policy,
       runtimes: ['docker' as const],
       network: { type: 'allow' as const, hosts: ['registry.npmjs.org'] },
       args: 'declared' as const,
     }
+    // a server keeps its own cache, so it refuses the `ci` cache of the file for now
+    await expect(
+      planBundle({ entry: '.hammerkit.yaml', files: { '.hammerkit.yaml': content } }, hosted, { policy: strict })
+    ).rejects.toThrow(/caches.ci: a server keeps its own cache/)
+    const document = parse(content)
+    delete document.caches
     const plan = await planBundle(
-      { entry: '.hammerkit.sandbox.yaml', files: { '.hammerkit.sandbox.yaml': content } },
+      { entry: '.hammerkit.yaml', files: { '.hammerkit.yaml': stringify(document) } },
       hosted,
       { policy: strict }
     )
-    expect([...plan.tasks].sort()).toEqual(['install', 'sh', 'test'])
+    expect([...plan.tasks].sort()).toEqual(['install:sandbox', 'sh', 'test:sandbox'])
     expect(plan.plan.sh).toMatchObject({ command: 'sh -c', args: true, network: { allow: ['registry.npmjs.org'] } })
-    expect(plan.plan.install).toMatchObject({ args: false, network: { allow: ['registry.npmjs.org'] } })
-    expect(plan.plan.test).toMatchObject({ args: true, network: 'none' })
+    expect(plan.plan['install:sandbox']).toMatchObject({ args: false, network: { allow: ['registry.npmjs.org'] } })
+    expect(plan.plan['test:sandbox']).toMatchObject({ args: true, network: 'none' })
   })
 })

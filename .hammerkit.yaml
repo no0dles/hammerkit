@@ -6,6 +6,11 @@
 #
 # Locally everything stays on the default machine cache; `ci` is only touched
 # by `hammerkit cache pull|push --remote ci`.
+#
+# This is the one build file of the repository. A hammerkit server publishes the
+# tasks without `publish: false` for the coding agents working on a sandbox of it:
+# `sh`, `install:sandbox` and `test:sandbox`, which run in node's image on the files
+# of the sandbox. Every other task is for a developer machine or CI, and is left out.
 
 caches:
   ci:
@@ -15,8 +20,39 @@ caches:
       repository: ghcr.io/no0dles/hammerkit-cache
 
 tasks:
+  # the shell of the agent, see https://hammerkit.dev/docs/remote-compute/agents
+  sh:
+    description: a shell on the files of the sandbox, node and npm are installed
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    mounts: [.]
+    args: true
+    cmds: [sh -c]
+    network: { allow: [registry.npmjs.org] }
+    timeout: 10m
+
+  # The npm tasks of a sandbox. CI's `install` and `test` run on the runner, with its
+  # node and docker, so the sandbox has tasks of their own, named apart.
+  install:sandbox:
+    description: install the npm dependencies into the sandbox (npm ci)
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    mounts: [.]
+    args: false
+    cmds: [npm ci --no-audit --no-fund]
+    network: { allow: [registry.npmjs.org] }
+    timeout: 10m
+
+  test:sandbox:
+    description: the unit suite (npm test, no docker or kubernetes), args are vitest's, such as a spec file; run install:sandbox first
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    mounts: [.]
+    args: true
+    cmds: [npm test --]
+    network: none
+    timeout: 15m
+
   install:
     description: install npm dependencies
+    publish: false
     src:
       - package.json
       - package-lock.json
@@ -30,10 +66,12 @@ tasks:
 
   check:
     description: what the build workflow gates on
+    publish: false
     deps: [lint, build, build:dashboard]
 
   lint:
     description: check formatting and lint
+    publish: false
     deps: [install]
     src:
       - src
@@ -48,6 +86,7 @@ tasks:
 
   build:
     description: compile typescript to dist
+    publish: false
     deps: [install]
     src:
       - src
@@ -61,6 +100,7 @@ tasks:
   # package, which uses the types of src/server.
   build:dashboard:
     description: type-check, lint (the rules of hooks) and build the dashboard into dist/dashboard
+    publish: false
     # its type check reads the types of src/server, and theirs, from the root node_modules
     deps: [install]
     src:
@@ -83,6 +123,7 @@ tasks:
 
   test:
     description: unit tests, no docker or kubernetes needed
+    publish: false
     deps: [install]
     src:
       - src
@@ -103,6 +144,7 @@ tasks:
 
   test:integration:
     description: the whole suite, including docker and kubernetes specs
+    publish: false
     deps: [test:docker, test:kubernetes]
 
   # The suite is split in two so CI runs the halves side by side and starts a
@@ -112,6 +154,7 @@ tasks:
   # HAMMERKIT_FULL_INTEGRATION makes its missing CLUSTER_NAME fail instead of pass.
   test:docker:
     description: the integration suite without the specs that need a Kubernetes cluster
+    publish: false
     # side by side: the unit specs mostly use the CPU, the others mostly wait for
     # the daemon
     deps: [test:docker:unit, test:docker:containers]
@@ -120,6 +163,7 @@ tasks:
   # Windows. Two at a time, to leave the runner's other cores to the containers.
   test:docker:unit:
     description: the unit specs, with a coverage report of their own
+    publish: false
     deps: [install]
     src:
       - src
@@ -144,6 +188,7 @@ tasks:
   # The specs that use Docker run one file at a time, since they share one daemon.
   test:docker:containers:
     description: the specs that need at most Docker
+    publish: false
     deps: [install]
     src:
       - src
@@ -182,6 +227,7 @@ tasks:
 
   test:kubernetes:
     description: the integration specs that need a Kubernetes cluster
+    publish: false
     deps: [install]
     src:
       - src
