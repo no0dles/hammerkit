@@ -268,21 +268,22 @@ export class SandboxClient {
       throw new SandboxClientError(`${path} is a directory`, 400)
     }
     const content = Buffer.from(await response.arrayBuffer())
-    this.remember(path, createHash('sha256').update(content).digest('hex'))
+    this.remember(checkSandboxPath(path), sha256Of(content))
     return content
   }
 
   // not sent again after a lost answer: a write sent again would write over what the agent did since.
   // Refused with 412 when the file changed since the agent read it (see `seen`).
   async writeRaw(path: string, content: string | Uint8Array): Promise<EditedFile> {
+    const key = checkSandboxPath(path)
     const written: EditedFile = await json(
       await call(this.connection, 'PUT', this.file(path), {
         raw: content,
         repeat: 'unsent',
-        ifMatch: this.seenHash(path),
+        ifMatch: this.seen.get(key),
       })
     )
-    this.remember(path, createHash('sha256').update(content).digest('hex'))
+    this.remember(key, sha256Of(content))
     return written
   }
 
@@ -291,7 +292,8 @@ export class SandboxClient {
     const read: ReadResult = await json(
       await call(this.connection, 'GET', this.file(path), { query: { offset, limit } })
     )
-    this.remember(path, read.sha256)
+    // the hash is of the whole file, however many lines were asked for
+    this.remember(checkSandboxPath(path), read.sha256)
     return read
   }
 
@@ -306,27 +308,19 @@ export class SandboxClient {
   // all or nothing; a replace or a patch sent again would not find what it changed, so only a
   // dry run is sent again on a broken connection
   async edit(ops: SandboxEdit[], dryRun = false): Promise<EditedFile[]> {
-    // the first op on a file checks what the agent read of it; a later op on the same file
-    // follows that one, and a patch names files of its own, so it is sent as it is
-    const checked = new Set<string>()
-    const guarded = ops.map((op): SandboxEdit => {
-      const key = op.op === 'patch' ? undefined : fileKey(op.path)
-      if (op.op === 'patch' || key === undefined || checked.has(key)) {
-        return op
-      }
-      checked.add(key)
-      const hash = this.seen.get(key)
-      return hash === undefined || op.ifHash !== undefined ? op : { ...op, ifHash: hash }
-    })
     const answer = await call(this.connection, 'POST', `${this.base()}/edits`, {
-      body: { dryRun, ops: guarded },
+      body: { dryRun, ops: this.withHashes(ops) },
       repeat: dryRun ? 'always' : 'unsent',
     })
     const files = (await json<{ files: EditedFile[] }>(answer)).files
+    // a dry run changes nothing, so what the agent read stays as it was
     if (!dryRun) {
       for (const file of files) {
+        const key = fileKey(file.path)
         // a file the edit left without a hash is one the agent has to read again
-        this.remember(file.path, file.change === 'deleted' ? undefined : file.sha256)
+        if (key !== undefined) {
+          this.remember(key, file.change === 'deleted' ? undefined : file.sha256)
+        }
       }
     }
     return files
@@ -508,20 +502,39 @@ export class SandboxClient {
     return `/v1/sandboxes/${encodeURIComponent(this.id)}`
   }
 
-  private seenHash(path: string): string | undefined {
-    const key = fileKey(path)
-    return key === undefined ? undefined : this.seen.get(key)
+  // The ops of an edit as they go to the server, with the paths the server checks. The first op on
+  // a file carries the hash the agent read of it. The server checks a file as the edit has changed
+  // it so far, so an op after one that changed its file, a move's destination included, or after a
+  // patch (which names files of its own, with no hash), carries none. An invalid path goes as it is.
+  private withHashes(ops: SandboxEdit[]): SandboxEdit[] {
+    const changed = new Set<string>()
+    let patched = false
+    return ops.map((op): SandboxEdit => {
+      if (op.op === 'patch') {
+        patched = true
+        return op
+      }
+      const key = fileKey(op.path)
+      if (key === undefined) {
+        return op
+      }
+      const hash = !patched && !changed.has(key) ? this.seen.get(key) : undefined
+      changed.add(key)
+      const to = op.op === 'move' ? fileKey(op.to) : undefined
+      if (to !== undefined) {
+        changed.add(to)
+      }
+      const sent: SandboxEdit = op.op === 'move' ? { ...op, path: key, to: to ?? op.to } : { ...op, path: key }
+      return hash === undefined || op.ifHash !== undefined ? sent : { ...sent, ifHash: hash }
+    })
   }
 
-  private remember(path: string, sha256: string | undefined): void {
-    const key = fileKey(path)
-    if (key === undefined) {
-      return
-    }
-    if (sha256 === undefined) {
-      this.seen.delete(key)
-    } else {
+  // a hash the server gave that is not a sha256 is not one the agent read, so the file is read again
+  private remember(key: string, sha256: string | undefined): void {
+    if (sha256 !== undefined && SHA256.test(sha256)) {
       this.seen.set(key, sha256)
+    } else {
+      this.seen.delete(key)
     }
   }
 
@@ -542,6 +555,12 @@ function fileKey(path: string): string | undefined {
   } catch {
     return undefined
   }
+}
+
+const SHA256 = /^[0-9a-f]{64}$/
+
+function sha256Of(content: string | Uint8Array): string {
+  return createHash('sha256').update(content).digest('hex')
 }
 
 // The first lines of every shell command: it stops when the working directory is empty,
