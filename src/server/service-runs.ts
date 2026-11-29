@@ -117,17 +117,29 @@ function reachedFrom(service: string, plan: Record<string, TaskPlan>): { name: s
   return reached
 }
 
+// The public paths of a run must name the run they start: a run that gets another name than the
+// one the paths were written for would publish them at endpoints the operator did not mean.
+export function refusePublicPaths(request: Pick<RunRequest, 'publicPaths'>, name: string): string | null {
+  const other = request.publicPaths.find((entry) => entry.run !== name)
+  return other ? `the public paths name the run ${other.run}, but this run is ${name}` : null
+}
+
 export function toRunEndpoints(
   endpoints: { service: string; port: number }[],
   hosts: string[],
-  url: (host: string) => string
+  url: (host: string) => string,
+  publicPaths: RunRequest['publicPaths'] = []
 ): RunEndpoint[] {
-  return endpoints.map((endpoint, index) => ({
-    service: endpoint.service,
-    port: endpoint.port,
-    host: hosts[index],
-    url: url(hosts[index]),
-  }))
+  return endpoints.map((endpoint, index) => {
+    const paths = publicPaths.find((entry) => entry.service === endpoint.service && entry.port === endpoint.port)
+    return {
+      service: endpoint.service,
+      port: endpoint.port,
+      host: hosts[index],
+      url: url(hosts[index]),
+      ...(paths ? { publicPaths: paths.paths } : {}),
+    }
+  })
 }
 
 // The repository of a run's source, which the endpoints grants are written for.

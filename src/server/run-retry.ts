@@ -40,6 +40,9 @@ export function getRetryRequest(run: Run, owner: boolean): { request: RunRequest
           ...(run.up.sleepTtl ? { sleepTtl: `${run.up.sleepTtl}ms` } : {}),
           name: run.up.name,
           endpoints: run.up.endpoints.map(({ service, port }) => ({ service, port })),
+          publicPaths: run.up.endpoints.flatMap(({ service, port, publicPaths }) =>
+            publicPaths ? [{ run: run.up?.name ?? '', service, port, paths: publicPaths }] : []
+          ),
         }
       : {}),
   })

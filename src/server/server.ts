@@ -57,6 +57,7 @@ import {
   mayOpenEndpoints,
   mayPublishEndpoints,
   refuseEndpoints,
+  refusePublicPaths,
   toRunEndpoints,
 } from './service-runs'
 import { formatDuration, parseDuration, parseSize } from '../utils/units'
@@ -849,6 +850,11 @@ async function startRun(
       ? request.name ??
         getServiceRunName(request.source.type === 'ref' ? request.source.ref : (sandbox as Sandbox | undefined)?.ref)
       : ''
+  const misnamed = refusePublicPaths(request, serviceName)
+  if (misnamed) {
+    send(res, 400, { error: misnamed })
+    return
+  }
   const up =
     request.services.length > 0
       ? {
@@ -859,7 +865,8 @@ async function startRun(
           endpoints: toRunEndpoints(
             request.endpoints,
             getEndpointHosts(serviceName, principal, request.endpoints),
-            endpointUrl
+            endpointUrl,
+            request.publicPaths
           ),
         }
       : undefined

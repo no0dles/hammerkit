@@ -850,4 +850,85 @@ describe('EndpointGateway', () => {
     expect(asleep.body).toContain('it wakes once one of them stops or sleeps')
     expect(registry.get(alice, sleepy.id)?.state).toBe('asleep')
   })
+
+  describe('public paths of an endpoint', () => {
+    let open: string
+
+    beforeEach(async () => {
+      open = getEndpointHosts('preview', alice, [{ service: 'web', port: 80 }])[0]
+      const run = registry.submit(alice, {
+        definition: 'sha256:' + 'a'.repeat(64),
+        tasks: [],
+        accounts: [],
+        source: { type: 'ref', repo: 'github.com/corp/shop', ref: 'preview', commit: 'c'.repeat(40) },
+        options: {},
+        up: {
+          services: ['web'],
+          ttl: 60_000,
+          name: 'preview',
+          endpoints: [
+            {
+              service: 'web',
+              port: 80,
+              host: open,
+              url: gateway.url(open),
+              publicPaths: ['/mcp', '/.well-known'],
+            },
+          ],
+        },
+      })
+      await until(() => registry.get(alice, run.id)?.state === 'up')
+    })
+
+    it('lets a request to a public path through to the app without a sign-in', async () => {
+      const token = await get(open, '/mcp/oauth/token')
+      expect(token.status).toBe(200)
+      expect(token.body).toBe('app /mcp/oauth/token')
+      expect((await get(open, '/.well-known/oauth-protected-resource/mcp')).status).toBe(200)
+    })
+
+    it('keeps the sign-in for every other path of the endpoint, and for tricks around the public ones', async () => {
+      const seen = app.seen.length
+      for (const path of [
+        '/',
+        '/page',
+        '/mcpx',
+        '/MCP',
+        '/mcp/../page',
+        '/mcp/%2e%2e/page',
+        '/mcp/..%2fpage',
+        '/mcp%2F..%2Fpage',
+        '/mcp//page',
+      ]) {
+        expect((await get(open, path)).status, path).toBe(401)
+      }
+      expect(app.seen.length).toBe(seen)
+    })
+
+    it('sends no who-asked header to a request let through without a caller', async () => {
+      const answer = await get(open, '/mcp', { 'x-hammerkit-caller': `${ISS} mallory`, authorization: 'Bearer app' })
+      expect(answer.status).toBe(200)
+      const received = app.seen[app.seen.length - 1]
+      expect(received['x-hammerkit-caller']).toBeUndefined()
+      // what the app gets of its own, such as its own token, goes on as before
+      expect(received.authorization).toBe('Bearer app')
+    })
+
+    it('keeps the who-asked header of a signed-in caller on a public path', async () => {
+      const answer = await get(open, '/mcp', { 'hammerkit-authorization': `Bearer ${token('alice')}` })
+      expect(answer.status).toBe(200)
+      expect(app.seen[app.seen.length - 1]['x-hammerkit-caller']).toBe(`${ISS} alice`)
+    })
+
+    it('never opens the server’s own paths', async () => {
+      const seen = app.seen.length
+      expect((await get(open, '/.hammerkit/status')).status).toBe(401)
+      expect((await get(open, '/.hammerkit/anything')).status).toBe(401)
+      expect(app.seen.length).toBe(seen)
+    })
+
+    it('keeps the sign-in on an endpoint without public paths', async () => {
+      expect((await get(host, '/mcp')).status).toBe(401)
+    })
+  })
 })

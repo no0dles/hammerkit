@@ -1,6 +1,13 @@
 import { runRequestSchema } from './run-request'
 import { serverConfigSchema } from './server-config'
-import { getEndpointHosts, getServiceRunName, mayOpenEndpoints, refuseEndpoints } from './service-runs'
+import {
+  getEndpointHosts,
+  getServiceRunName,
+  mayOpenEndpoints,
+  refuseEndpoints,
+  refusePublicPaths,
+  toRunEndpoints,
+} from './service-runs'
 import { refuseWake, runsTheSame } from './server'
 import { getEndpointTargets, publishEndpoints } from './run-worker'
 import { getServiceRunNamespace, getServerIngressPolicy, isCallerNamespace } from './kubernetes-backend'
@@ -41,6 +48,77 @@ describe('service run requests', () => {
         ],
       })
     ).toBe('an endpoint is named twice')
+  })
+})
+
+describe('public paths of a service run', () => {
+  const parse = (request: object) => runRequestSchema.safeParse({ definition, source, tasks: [], ...request })
+  const endpoints = [{ service: 'web', port: 80 }]
+  const issue = (publicPaths: object[], extra: object = {}) => {
+    const parsed = parse({ services: ['web'], endpoints, publicPaths, ...extra })
+    return parsed.success ? null : parsed.error.issues[0].message
+  }
+
+  it('takes the public paths of an endpoint the run names', () => {
+    const publicPaths = [{ run: 'pr-12', service: 'web', port: 80, paths: ['/mcp', '/.well-known'] }]
+    expect(parse({ services: ['web'], endpoints, publicPaths }).success).toBe(true)
+    const plain = parse({ services: ['web'], endpoints })
+    expect(plain.success && plain.data.publicPaths).toEqual([])
+  })
+
+  it('refuses a public path that is not a plain path of the endpoint', () => {
+    const one = (path: string) => [{ run: 'pr-12', service: 'web', port: 80, paths: [path] }]
+    for (const path of ['/', '/mcp/', '/mcp/../admin', '/a?b', 'mcp', '/.hammerkit', '/.hammerkit/status']) {
+      expect(issue(one(path)), path).toMatch(/expected a path like|no \. or \.\. segment|own paths/)
+    }
+  })
+
+  it('refuses public paths of an endpoint the run does not publish, or of a run that is not services', () => {
+    expect(issue([{ run: 'pr-12', service: 'web', port: 8080, paths: ['/mcp'] }])).toBe(
+      'a public path names web:8080, which the run does not publish'
+    )
+    const tasks = parse({
+      tasks: ['build'],
+      publicPaths: [{ run: 'pr-12', service: 'web', port: 80, paths: ['/mcp'] }],
+    })
+    expect(tasks.success ? [] : tasks.error.issues.map((issue) => issue.message)).toContain(
+      'public paths are for a run of services'
+    )
+  })
+
+  it('refuses a public path named twice for one endpoint', () => {
+    const twice = [
+      { run: 'pr-12', service: 'web', port: 80, paths: ['/mcp'] },
+      { run: 'pr-12', service: 'web', port: 80, paths: ['/.well-known'] },
+    ]
+    expect(issue(twice)).toBe('an endpoint has its public paths named twice')
+  })
+
+  it('refuses public paths that name another run than the one it starts', () => {
+    const publicPaths = [{ run: 'preview', service: 'web', port: 80, paths: ['/mcp'] }]
+    expect(refusePublicPaths({ publicPaths }, 'pr-12')).toBe(
+      'the public paths name the run preview, but this run is pr-12'
+    )
+    expect(refusePublicPaths({ publicPaths: [{ ...publicPaths[0], run: 'pr-12' }] }, 'pr-12')).toBeNull()
+  })
+
+  it('keeps the public paths of an endpoint with its host, and none for the others', () => {
+    const publicPaths = [{ run: 'pr-12', service: 'web', port: 80, paths: ['/mcp'] }]
+    expect(
+      toRunEndpoints(
+        [
+          { service: 'web', port: 80 },
+          { service: 'web', port: 8080 },
+        ],
+        ['pr-12-80-abc', 'pr-12-8080-abc'],
+        (host) => `https://${host}.run.test/`,
+        publicPaths
+      )
+    ).toEqual([
+      { service: 'web', port: 80, host: 'pr-12-80-abc', url: 'https://pr-12-80-abc.run.test/', publicPaths: ['/mcp'] },
+      { service: 'web', port: 8080, host: 'pr-12-8080-abc', url: 'https://pr-12-8080-abc.run.test/' },
+    ])
+    expect(toRunEndpoints(endpoints, ['pr-12-80-abc'], () => 'x')[0]).not.toHaveProperty('publicPaths')
   })
 })
 

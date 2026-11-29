@@ -6,6 +6,7 @@ import { dirname } from 'path'
 import { Duplex } from 'stream'
 import { displayName, Principal, TokenError, TokenVerifier } from './oauth'
 import { getGrant } from './policy'
+import { isPublicPath } from './public-paths'
 import { mayOpenEndpoints } from './service-runs'
 import type { ServerConfig } from './server-config'
 import type { EndpointTarget, Run, RunEndpoint, RunRegistry } from './runs'
@@ -215,10 +216,11 @@ export class EndpointGateway {
       return page(res, 404, 'Not found', '<p>There is no endpoint at this address.</p>')
     }
     const principal = await this.caller(label, req)
-    if (!principal) {
+    // a public path of the endpoint goes to the app without a caller; every other path needs one
+    if (!principal && !isPublicPath(found.endpoint.publicPaths, req.url ?? '')) {
       return this.signIn(label, req, res, url)
     }
-    if (!this.mayOpen(principal, found.run)) {
+    if (principal && !this.mayOpen(principal, found.run)) {
       this.options.log(`deny endpoint ${label} iss=${principal.iss} sub=${principal.sub}`)
       return page(
         res,
@@ -229,7 +231,7 @@ export class EndpointGateway {
         )}</code>, which may not open this endpoint.</p><p><a href="${OWN_PATH}logout">Sign out</a></p>`
       )
     }
-    if (url.pathname === `${OWN_PATH}status` || url.pathname === `${OWN_PATH}extend`) {
+    if (principal && (url.pathname === `${OWN_PATH}status` || url.pathname === `${OWN_PATH}extend`)) {
       return this.status(label, found.run, found.endpoint, principal, req, res, url)
     }
     if (url.pathname.startsWith(OWN_PATH)) {
@@ -399,7 +401,12 @@ export class EndpointGateway {
     return site === undefined && origin !== undefined && origin !== own
   }
 
-  private forward(target: EndpointTarget, principal: Principal, req: IncomingMessage, res: ServerResponse): void {
+  private forward(
+    target: EndpointTarget,
+    principal: Principal | null,
+    req: IncomingMessage,
+    res: ServerResponse
+  ): void {
     const upstream = httpRequest(
       {
         host: target.address.host,
@@ -426,8 +433,9 @@ export class EndpointGateway {
     req.pipe(upstream)
   }
 
-  // What reaches the app: the request without the server's cookie and headers, with who asked.
-  private forwardedHeaders(req: IncomingMessage, principal: Principal): IncomingHttpHeaders {
+  // What reaches the app: the request without the server's cookie and headers, with who asked
+  // when a caller is known; a request let through without one carries no such header.
+  private forwardedHeaders(req: IncomingMessage, principal: Principal | null): IncomingHttpHeaders {
     const headers: IncomingHttpHeaders = {}
     for (const [name, value] of Object.entries(req.headers)) {
       if (name.startsWith('hammerkit-') || name.startsWith('x-hammerkit-') || name.startsWith('x-forwarded-')) {
@@ -448,7 +456,9 @@ export class EndpointGateway {
     headers['x-forwarded-proto'] = this.base.scheme
     headers['x-forwarded-host'] = req.headers.host ?? ''
     headers['x-forwarded-for'] = req.socket.remoteAddress ?? ''
-    headers['x-hammerkit-caller'] = `${principal.iss} ${principal.sub}`
+    if (principal) {
+      headers['x-hammerkit-caller'] = `${principal.iss} ${principal.sub}`
+    }
     return headers
   }
 
