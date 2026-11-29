@@ -9,7 +9,7 @@
     [
       "@semantic-release/exec",
       {
-        "successCmd": "gh workflow run push.yaml --ref v${nextRelease.version} && gh workflow run website.yaml --ref master"
+        "successCmd": "curl -fsS -X POST -H \"Authorization: Bearer $GH_TOKEN\" -H 'Accept: application/vnd.github+json' https://api.github.com/repos/no0dles/hammerkit/actions/workflows/push.yaml/dispatches -d '{\"ref\":\"v${nextRelease.version}\"}' && curl -fsS -X POST -H \"Authorization: Bearer $GH_TOKEN\" -H 'Accept: application/vnd.github+json' https://api.github.com/repos/no0dles/hammerkit/actions/workflows/website.yaml/dispatches -d '{\"ref\":\"master\"}'"
       }
     ]
   ]

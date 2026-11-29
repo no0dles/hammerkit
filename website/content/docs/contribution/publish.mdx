@@ -22,8 +22,23 @@ AI agents working in this repository ask first and never add the marker themselv
 
 ## What happens on a merge to master
 
-[semantic-release](https://semantic-release.gitbook.io) (`.github/workflows/release.yaml`,
-`.releaserc.json`) reads the commits since the last tag. When one of them releases, it:
+The release job (`.github/workflows/release.yaml`) asks the hammerkit server for the next version
+with its task `release:version`. The server runs [semantic-release](https://semantic-release.gitbook.io)
+with `.releaserc.json` on the commit, and the tasks of `.hammerkit.release.yaml` make the release:
+
+- a **patch** or a **prerelease** (`X.Y.Z-next.N`) runs `release:patch` at once, with the token of the
+  `release-patch` account,
+- a **minor** or a **major** (`vX.Y.0`) runs `release:minor` with the token of the `release` account.
+  The run waits for a person who uses `release` to press **Approve** in the hammerkit dashboard,
+  for an hour at most. Nothing is released until then.
+
+`release:minor` refuses any other version, and `release:patch` refuses a `vX.Y.0`, so the job
+can not release the wrong kind. The tasks are in `scripts/release.sh`, and the version rules in
+`scripts/release-guard.mjs`. The server publishes `.hammerkit.release.yaml` (not `.hammerkit.yaml`,
+which names the `ci` cache), so after a change to that file run
+`hammerkit remote publish --file .hammerkit.release.yaml` from the checkout.
+
+A release does this:
 
 1. bumps `package.json` and `package-lock.json` and adds the section to `CHANGELOG.md`, in a
    `chore(release): x.y.z [skip ci]` commit on master,
