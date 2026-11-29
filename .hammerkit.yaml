@@ -9,10 +9,9 @@
 #
 # This is the one build file of the repository, for CI, for developer machines and
 # for the coding agents working on a sandbox of it. A hammerkit server publishes
-# the tasks and services without `publish: false` for those agents: `sh`,
-# `install:sandbox`, `test:sandbox`, `install:dashboard` and the `dashboard`
-# service. They run in node's image on the files of the sandbox. Every other task
-# is for a developer machine or CI, and is left out.
+# every task and service without `publish: false`, for those agents: the sandbox
+# tasks run in node's image on the files of the sandbox. A new CI-only task needs
+# `publish: false`. src/server/plan.spec.ts pins the published list.
 
 caches:
   ci:
@@ -22,10 +21,11 @@ caches:
       repository: ghcr.io/no0dles/hammerkit-cache
 
 services:
-  # The dashboard's dev server with fake data (dashboard/mock-api.ts): a service run of it is
-  # a live preview of the pages, which follows the edits of a sandbox.
+  # The dashboard's dev server: a service run of it is a live preview of the pages, which
+  # follows the edits of a sandbox. The mock data (dashboard/mock-api.ts, HAMMERKIT_MOCK)
+  # comes with TRI-233.
   dashboard:
-    description: the dashboard dev server with fake run data, on port 5173
+    description: the dashboard dev server, on port 5173
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     deps: [install:dashboard]
     mounts: [dashboard, src]
@@ -58,9 +58,8 @@ tasks:
     timeout: 10m
 
   test:sandbox:
-    description: the unit suite (npm test, no docker or kubernetes), args are vitest's, such as a spec file
+    description: the unit suite (npm test, no docker or kubernetes), args are vitest's, such as a spec file; run install:sandbox first
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
-    deps: [install:sandbox]
     mounts: [.]
     args: true
     cmds: [npm test --]
@@ -72,7 +71,7 @@ tasks:
   install:dashboard:
     description: install the npm dependencies of the dashboard (npm ci in dashboard/)
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
-    mounts: [.]
+    mounts: [dashboard]
     src:
       - dashboard/package.json
       - dashboard/package-lock.json

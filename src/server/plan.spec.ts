@@ -977,7 +977,7 @@ tasks:
 describe("hammerkit's own build files on a server", () => {
   // the root build file, as a server publishes it for sandboxes of this repository: its tasks
   // without `publish: false` have to load under the policy of a locked-down server
-  it('publishes the sandbox build file under a production-like policy', async () => {
+  it('publishes the sandbox tasks and service of the root build file', async () => {
     const content = readFileSync(join(__dirname, '..', '..', '.hammerkit.yaml'), 'utf8')
     const strict = {
       ...policy,
