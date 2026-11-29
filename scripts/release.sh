@@ -1,8 +1,10 @@
 #!/bin/sh
 # The release tasks of .hammerkit.release.yaml, run by a hammerkit server on the
 # commit of a run (see .github/workflows/release.yaml). The config is
-# .releaserc.json; the tasks are:
-#   version  prints `next version: X.Y.Z`, or `next version: none`, and changes nothing
+# .releaserc.json, whose verifyReleaseCmd runs scripts/release-guard.mjs with the
+# version semantic-release computed. The tasks are:
+#   version  prints `next version: X.Y.Z`, or `next version: none` when there is no
+#            release, and changes nothing
 #   minor    releases a vX.Y.0 (a major or a minor), refused for any other version
 #   patch    releases a patch or a prerelease, refused for a vX.Y.0
 # The server sets RUN_REF and RUN_COMMIT (from HAMMERKIT_RUN_REF and
@@ -17,13 +19,19 @@ repo=https://github.com/no0dles/hammerkit.git
 : "${RUN_COMMIT:?the run names no commit}"
 : "${GITHUB_TOKEN:?the task has no token: its account is missing}"
 
+# read by scripts/release-guard.mjs, through .releaserc.json
+export RELEASE_MODE="$mode"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export RELEASE_VERSION_FILE="$work/next-version"
+
 # the release commit has the same author as the release commits before it
 export GIT_AUTHOR_NAME='github-actions[bot]'
 export GIT_AUTHOR_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
 export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
 export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 export GH_TOKEN="$GITHUB_TOKEN"
-# the checkout belongs to the server, not to the user of this container
+# the checkout is the server's, made for this pod: git may read and write it here
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
 
 # Fetches from origin with the token, for this one command only. The checkout may
@@ -54,37 +62,45 @@ fetch_history() {
   git checkout -q -f -B "$RUN_REF" "$RUN_COMMIT"
 }
 
-# Dry run of semantic-release: sets NEXT to the version it would release, or to
-# none. Its log goes to stderr, so the output of the task keeps one version line.
-NEXT=none
-plan_version() {
-  out=$(semantic_release --dry-run 2>&1) || {
-    printf '%s\n' "$out" >&2
-    exit 1
-  }
-  printf '%s\n' "$out" >&2
-  NEXT=$(printf '%s\n' "$out" | sed -n 's/.*next release version is \([0-9][0-9A-Za-z.+-]*\).*/\1/p' | tail -n 1)
-  NEXT=${NEXT:-none}
+# The versions are pinned: they run with the token in their environment.
+semantic_release() {
+  npx -y -p semantic-release@25.0.9 -p @semantic-release/changelog@7.0.0 -p @semantic-release/git@11.0.1 \
+    -p @semantic-release/exec@7.1.0 semantic-release "$@"
 }
 
-semantic_release() {
-  npx -y -p semantic-release@25 -p @semantic-release/changelog@7 -p @semantic-release/git@11 \
-    -p @semantic-release/exec@7 semantic-release "$@"
+# Runs semantic-release with the given options. Its log goes to stderr, so the
+# output of the task keeps one version line. --no-ci is in every call: without it
+# semantic-release dry-runs outside a CI, and the server's container is not one.
+semantic_release_log() {
+  log="$work/semantic-release.log"
+  if ! semantic_release --no-ci "$@" >"$log" 2>&1; then
+    cat "$log" >&2
+    exit 1
+  fi
+  cat "$log" >&2
 }
 
 fetch_history
 
 case "$mode" in
   version)
-    plan_version
-    echo "next version: $NEXT"
+    semantic_release_log --dry-run
+    if [ -s "$RELEASE_VERSION_FILE" ]; then
+      cat "$RELEASE_VERSION_FILE"
+    else
+      echo "next version: none"
+    fi
     ;;
   minor | patch)
-    plan_version
-    # refuses before anything is pushed
-    node scripts/release-guard.mjs "$mode" "$NEXT"
-    echo "releasing $NEXT as $mode"
-    semantic_release
+    semantic_release_log
+    if grep -q 'dry-run mode' "$log"; then
+      echo "semantic-release ran in dry-run mode: nothing was released" >&2
+      exit 1
+    fi
+    if [ ! -s "$RELEASE_VERSION_FILE" ]; then
+      echo "refused: there is no release to make" >&2
+      exit 1
+    fi
     ;;
   *)
     echo "usage: release.sh version|minor|patch" >&2

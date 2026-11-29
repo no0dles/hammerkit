@@ -40,7 +40,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: '24'
-      - run: npm install -g hammerkit@2.1.0
+      - run: npm install -g --ignore-scripts hammerkit@2.1.0
       - run: |
           hammerkit remote add hammerkit https://hammerkit.home.bertschi.io --issuer https://token.actions.githubusercontent.com --audience hammerkit
       - name: next version
@@ -48,7 +48,12 @@ jobs:
         run: |
           set -o pipefail
           hammerkit --file .hammerkit.release.yaml remote run release:version --ref "$REF" --commit "$SHA" | tee version.log
-          VERSION=$(sed -n 's/^next version: //p' version.log | tail -n 1)
+          # the line of the task, with the `[task] ` prefix hammerkit adds to other tasks' lines
+          VERSION=$(sed -n 's/^\(\[[^]]*\] \)\{0,1\}next version: //p' version.log | tail -n 1)
+          if [ -z "$VERSION" ]; then
+            echo "::error::release:version printed no 'next version:' line, see the log above"
+            exit 1
+          fi
           if [ "$VERSION" = none ]; then
             echo "mode=none" >> "$GITHUB_OUTPUT"
           elif printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.0$'; then

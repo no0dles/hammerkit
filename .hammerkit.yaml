@@ -90,6 +90,8 @@ tasks:
       - examples
       - tsconfig.json
       - vitest.config.ts
+      # src/release-guard.spec.ts runs it
+      - scripts/release-guard.mjs
     envs:
       # the flags the specs and vitest read; part of the cache key, so a run
       # with other flags never reuses this result
@@ -127,6 +129,8 @@ tasks:
       - examples
       - tsconfig.json
       - vitest.config.ts
+      # src/release-guard.spec.ts runs it
+      - scripts/release-guard.mjs
     generates:
       # restored on a cache hit, so the coverage upload still has its report
       - coverage/docker-unit

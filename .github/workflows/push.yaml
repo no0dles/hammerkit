@@ -15,6 +15,10 @@ jobs:
       prerelease: ${{ steps.version.outputs.prerelease }}
       npm_tag: ${{ steps.version.outputs.npm_tag }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Resolve version from tag
         id: version
         run: |
@@ -23,6 +27,16 @@ jobs:
             exit 1
           fi
           VERSION=${GITHUB_REF#refs/tags/v}
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::the tag $GITHUB_REF is not a version: X.Y.Z or X.Y.Z-prerelease"
+            exit 1
+          fi
+          # the package at the tag's commit is what the publish jobs build and publish
+          PACKAGE_VERSION=$(node -p "require('./package.json').version")
+          if [ "$PACKAGE_VERSION" != "$VERSION" ]; then
+            echo "::error::$GITHUB_REF publishes $VERSION, but package.json at its commit says $PACKAGE_VERSION"
+            exit 1
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           if [[ "$VERSION" == *-* ]]; then
             PREID=${VERSION#*-}   # e.g. alpha.0
