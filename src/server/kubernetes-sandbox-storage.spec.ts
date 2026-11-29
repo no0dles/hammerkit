@@ -57,6 +57,8 @@ function fakeCluster(root: string) {
   const podDeletes: { name: string; propagationPolicy?: string }[] = []
   let uids = 0
   let quotaFull = false
+  // how often the pods of a namespace were listed
+  let listed = 0
   // commands (by program) that wait before they run, until `release`
   const holds = new Map<string, { promise: Promise<void>; open: () => void; reached: number }>()
   // namespaces the server can not read: those of another server
@@ -147,6 +149,7 @@ function fakeCluster(root: string) {
         return read('Pod', namespace, name)
       },
       async listNamespacedPod({ namespace, labelSelector }: any) {
+        listed++
         const terms = labelSelector.split(',')
         const matches = (labels: { [key: string]: string } = {}) =>
           terms.every((term: string) =>
@@ -286,6 +289,7 @@ function fakeCluster(root: string) {
       const promise = new Promise<void>((resolve) => (open = resolve))
       holds.set(program, { promise, open, reached: 0 })
     },
+    listed: () => listed,
     // how many commands or calls waited at the hold of `program` so far
     reached: (program: string) => holds.get(program)?.reached ?? 0,
     release: (program: string) => holds.get(program)?.open(),
@@ -739,22 +743,21 @@ describe('sandboxes on a cluster', () => {
     }
   })
 
-  // Lets timers and the work of the files go on, in turns, until `condition` holds
+  // Lets timers and the work of the files go on, in turns, until `condition` holds. The bound is
+  // real time: a slow machine does real file work between the turns.
   const until = async (condition: () => boolean) => {
-    for (let turn = 0; turn < 3000 && !condition(); turn++) {
+    const give = Date.now() + 60 * 1000
+    while (!condition() && Date.now() < give) {
       await vi.advanceTimersByTimeAsync(10)
       await new Promise((resolve) => setImmediate(resolve))
     }
     expect(condition()).toBe(true)
   }
 
-  // Until nothing new reaches the cluster for a while: what can start has started
-  const quiet = async () => {
-    let still = 0
-    for (let last = -1; still < 30; ) {
-      still = cluster.commands.length === last ? still + 1 : 0
-      last = cluster.commands.length
-      await vi.advanceTimersByTimeAsync(1)
+  // What can start after a look at the pods of the run has started: a few turns past it
+  const settle = async () => {
+    await vi.advanceTimersByTimeAsync(500)
+    for (let turn = 0; turn < 20; turn++) {
       await new Promise((resolve) => setImmediate(resolve))
     }
   }
@@ -762,7 +765,9 @@ describe('sandboxes on a cluster', () => {
   it('does not take the pod a request started while the pod of the run made way, and so cuts its copy', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
-      const registry = registryWith()
+      const storage = storageWith()
+      const entered = vi.spyOn(storage, 'attach')
+      const registry = registryWith(storage)
       const sandbox = await registry.create(alice, REPO, 'main')
       const names = getSandboxNames(sandbox.id)
       const attached = await registry.attach(sandbox.id, join(root, 'run', 'sandbox'))
@@ -791,7 +796,8 @@ describe('sandboxes on a cluster', () => {
       cluster.hold('tar')
       const copying = registry.attach(sandbox.id, join(root, 'next', 'sandbox'))
       copying.catch(() => undefined)
-      await quiet()
+      // it waits for the pod that goes once its attach is in the storage (usePod is its first step)
+      await until(() => entered.mock.calls.length === 2)
       cluster.release('hammerkit')
       await until(() => cluster.podDeletes.length > 0)
       cluster.release('tar')
@@ -826,7 +832,6 @@ describe('sandboxes on a cluster', () => {
         owner: alice,
       })
       stopping.catch(() => undefined)
-      await quiet()
       cluster.release('list-deployments')
       let done = false
       void attaching.finally(() => (done = true))
@@ -871,8 +876,10 @@ describe('sandboxes on a cluster', () => {
           ],
         },
       })
+      const listed = cluster.listed()
       await vi.advanceTimersByTimeAsync(3100)
-      await quiet()
+      await until(() => cluster.listed() > listed)
+      await settle()
       // the pod of the first run found no room, and the copy of the next one is not over
       expect(cluster.podDeletes).toEqual([])
       cluster.release('list-deployments')
