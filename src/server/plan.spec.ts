@@ -985,10 +985,7 @@ describe("hammerkit's own build files on a server", () => {
       network: { type: 'allow' as const, hosts: ['registry.npmjs.org'] },
       args: 'declared' as const,
     }
-    // a server keeps its own cache, so it refuses the `ci` cache of the file for now
-    await expect(
-      planBundle({ entry: '.hammerkit.yaml', files: { '.hammerkit.yaml': content } }, hosted, { policy: strict })
-    ).rejects.toThrow(/caches.ci: a server keeps its own cache/)
+    // master's plan check refuses registry caches; release/2.2.0 accepts them from listed hosts (TRI-258)
     const document = parse(content)
     delete document.caches
     const plan = await planBundle(
@@ -996,9 +993,11 @@ describe("hammerkit's own build files on a server", () => {
       hosted,
       { policy: strict }
     )
-    expect([...plan.tasks].sort()).toEqual(['install:sandbox', 'sh', 'test:sandbox'])
+    expect([...plan.tasks].sort()).toEqual(['install:dashboard', 'install:sandbox', 'sh', 'test:sandbox'])
     expect(plan.plan.sh).toMatchObject({ command: 'sh -c', args: true, network: { allow: ['registry.npmjs.org'] } })
     expect(plan.plan['install:sandbox']).toMatchObject({ args: false, network: { allow: ['registry.npmjs.org'] } })
+    expect(plan.plan['install:dashboard']).toMatchObject({ args: false, network: { allow: ['registry.npmjs.org'] } })
     expect(plan.plan['test:sandbox']).toMatchObject({ args: true, network: 'none' })
+    expect(plan.services).toEqual(['dashboard'])
   })
 })
