@@ -92,6 +92,8 @@ export interface SandboxRunOptions {
   started?: (run: Run) => Promise<void>
   // a service run on a cluster is told when its execution ended, so what was kept for it goes
   ended?: (run: Run) => Promise<void>
+  // a service run's process says a batch of the changes of its sandbox was not applied
+  syncFailed?: (runId: string) => void
 }
 
 /**
@@ -638,6 +640,8 @@ export class HostExecutor implements RunExecutor {
             context.emit(message.event)
           } else if (message.kind === 'up') {
             context.up?.(message.targets)
+          } else if (message.kind === 'sync-failed') {
+            this.options.sandboxes?.syncFailed?.(runId)
           } else if (message.kind === 'result') {
             result = message
             // nothing left to tell the process

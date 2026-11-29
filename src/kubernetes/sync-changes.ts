@@ -4,8 +4,8 @@ import { tmpdir } from 'os'
 import { PassThrough, Readable } from 'stream'
 import { pipeline } from 'stream/promises'
 import { join } from 'path'
-import type { V1Pod } from '@kubernetes/client-node'
-import { extract } from 'tar'
+import type { V1Container, V1Pod } from '@kubernetes/client-node'
+import { extract, Parser, ReadEntry } from 'tar'
 import { FileChanges } from '../runtime/runtime'
 import { WorkKubernetesEnvironment } from '../planner/work-environment'
 import { WorkItem } from '../planner/work-item'
@@ -16,12 +16,16 @@ import { getPodForPersistence } from './ensure-persistent-data'
 import { getServiceContainerName } from './ensure-kubernetes-deployment-exists'
 import { inTransferPod } from './transfer-tools'
 import { packArchive } from '../utils/tar'
+import { tarFiles, TarFile } from '../utils/tar-files'
 import { getItemSelector } from './resources'
 
 // The folder of the claim the changed files of a sandbox are uploaded to, before they are
 // applied to the folder of the service (SYNC_CHANGES). It is not a folder of a state, so the
-// removal of other states leaves it be.
+// removal of other states leaves it be. The pods only see it as a folder of the transfer pod.
 export const CHANGES_STAGING_DIR = '.hammerkit-sync'
+
+// how much of an archive goes into the standard input of an exec at once
+const PIECE_BYTES = 256 * 1024
 
 /**
  * Where the changed files of a service of a service run go, and whether its Deployment starts
@@ -42,86 +46,17 @@ export function getChangeTarget(
 }
 
 /**
- * Applies the staged batch at `$1` to the folder `$2`. Its `deleted` file lists the paths that
- * are gone, NUL-separated, and its `files` folder the files that changed. The paths after `$2`
- * are the ones pods mount from the folder: a deleted one of them stays.
- * - Deletions come first. Then each file is written in place, only where its content or mode
- *   differs, so a file a pod mounts keeps its inode.
- * - Nothing is written or removed through a link, or where a file is in the way of a folder:
- *   each folder on the way is checked from `$2` down, one component at a time. Such a path, and
- *   one with a `.` or `..` segment or a leading `/`, is skipped and reported as `skipped <path>: <why>`.
- * The staged folder goes at the end.
- */
-export const SYNC_CHANGES = `src="$1"
-dst="$2"
-shift 2
-mkdir -p "$src" "$dst" || exit 1
-if [ -L "$dst" ]; then echo "skipped $dst: it is a link" >&2; exit 1; fi
-# checks the folders of the relative path $1 under $dst: none may be a link or a file, and with
-# $2 set the missing ones are made. False when one is a link or a file on the way.
-walk() {
-  cur="$dst"
-  rest="$1"
-  while [ "$rest" != "\${rest#*/}" ]; do
-    comp="\${rest%%/*}"
-    rest="\${rest#*/}"
-    cur="$cur/$comp"
-    if [ -L "$cur" ]; then return 1; fi
-    if [ -e "$cur" ]; then
-      if [ ! -d "$cur" ]; then return 1; fi
-    elif [ -n "$2" ]; then
-      mkdir "$cur" || return 1
-    else
-      return 0
-    fi
-  done
-  return 0
-}
-if [ -f "$src/deleted" ]; then
-  tr '\\0' '\\n' < "$src/deleted" | while IFS= read -r p || [ -n "$p" ]; do
-    if [ -z "$p" ]; then continue; fi
-    case "$p" in
-      /*|.|./*|*/.|*/./*|..|../*|*/..|*/../*) echo "skipped $p: not a path of the sandbox"; continue ;;
-    esac
-    keep=
-    for m in "$@"; do
-      if [ "$p" = "$m" ]; then keep=1; fi
-    done
-    if [ -n "$keep" ]; then continue; fi
-    if ! walk "$p"; then echo "skipped $p: a link or a file is in its way"; continue; fi
-    rm -rf "$dst/$p" || exit 1
-  done || exit 1
-fi
-if [ -d "$src/files" ]; then
-  find "$src/files" -type f | while IFS= read -r s; do
-    f="\${s#"$src/files/"}"
-    case "$f" in
-      /*|.|./*|*/.|*/./*|..|../*|*/..|*/../*) echo "skipped $f: not a path of the sandbox"; continue ;;
-    esac
-    if ! walk "$f" yes; then echo "skipped $f: a link or a file is in its way"; continue; fi
-    t="$dst/$f"
-    if [ -L "$t" ] || [ -d "$t" ]; then rm -rf "$t" || exit 1; fi
-    if [ -e "$t" ]; then
-      if ! cmp -s "$s" "$t"; then cat "$s" > "$t" || exit 1; fi
-    else
-      cp -p "$s" "$t" || exit 1
-    fi
-    m=$(stat -c %a "$s") || exit 1
-    if [ "$(stat -c %a "$t")" != "$m" ]; then chmod "$m" "$t" || exit 1; fi
-  done || exit 1
-fi
-rm -rf "$src" || exit 1
-exit 0`
-
-/**
  * Applies the records on its standard input to the folder `$1` of a pod, NUL-separated: `d <path>`
  * removes a path that is gone; `w <path>` clears the way for a file the archive writes next (a
- * link or a folder at its place). The checks of SYNC_CHANGES hold: each folder on the way from
- * `$1` down must be a folder, not a link or a file, and a path with a `.` or `..` segment or a
- * leading `/` is skipped and reported as `skipped <path>: <why>`. Only `w` paths get folders made.
+ * link or a folder at its place). The folder `$1` must exist: a pod whose mount is missing it is
+ * not one the files can go into. The checks of SYNC_CHANGES hold: each folder on the way from `$1`
+ * down must be a folder, not a link or a file, and a path that is empty, ends in `/`, has a `.` or
+ * `..` segment or a leading `/` is skipped and reported as `skipped <path>: <why>`. Only `w` paths
+ * get folders made. A path that is skipped is not written by the archive either (see
+ * applyThroughServicePod).
  */
 export const APPLY_PATHS = `dst="$1"
-mkdir -p "$dst" || exit 1
+[ -d "$dst" ] || exit 1
 if [ -L "$dst" ]; then echo "skipped $dst: it is a link" >&2; exit 1; fi
 # checks the folders of the relative path $1 under $dst: none may be a link or a file, and with
 # $2 set the missing ones are made. False when one is a link or a file on the way.
@@ -149,8 +84,9 @@ tr '\\0' '\\n' | while IFS= read -r rec || [ -n "$rec" ]; do
     "w "*) p="\${rec#w }"; made=yes ;;
     *) continue ;;
   esac
+  if [ -z "$p" ]; then echo "skipped (empty path): not a path of the sandbox"; continue; fi
   case "$p" in
-    /*|.|./*|*/.|*/./*|..|../*|*/..|*/../*) echo "skipped $p: not a path of the sandbox"; continue ;;
+    /*|*/|.|./*|*/.|*/./*|..|../*|*/..|*/../*) echo "skipped $p: not a path of the sandbox"; continue ;;
   esac
   if ! walk "$p" $made; then echo "skipped $p: a link or a file is in its way"; continue; fi
   t="$dst/$p"
@@ -158,10 +94,161 @@ tr '\\0' '\\n' | while IFS= read -r rec || [ -n "$rec" ]; do
 done || exit 1
 exit 0`
 
+/**
+ * Applies the staged batch at `$1` to the folder `$2`. Its `deleted` file lists the paths that
+ * are gone, NUL-separated, and its `files` folder the files that changed. The paths after `$2`
+ * are the ones pods mount from the folder: a deleted one of them stays.
+ * - Deletions come first. Then each file is written in place, only where its content or mode
+ *   differs, so a file a pod mounts keeps its inode.
+ * - Nothing is written or removed through a link, or where a file is in the way of a folder:
+ *   each folder on the way is checked from `$2` down, one component at a time, and the folder a
+ *   file goes into must still resolve under `$2` right before the write (`under`). Such a path,
+ *   and one that is empty, ends in `/`, or has a `.` or `..` segment or a leading `/`, is skipped
+ *   and reported as `skipped <path>: <why>`.
+ * The staged folder goes at the end.
+ */
+export const SYNC_CHANGES = `src="$1"
+dst="$2"
+shift 2
+mkdir -p "$src" "$dst" || exit 1
+if [ -L "$dst" ]; then echo "skipped $dst: it is a link" >&2; exit 1; fi
+realdst=$(cd "$dst" && pwd -P) || exit 1
+# checks the folders of the relative path $1 under $dst: none may be a link or a file, and with
+# $2 set the missing ones are made. False when one is a link or a file on the way.
+walk() {
+  cur="$dst"
+  rest="$1"
+  while [ "$rest" != "\${rest#*/}" ]; do
+    comp="\${rest%%/*}"
+    rest="\${rest#*/}"
+    cur="$cur/$comp"
+    if [ -L "$cur" ]; then return 1; fi
+    if [ -e "$cur" ]; then
+      if [ ! -d "$cur" ]; then return 1; fi
+    elif [ -n "$2" ]; then
+      mkdir "$cur" || return 1
+    else
+      return 0
+    fi
+  done
+  return 0
+}
+# right before a write or a removal of the path $1 under $dst: a link at the path is removed (the
+# link itself, not what it points to), and the folder the path is in must resolve under $dst
+under() {
+  if [ -L "$1" ]; then rm -f "$1" || return 1; fi
+  pdir=$(cd "$(dirname "$1")" 2>/dev/null && pwd -P) || return 1
+  case "$pdir/" in "$realdst/"*) return 0 ;; *) return 1 ;; esac
+}
+if [ -f "$src/deleted" ]; then
+  tr '\\0' '\\n' < "$src/deleted" | while IFS= read -r p || [ -n "$p" ]; do
+    if [ -z "$p" ]; then continue; fi
+    case "$p" in
+      /*|*/|.|./*|*/.|*/./*|..|../*|*/..|*/../*) echo "skipped $p: not a path of the sandbox"; continue ;;
+    esac
+    keep=
+    for m in "$@"; do
+      if [ "$p" = "$m" ]; then keep=1; fi
+    done
+    if [ -n "$keep" ]; then continue; fi
+    if ! walk "$p"; then echo "skipped $p: a link or a file is in its way"; continue; fi
+    if ! under "$dst/$p"; then echo "skipped $p: a link is in its way"; continue; fi
+    rm -rf "$dst/$p" || exit 1
+  done || exit 1
+fi
+if [ -d "$src/files" ]; then
+  find "$src/files" -type f | while IFS= read -r s; do
+    f="\${s#"$src/files/"}"
+    case "$f" in
+      /*|*/|.|./*|*/.|*/./*|..|../*|*/..|*/../*) echo "skipped $f: not a path of the sandbox"; continue ;;
+    esac
+    if ! walk "$f" yes; then echo "skipped $f: a link or a file is in its way"; continue; fi
+    t="$dst/$f"
+    if ! under "$t"; then echo "skipped $f: a link is in its way"; continue; fi
+    if [ -d "$t" ]; then rm -rf "$t" || exit 1; fi
+    if [ -e "$t" ]; then
+      if ! cmp -s "$s" "$t"; then cat "$s" > "$t" || exit 1; fi
+    else
+      cp -p "$s" "$t" || exit 1
+    fi
+    m=$(stat -c %a "$s") || exit 1
+    if [ "$(stat -c %a "$t")" != "$m" ]; then chmod "$m" "$t" || exit 1; fi
+  done || exit 1
+fi
+rm -rf "$src" || exit 1
+exit 0`
+
 // The paths of the folder `dir` that the pods of the service mount, relative to it
 function mountedUnder(persistence: Pick<KubernetesPersistence, 'mounts'>, dir: string): string[] {
   return persistence.mounts.flatMap(({ mount }) =>
     mount.subPath?.startsWith(`${dir}/`) ? [mount.subPath.slice(dir.length + 1)] : []
+  )
+}
+
+/**
+ * A writable mount of the service that a file of the batch goes through: `mountPath` is where the
+ * pods mount the folder `rel` of the claim folder `dir` (the batch's paths are relative to the
+ * sandbox, and `rel` is the start of them).
+ */
+export interface PodFolder {
+  mountPath: string
+  rel: string
+}
+
+/**
+ * The writable mount of the service that holds `path` (a path of the sandbox): the longest folder
+ * of the writable twins (see addSyncMounts) that the path is in. Undefined when the path is in
+ * none, or when a mount of the service is inside that folder: the archive replaces the files of
+ * the folder, and a mount of one of them would lose its file (the inode rule of SYNC_CHANGES).
+ */
+export function podFolderOf(
+  persistence: Pick<KubernetesPersistence, 'mounts'>,
+  dir: string,
+  path: string
+): PodFolder | undefined {
+  const mounts = persistence.mounts.flatMap(({ mount, sync }) =>
+    mount.subPath?.startsWith(`${dir}/`)
+      ? [{ rel: mount.subPath.slice(dir.length + 1), mountPath: mount.mountPath, sync: !!sync && !mount.readOnly }]
+      : []
+  )
+  const [best] = mounts
+    .filter((candidate) => candidate.sync && path.startsWith(`${candidate.rel}/`))
+    .sort((a, b) => b.rel.length - a.rel.length)
+  if (!best) {
+    return undefined
+  }
+  const inside = mounts.some((other) => other.rel.startsWith(`${best.rel}/`))
+  return inside ? undefined : { mountPath: best.mountPath, rel: best.rel }
+}
+
+// The archive's entries, read whole, in the order they are in
+async function readArchive(archive: Buffer): Promise<TarFile[]> {
+  const files: TarFile[] = []
+  await new Promise<void>((resolve, reject) => {
+    const parser = new Parser({
+      onReadEntry: (entry: ReadEntry) => {
+        const file: TarFile = { path: entry.path, mode: entry.mode ?? 0o644, content: Buffer.alloc(0) }
+        files.push(file)
+        const chunks: Buffer[] = []
+        entry.on('data', (chunk: Buffer) => chunks.push(chunk))
+        entry.on('end', () => (file.content = Buffer.concat(chunks)))
+      },
+    })
+    parser.on('end', () => resolve())
+    parser.on('error', reject)
+    parser.end(archive)
+  })
+  return files
+}
+
+// `data` as a stream of pieces of PIECE_BYTES: an exec's standard input takes them as they come
+function piecesOf(data: Buffer): Readable {
+  return Readable.from(
+    (function* () {
+      for (let offset = 0; offset < data.length; offset += PIECE_BYTES) {
+        yield data.subarray(offset, offset + PIECE_BYTES)
+      }
+    })()
   )
 }
 
@@ -237,75 +324,48 @@ function execCapturing(
   return execIn(instance, env, pod, 'volume', inTransferPod(command), null)
 }
 
-// A folder of a service's pods that the batch goes into: `mountPath` is where a pod mounts the
-// folder `rel` of the claim folder it is in (`dir`), which the paths of the batch are relative to.
-export interface PodFolder {
-  mountPath: string
-  rel: string
-}
+// What the probe of an image says when the image has no tool of the probe: the shell is not
+// there, or one of the tools is not (`command -v` exits 127 or 1). Any other failure (a pod that
+// is gone, an out of memory exit) is not a fact about the image.
+const NO_TOOLS = /executable file not found|exit code (127|1)\b/
 
-/**
- * The writable mount of the service that holds every path of a batch, when the batch can go into
- * its pod: the longest folder `rel` under `dir` that all the paths are inside of, and no other
- * mount of the service is in it or is it (so the archive replaces no file a pod mounts). Undefined
- * otherwise, and the batch goes through the transfer pod.
- */
-export function podFolderOf(
-  persistence: Pick<KubernetesPersistence, 'mounts'>,
-  dir: string,
-  paths: string[]
-): PodFolder | undefined {
-  const mounts = persistence.mounts.flatMap(({ mount, sync }) =>
-    mount.subPath?.startsWith(`${dir}/`)
-      ? [{ rel: mount.subPath.slice(dir.length + 1), mountPath: mount.mountPath, sync: !!sync && !mount.readOnly }]
-      : []
-  )
-  if (paths.length === 0) {
-    return undefined
-  }
-  // the writable twins of the mounts of a live service are the ones a pod writes through
-  const [best] = mounts
-    .filter((candidate) => candidate.sync && paths.every((path) => path.startsWith(`${candidate.rel}/`)))
-    .sort((a, b) => b.rel.length - a.rel.length)
-  if (!best) {
-    return undefined
-  }
-  // a mount of a file or a folder inside the one taken would have what the archive replaces (the
-  // inode rule of SYNC_CHANGES); the mounts of the same folder are its own twin and the app's mount
-  const inside = mounts.some((other) => other.rel.startsWith(`${best.rel}/`))
-  return inside ? undefined : { mountPath: best.mountPath, rel: best.rel }
-}
-
-// What an exec reports when the image has no shell or no tar in it: the program is not found,
-// or the shell says the tar is not there (a non-zero exit)
-const NO_TOOLS = /not found|executable file|no such file|exit code|OCI runtime/i
-
-// Whether the image of a service has the shell and the tar the files are applied with, by
-// service and namespace, once it is known. An image without them (distroless) gets the transfer pod.
+// Whether the image of a container has sh, tar, tr and rm, by image: a probe that fails another
+// way is thrown, and asked again next time
 const toolsOf = new Map<string, boolean>()
 
-// A pod of the service that runs now, if one does
-async function runningPodOf(
+// The running pod of the service whose container mounts `mountPath`, with that container
+async function podMounting(
   instance: KubernetesInstance,
   env: WorkKubernetesEnvironment,
-  service: WorkItem<ContainerWorkService>
-): Promise<V1Pod | undefined> {
+  service: WorkItem<ContainerWorkService>,
+  mountPath: string
+): Promise<{ pod: V1Pod; container: V1Container } | undefined> {
   const pods = await instance.coreApi.listNamespacedPod({
     namespace: env.namespace,
     labelSelector: getItemSelector(service, env),
   })
-  return pods.items.find((pod) => pod.status?.phase === 'Running' && !pod.metadata?.deletionTimestamp)
+  const name = getServiceContainerName(service)
+  for (const pod of pods.items) {
+    if (pod.status?.phase !== 'Running' || pod.metadata?.deletionTimestamp) {
+      continue
+    }
+    const container = pod.spec?.containers.find((candidate) => candidate.name === name)
+    if (container?.volumeMounts?.some((mount) => mount.mountPath === mountPath)) {
+      return { pod, container }
+    }
+  }
+  return undefined
 }
 
-// Whether the running pod's image has sh and tar. Asked of the image once; another failure than
-// a missing tool is thrown, not taken for an image without one.
+// Whether the container's image has the tools a batch is applied with
 async function hasTools(
   instance: KubernetesInstance,
   env: WorkKubernetesEnvironment,
   service: WorkItem<ContainerWorkService>,
-  pod: V1Pod
+  pod: V1Pod,
+  container: V1Container
 ): Promise<boolean> {
-  const key = `${env.namespace}/${service.id()}`
+  const key = `${env.namespace}/${container.image}`
   const known = toolsOf.get(key)
   if (known !== undefined) {
     return known
@@ -315,20 +375,21 @@ async function hasTools(
     env,
     pod.metadata?.name ?? '',
     getServiceContainerName(service),
-    ['sh', '-c', 'command -v tar'],
+    ['sh', '-c', 'command -v tar && command -v tr && command -v rm'],
     null
   )
   if (failure !== null && !NO_TOOLS.test(failure)) {
-    throw new Error(`unable to find out whether ${service.name} has tar: ${failure}`)
+    throw new Error(`unable to find out whether ${service.name} has its tools: ${failure}`)
   }
   toolsOf.set(key, failure === null)
   return failure === null
 }
 
 /**
- * The files of the batch that the pod applies to the folder `folder` (see APPLY_PATHS), then the
- * archive of the written ones, extracted there from the standard input of the exec, as kubectl cp
- * does. Returns the paths the pod skipped.
+ * The batch of one writable mount, into the pod that mounts it: the records of the gone and the
+ * written paths are applied by APPLY_PATHS, then the archive is extracted into the mount. When the
+ * script skipped a path (a link or a file is on its way), nothing is extracted and `applied` is
+ * false: the caller sends the batch another way. A failure of the extract is thrown.
  */
 async function applyThroughServicePod(
   instance: KubernetesInstance,
@@ -336,54 +397,55 @@ async function applyThroughServicePod(
   service: WorkItem<ContainerWorkService>,
   pod: V1Pod,
   folder: PodFolder,
-  changes: FileChanges
-): Promise<string[]> {
+  written: TarFile[],
+  deleted: string[]
+): Promise<{ skipped: string[]; applied: boolean }> {
   const name = pod.metadata?.name ?? ''
   const container = getServiceContainerName(service)
-  // the paths are relative to the folder the pod mounts: the archive names them from the
-  // sandbox, so `--strip-components` takes off the folder's own depth
+  // the paths are relative to the folder the pod mounts
   const relative = (path: string) => path.slice(folder.rel.length + 1)
   const records = [
-    ...changes.deleted.map((path) => `d ${relative(path)}`),
-    ...changes.written.map((path) => `w ${relative(path)}`),
+    ...deleted.map((path) => `d ${relative(path)}`),
+    ...written.map((file) => `w ${relative(file.path)}`),
   ]
-  const target = folder.mountPath
   const checked = await execIn(
     instance,
     env,
     name,
     container,
-    ['sh', '-c', APPLY_PATHS, 'sh', target],
-    Readable.from([records.join('\0')])
+    ['sh', '-c', APPLY_PATHS, 'sh', folder.mountPath],
+    piecesOf(Buffer.from(records.join('\0')))
   )
   if (checked.failure) {
-    throw new Error(`unable to sync the changed files of ${service.name} into ${target}: ${checked.failure}`)
+    throw new Error(`unable to sync the changed files of ${service.name} into ${folder.mountPath}: ${checked.failure}`)
   }
-  if (changes.written.length > 0) {
-    const depth = folder.rel.split('/').length
-    const extracted = await execIn(
-      instance,
-      env,
-      name,
-      container,
-      ['tar', 'xf', '-', '-C', target, `--strip-components=${depth}`],
-      Readable.from([changes.archive])
+  const skipped = checked.output.split('\n').filter((line) => line.startsWith('skipped '))
+  if (skipped.length > 0 || written.length === 0) {
+    return { skipped, applied: skipped.length === 0 }
+  }
+  // the archive names the paths from the sandbox: the folder's own depth is stripped off them
+  const depth = folder.rel.split('/').length
+  const extracted = await execIn(
+    instance,
+    env,
+    name,
+    container,
+    ['tar', 'xf', '-', '-C', folder.mountPath, `--strip-components=${depth}`],
+    piecesOf(tarFiles(written))
+  )
+  if (extracted.failure) {
+    throw new Error(
+      `unable to sync the changed files of ${service.name} into ${folder.mountPath}: ${extracted.failure}`
     )
-    if (extracted.failure) {
-      throw new Error(`unable to sync the changed files of ${service.name} into ${target}: ${extracted.failure}`)
-    }
   }
-  return checked.output.split('\n').filter((line) => line.startsWith('skipped '))
+  return { skipped, applied: true }
 }
 
-// The batch of a transfer, as a folder of this process: the files the archive holds (`files`), and
-// the paths that are gone (`deleted`, NUL-separated), as SYNC_CHANGES reads them
-async function stageArchive(changes: FileChanges): Promise<string> {
-  const batch = await mkdtemp(join(tmpdir(), 'hammerkit-sync-'))
+// Stages the changes into `batch`: the files the archive holds, and the gone paths
+async function stageArchive(batch: string, changes: FileChanges): Promise<void> {
   await mkdir(join(batch, 'files'))
   await pipeline(Readable.from([changes.archive]), extract({ cwd: join(batch, 'files') }))
   writeFileSync(join(batch, 'deleted'), changes.deleted.join('\0'))
-  return batch
 }
 
 // Syncs the batch through a transfer pod that mounts the claim: SYNC_CHANGES puts the files into
@@ -399,9 +461,11 @@ async function syncThroughTransferPod(
   const root = `/dev/hammerkit/${service.id()}`
   const staging = `${root}/${CHANGES_STAGING_DIR}`
   const mounted = mountedUnder(persistence, dir)
-  const batch = await stageArchive(changes)
+  // the folder is made first and removed in every case: a failure while it is staged leaves none
+  const batch = await mkdtemp(join(tmpdir(), 'hammerkit-sync-'))
   const skipped: string[] = []
   try {
+    await stageArchive(batch, changes)
     await getPodForPersistence(instance, env, service, persistence, 'write', undefined, async (pod) => {
       const cleared = await execCapturing(instance, env, pod, [
         'sh',
@@ -436,10 +500,11 @@ async function syncThroughTransferPod(
 
 /**
  * Syncs the changed files of a sandbox into the folder `dir` of the claim of `service`: only what
- * changed is applied, nothing else of the service is touched. Where a writable mount of the service
- * holds the whole batch, and its running pod has sh and tar, the archive goes straight into that
- * pod (see applyThroughServicePod); otherwise it goes through a transfer pod (see syncThroughTransferPod).
- * Returns the paths the pod skipped (see SYNC_CHANGES and APPLY_PATHS).
+ * changed is applied, nothing else of the service is touched. The batch is grouped by the writable
+ * mount each path is in. A group goes into the pod that mounts it, when that pod has the tools and
+ * nothing of the group was skipped; any other group, and the paths in none, go through the
+ * transfer pod (see syncThroughTransferPod). Each group's outcome is written to the status of the
+ * service. Returns the paths the pods skipped (see SYNC_CHANGES and APPLY_PATHS).
  */
 export async function syncChangedFiles(
   instance: KubernetesInstance,
@@ -449,12 +514,64 @@ export async function syncChangedFiles(
   dir: string,
   changes: FileChanges
 ): Promise<string[]> {
-  const folder = podFolderOf(persistence, dir, [...changes.written, ...changes.deleted])
-  const pod = folder ? await runningPodOf(instance, env, service) : undefined
-  if (folder && pod && (await hasTools(instance, env, service, pod))) {
-    return applyThroughServicePod(instance, env, service, pod, folder, changes)
+  const written = await readArchive(changes.archive)
+  const groups = new Map<string, { folder?: PodFolder; written: TarFile[]; deleted: string[] }>()
+  const groupOf = (path: string) => {
+    const folder = podFolderOf(persistence, dir, path)
+    const key = folder?.mountPath ?? ''
+    const group = groups.get(key) ?? { folder, written: [], deleted: [] }
+    groups.set(key, group)
+    return group
   }
-  return syncThroughTransferPod(instance, env, service, persistence, dir, changes)
+  for (const file of written) {
+    groupOf(file.path).written.push(file)
+  }
+  for (const path of changes.deleted) {
+    groupOf(path).deleted.push(path)
+  }
+
+  const skipped: string[] = []
+  const transfer = { written: [] as TarFile[], deleted: [] as string[] }
+  for (const group of groups.values()) {
+    const paths = [...group.written.map((file) => file.path), ...group.deleted]
+    if (!group.folder) {
+      transfer.written.push(...group.written)
+      transfer.deleted.push(...group.deleted)
+      continue
+    }
+    const target = await podMounting(instance, env, service, group.folder.mountPath)
+    if (target && (await hasTools(instance, env, service, target.pod, target.container))) {
+      const result = await applyThroughServicePod(
+        instance,
+        env,
+        service,
+        target.pod,
+        group.folder,
+        group.written,
+        group.deleted
+      )
+      skipped.push(...result.skipped)
+      if (result.applied) {
+        service.status.write('info', `synced ${paths.join(', ')} through ${group.folder.mountPath}`)
+        continue
+      }
+    }
+    // no pod of the service mounts it with the tools, or the script skipped a path of it
+    service.status.write('info', `synced ${paths.join(', ')} through the transfer pod`)
+    transfer.written.push(...group.written)
+    transfer.deleted.push(...group.deleted)
+  }
+  if (transfer.written.length + transfer.deleted.length > 0) {
+    skipped.push(
+      ...(await syncThroughTransferPod(instance, env, service, persistence, dir, {
+        archive: tarFiles(transfer.written),
+        written: transfer.written.map((file) => file.path),
+        deleted: transfer.deleted,
+        restart: false,
+      }))
+    )
+  }
+  return skipped
 }
 
 /**

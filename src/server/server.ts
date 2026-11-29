@@ -1,3 +1,4 @@
+import { rm } from 'fs/promises'
 import { createServer as createHttpServer, IncomingMessage, Server, ServerResponse } from 'http'
 import { createServer as createHttpsServer } from 'https'
 import { createSecureContext, SecureContext } from 'tls'
@@ -1364,6 +1365,8 @@ export async function startServer(
   const localTasksOnHost = config.backend.type === 'host' && config.runtimes.includes('local')
   // a service run from a sandbox on a cluster gets the changed files of the sandbox into its
   // services, batched (SandboxFollow), as the files that changed since the services last got theirs
+  // the folder a server before the direct sync staged the changes in is no longer used
+  await rm(join(storage, 'sandboxes', 'sync'), { recursive: true, force: true })
   const sandboxSync: SandboxSync = new SandboxSync({
     files: (owner, id) => sandboxes.registry.files(owner, id),
     upOn: (id) => registry.upOn(id),
@@ -1382,6 +1385,7 @@ export async function startServer(
       network: config.sandboxes.network,
       started: async (run: Run): Promise<void> => sandboxSync.started(run),
       ended: async (run: Run): Promise<void> => sandboxSync.forget(run.id),
+      syncFailed: (runId: string): void => sandboxSync.failed(runId),
     },
     localTasksOnHost,
     ...(config.backend.type === 'host' && config.backend.capabilities

@@ -257,7 +257,7 @@ describe('SandboxSync', () => {
     expect(sent[0].changes).toMatchObject({ written: ['a.ts', 'b.ts'], deleted: ['gone.ts'] })
   })
 
-  it('sends the parts in order, and records none of them when the services refuse one', async () => {
+  it('sends the parts in order, and records only the parts the services took', async () => {
     const half = Math.floor(MAX_BATCH_BYTES / 2) + 1
     const state: SandboxState = {
       changed: [{ path: 'a.bin' }, { path: 'b.bin' }],
@@ -270,9 +270,9 @@ describe('SandboxSync', () => {
     const { sync, sent } = syncing(state, [run('run_1')], () => ++calls !== 2)
     await sync.follow('sbx_1')
     expect(sent.map((batch) => batch.changes.written)).toEqual([['a.bin'], ['b.bin']])
-    // neither is recorded as sent: the next batch has both parts again
+    // a.bin was taken and is recorded: the next batch has only the refused b.bin
     await sync.follow('sbx_1')
-    expect(sent.map((batch) => batch.changes.written)).toEqual([['a.bin'], ['b.bin'], ['a.bin'], ['b.bin']])
+    expect(sent.map((batch) => batch.changes.written)).toEqual([['a.bin'], ['b.bin'], ['b.bin']])
   })
 
   it('refuses a run set on more than one owner, and syncs nothing', async () => {

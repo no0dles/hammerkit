@@ -23,7 +23,7 @@ export interface KubernetesPersistence {
   workspace: V1Volume[]
   // `workspace` for a mount of the sandbox's claim: nothing is uploaded to it, and only
   // the pods of the work itself mount it
-  // `sync`: the writable twin of a live service's read-only mount, at SYNC_MOUNT_DIR (see addSyncMounts)
+  // `sync`: the writable twin of a live service's read-only mount, at WRITABLE_MOUNT_DIR (see addSyncMounts)
   mounts: { mount: V1VolumeMount; cwd: string; uploadPath: string; workspace?: true; sync?: true }[]
   sources: KubernetesPersistenceSource[]
   initCommands: string[]
@@ -195,7 +195,7 @@ export async function getKubernetesPersistence(
 
 /**
  * A live service's mounts of its watched folder are read only, as the app sees them. Each gets a
- * twin: the same claim and subPath, writable, at SYNC_MOUNT_DIR and its app path. The changes of
+ * twin: the same claim and subPath, writable, at WRITABLE_MOUNT_DIR and its app path. The changes of
  * the sandbox are written through the twins (see syncChangedFiles), and the app sees them through
  * its own mounts of the same folders. The app's mounts are not changed.
  */
@@ -207,7 +207,7 @@ function addSyncMounts(persistence: KubernetesPersistence): void {
     )
     .map((entry) => ({
       ...entry,
-      mount: { ...entry.mount, mountPath: `${SYNC_MOUNT_DIR}${entry.mount.mountPath}`, readOnly: false },
+      mount: { ...entry.mount, mountPath: `${WRITABLE_MOUNT_DIR}${entry.mount.mountPath}`, readOnly: false },
       sync: true as const,
     }))
   persistence.mounts.push(...twins)
@@ -437,7 +437,7 @@ export function getStateFilesDir(stateKey: string): string {
 export const LIVE_FILES_DIR = `${STATE_FILES_PREFIX}live`
 // Where the writable twins of a live service's mounts are in its pod: a folder of its own, which
 // no app path is in (the transfer tools are in /.hammerkit, a different folder)
-export const SYNC_MOUNT_DIR = '/.hammerkit-sync'
+export const WRITABLE_MOUNT_DIR = '/.hammerkit-sync'
 
 export function isLiveService(
   work: WorkItem<WorkTask | WorkService>,

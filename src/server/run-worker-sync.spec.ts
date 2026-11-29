@@ -111,6 +111,35 @@ describe('applyChanges', () => {
   })
 })
 
+describe('a batch that is not applied', () => {
+  const line = JSON.stringify({ ...changes, archive: archive.toString('base64') })
+
+  it('is reported as failed when the services fail to take it', async () => {
+    const failed = vi.fn()
+    await applyChanges(
+      line,
+      async () => {
+        throw new Error('pod gone')
+      },
+      vi.fn(),
+      failed
+    )
+    expect(failed).toHaveBeenCalledTimes(1)
+  })
+
+  it('is reported as failed when no service of the run is up to take it', async () => {
+    const failed = vi.fn()
+    await applyChanges(line, undefined, vi.fn(), failed)
+    expect(failed).toHaveBeenCalledTimes(1)
+  })
+
+  it('is not reported when the services took it', async () => {
+    const failed = vi.fn()
+    await applyChanges(line, async () => undefined, vi.fn(), failed)
+    expect(failed).not.toHaveBeenCalled()
+  })
+})
+
 describe('ChangeQueue', () => {
   it('applies the batches in the order they came, and goes on after one that fails', async () => {
     const applied: string[] = []

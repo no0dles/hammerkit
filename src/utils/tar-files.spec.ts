@@ -27,6 +27,24 @@ async function readEntries(archive: Buffer): Promise<{ path: string; mode: numbe
   return entries
 }
 
+// the typeflag of each header block at the start of the archive's entries, in order
+function typeflags(archive: Buffer): string[] {
+  const flags: string[] = []
+  for (let offset = 0; offset + 512 <= archive.length; ) {
+    const name = archive
+      .subarray(offset, offset + 100)
+      .toString('utf8')
+      .replace(/\0.*$/, '')
+    if (name === '') {
+      break
+    }
+    const size = parseInt(archive.subarray(offset + 124, offset + 135).toString('ascii'), 8)
+    flags.push(String.fromCharCode(archive[offset + 156]))
+    offset += 512 + Math.ceil(size / 512) * 512
+  }
+  return flags
+}
+
 describe('tarFiles', () => {
   it('packs each file with its path, mode and content, and reads back the same', async () => {
     const archive = tarFiles([
@@ -39,10 +57,12 @@ describe('tarFiles', () => {
     ])
   })
 
-  it('packs a path longer than the 100 bytes of a header name, as a long name', async () => {
-    const path = `${'deep/'.repeat(30)}file-with-a-long-name.ts`
-    expect(Buffer.byteLength(path)).toBeGreaterThan(100)
+  it('packs a path longer than the 100 bytes of a header name with a pax header, not a GNU long name', async () => {
+    // over 255 bytes: a ustar name and prefix can not hold it, so a pax record does
+    const path = `${'deep/'.repeat(60)}file-with-a-long-name.ts`
+    expect(Buffer.byteLength(path)).toBeGreaterThan(255)
     const archive = tarFiles([{ path, mode: 0o644, content: Buffer.from('long') }])
+    expect(typeflags(archive)).toEqual(['x', '0'])
     expect(await readEntries(archive)).toEqual([{ path, mode: 0o644, content: 'long', type: 'File' }])
   })
 
@@ -61,5 +81,12 @@ describe('tarFiles', () => {
   it('is a whole number of 512 byte blocks, and an empty archive when there are no files', () => {
     expect(tarFiles([]).length).toBe(1024)
     expect(tarFiles([{ path: 'a', mode: 0o644, content: Buffer.from('a') }]).length % 512).toBe(0)
+  })
+
+  it('writes the same bytes for the same files, whatever the time: the mtime is fixed', async () => {
+    const files = [{ path: 'a.ts', mode: 0o644, content: Buffer.from('A') }]
+    const first = tarFiles(files)
+    await new Promise((resolve) => setTimeout(resolve, 1100))
+    expect(tarFiles(files).equals(first)).toBe(true)
   })
 })

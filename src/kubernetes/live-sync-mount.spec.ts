@@ -6,7 +6,7 @@ import type { ContainerWorkService } from '../planner/work-service'
 import type { FileChanges } from '../runtime/runtime'
 import { tarFiles } from '../utils/tar-files'
 import { syncChangedFiles } from './sync-changes'
-import { getKubernetesPersistence, getVolumeName, LIVE_FILES_DIR, SYNC_MOUNT_DIR } from './volumes'
+import { getKubernetesPersistence, getVolumeName, LIVE_FILES_DIR, WRITABLE_MOUNT_DIR } from './volumes'
 
 vi.mock('./resources', async (original) => ({
   ...(await original<typeof import('./resources')>()),
@@ -37,10 +37,10 @@ describe('the writable hidden mount of a live service', () => {
   it('mounts the folder it watches writable at a hidden path, from the same claim and subPath', async () => {
     const persistence = await getKubernetesPersistence(watching, env, 'api-2')
     const app = byPath(persistence)['/repo/.github']
-    const hidden = byPath(persistence)[`${SYNC_MOUNT_DIR}/repo/.github`]
+    const hidden = byPath(persistence)[`${WRITABLE_MOUNT_DIR}/repo/.github`]
     expect(hidden).toEqual({
       name: getVolumeName(watching, env),
-      mountPath: `${SYNC_MOUNT_DIR}/repo/.github`,
+      mountPath: `${WRITABLE_MOUNT_DIR}/repo/.github`,
       subPath: `${LIVE_FILES_DIR}/.github`,
       readOnly: false,
     })
@@ -79,18 +79,18 @@ describe('the writable hidden mount of a live service', () => {
     const persistence = await getKubernetesPersistence(withDist, env, 'api-2')
     const hidden = persistence.mounts
       .map(({ mount }) => mount.mountPath)
-      .filter((path) => path.startsWith(SYNC_MOUNT_DIR))
-    expect(hidden).toEqual([`${SYNC_MOUNT_DIR}/repo/.github`])
+      .filter((path) => path.startsWith(WRITABLE_MOUNT_DIR))
+    expect(hidden).toEqual([`${WRITABLE_MOUNT_DIR}/repo/.github`])
   })
 
   it('gives no hidden mount to a service that does not watch its files', async () => {
     const persistence = await getKubernetesPersistence(api, env, 'api-2')
-    expect(persistence.mounts.some(({ mount }) => mount.mountPath.startsWith(SYNC_MOUNT_DIR))).toBe(false)
+    expect(persistence.mounts.some(({ mount }) => mount.mountPath.startsWith(WRITABLE_MOUNT_DIR))).toBe(false)
   })
 
   it('gives no hidden mount outside a service run', async () => {
     const persistence = await getKubernetesPersistence(watching, { server: { run: 'run_1' } } as any, 'api-2')
-    expect(persistence.mounts.some(({ mount }) => mount.mountPath.startsWith(SYNC_MOUNT_DIR))).toBe(false)
+    expect(persistence.mounts.some(({ mount }) => mount.mountPath.startsWith(WRITABLE_MOUNT_DIR))).toBe(false)
   })
 })
 
@@ -129,8 +129,25 @@ function clusterWith(failing: (command: string[]) => string | undefined = () => 
       }
     ),
   }
+  // a running pod whose container mounts the writable twin, as the deployment makes it
   const coreApi = {
-    listNamespacedPod: vi.fn(async () => ({ items: [{ metadata: { name: 'api-1' }, status: { phase: 'Running' } }] })),
+    listNamespacedPod: vi.fn(async () => ({
+      items: [
+        {
+          metadata: { name: 'api-1' },
+          status: { phase: 'Running' },
+          spec: {
+            containers: [
+              {
+                name: 'api',
+                image: 'api:1',
+                volumeMounts: [{ name: 'claim', mountPath: `${WRITABLE_MOUNT_DIR}/repo/.github` }],
+              },
+            ],
+          },
+        },
+      ],
+    })),
   }
   return { instance: { exec, coreApi } as any, ran }
 }
@@ -147,12 +164,19 @@ describe('a batch of a live service', () => {
     const { instance, ran } = clusterWith()
     await syncChangedFiles(instance, env, watching, persistence, LIVE_FILES_DIR, changes)
     const extract = ran.find((entry) => entry.command[0] === 'tar' && entry.command[1] === 'xf')
-    expect(extract?.command).toEqual(['tar', 'xf', '-', '-C', `${SYNC_MOUNT_DIR}/repo/.github`, '--strip-components=1'])
+    expect(extract?.command).toEqual([
+      'tar',
+      'xf',
+      '-',
+      '-C',
+      `${WRITABLE_MOUNT_DIR}/repo/.github`,
+      '--strip-components=1',
+    ])
     expect(extract?.input.equals(archive)).toBe(true)
     const apply = ran.find(
-      (entry) => entry.command[0] === 'sh' && entry.command[1] === '-c' && entry.command[2] !== 'command -v tar'
+      (entry) => entry.command[0] === 'sh' && entry.command[1] === '-c' && !entry.command[2].startsWith('command -v')
     )
-    expect(apply?.command[apply.command.length - 1]).toBe(`${SYNC_MOUNT_DIR}/repo/.github`)
+    expect(apply?.command[apply.command.length - 1]).toBe(`${WRITABLE_MOUNT_DIR}/repo/.github`)
     expect(apply?.input.toString('utf8')).toBe('d old.yml\0w ci.yml')
     // the transfer pod runs busybox from its own folder, which no exec of the fast path does
     expect(ran.some((entry) => entry.command[0].startsWith('/.hammerkit/'))).toBe(false)

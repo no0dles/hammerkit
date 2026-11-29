@@ -149,6 +149,8 @@ export type WorkerMessage =
   // the services of a service run are ready
   | { kind: 'up'; targets: EndpointTarget[] }
   | { kind: 'result'; ok: boolean; error?: string }
+  // a batch of changes of the sandbox was not applied: the server sends the full set again
+  | { kind: 'sync-failed' }
 
 /**
  * The ports of the services of a service run as the server publishes them: on a host the
@@ -770,21 +772,26 @@ export function parseChanges(request: string): FileChanges | undefined {
 export async function applyChanges(
   request: string,
   sync: ((changes: FileChanges) => Promise<void>) | undefined,
-  log: (text: string) => void
+  log: (text: string) => void,
+  // told when the batch was not applied: the server then sends the full set again
+  failed: () => void = () => undefined
 ): Promise<void> {
   const changes = parseChanges(request)
   if (!changes) {
     log('the changed files of the sandbox could not be read')
+    failed()
     return
   }
   if (!sync) {
     log('no service of the run is up to take the changed files of the sandbox')
+    failed()
     return
   }
   try {
     await sync(changes)
   } catch (e) {
     log(`the changed files of the sandbox could not be synced: ${getErrorMessage(e)}`)
+    failed()
   }
 }
 
@@ -881,7 +888,7 @@ export async function workerMain(
   const logLine = (text: string) =>
     say({ kind: 'event', event: { type: 'log', task: 'hammerkit', stream: 'stderr', text } })
   const batches = new ChangeQueue(
-    (request) => applyChanges(request, sync, logLine),
+    (request) => applyChanges(request, sync, logLine, () => say({ kind: 'sync-failed' })),
     (e) => logLine(`the changed files of the sandbox could not be synced: ${getErrorMessage(e)}`)
   )
   const reader = readInput(stdin, stop, (request) => {

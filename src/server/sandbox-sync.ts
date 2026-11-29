@@ -1,13 +1,16 @@
+import { createHash } from 'crypto'
 import type { FileChanges } from '../runtime/runtime'
 import { getErrorMessage } from '../log'
 import { tarFiles, TarFile } from '../utils/tar-files'
-import type { SandboxFiles } from './sandbox-files'
+import { MAX_FILE_BYTES, type SandboxFiles } from './sandbox-files'
 import type { Run } from './runs'
 
 // the most bytes of files one part of a batch sends; a larger batch goes in several parts
-export const MAX_BATCH_BYTES = 128 * 1024 * 1024
+export const MAX_BATCH_BYTES = 16 * 1024 * 1024
 // the most files one part of a batch sends
 export const MAX_BATCH_FILES = 10_000
+// how many files of a sandbox are read at once, while a batch is worked out
+const READ_CONCURRENCY = 8
 // what a path looks like to the services when it is gone
 const ABSENT = 'absent'
 
@@ -23,7 +26,8 @@ export interface SandboxSyncOptions {
 
 /**
  * Why a path of the sandbox can not be a path of a service's folder, or none. A name with a
- * control character (a newline in particular), an absolute path or a `.` or `..` segment is refused.
+ * control character (a newline in particular), an absolute path, an empty segment, a trailing `/`
+ * or a `.` or `..` segment is refused: each of those can name the folder itself or one above it.
  */
 export function unsafePath(path: string): string | undefined {
   if (path === '') {
@@ -35,24 +39,30 @@ export function unsafePath(path: string): string | undefined {
   if (path.startsWith('/') || /^[A-Za-z]:/.test(path)) {
     return 'it is not relative to the sandbox'
   }
+  if (path.endsWith('/') || path.split('/').includes('')) {
+    return 'it has an empty segment or ends in /'
+  }
   if (path.split('/').some((segment) => segment === '..' || segment === '.')) {
     return 'it has a . or .. segment'
   }
   return undefined
 }
 
-// what a path looks like to the services: its size, when it was written and its exec bit, or
-// `absent` when it is gone. A file that is written again has another one.
-function fingerprint(stat: { type: string; size: number; exec: boolean; modifiedAt: string } | undefined): string {
-  return stat?.type === 'file' ? `${stat.size}:${stat.modifiedAt}:${stat.exec ? 'x' : '-'}` : ABSENT
+/**
+ * What a path looks like to the services, as the content it has: its length, its hash and its
+ * exec bit. A file written again has another one, whatever its size or its mtime says.
+ */
+function printOf(content: Buffer, exec: boolean): string {
+  return `${content.length}:${createHash('sha256').update(content).digest('hex')}:${exec ? 'x' : '-'}`
 }
 
-// a file of a batch: its path, its exec bit, its size and what it is now
-interface Written {
+// a file of a batch: its path, its exec bit, its size on disk and what it is now (`print`;
+// ABSENT when it is gone, undefined when it can not be sent)
+interface Inspected {
   path: string
   exec: boolean
   size: number
-  fingerprint: string
+  print?: string
 }
 
 /**
@@ -60,9 +70,9 @@ interface Written {
  * order they came. A file over the byte cap goes alone in its part: the parts are sent one after
  * another, so each stays under the cap in memory.
  */
-function partition(writes: Written[]): Written[][] {
-  const parts: Written[][] = []
-  let part: Written[] = []
+function partition(writes: Inspected[]): Inspected[][] {
+  const parts: Inspected[][] = []
+  let part: Inspected[] = []
   let bytes = 0
   for (const write of writes) {
     if (part.length > 0 && (part.length === MAX_BATCH_FILES || bytes + write.size > MAX_BATCH_BYTES)) {
@@ -79,23 +89,42 @@ function partition(writes: Written[]): Written[][] {
   return parts
 }
 
+// the results of `fn` for `items`, with at most `limit` calls in flight
+async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++
+      results[index] = await fn(items[index])
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  return results
+}
+
 /**
  * Keeps the services of the service runs on a sandbox in step with its files. Each change of the
  * sandbox (batched by SandboxFollow) goes to each run that is up, as the files that changed since
- * the services last got their files: a file the services have is not sent again while it stays
- * the same. Nothing else of the services is touched, and nothing is restarted here.
+ * the services last got their files: a file the services have is not sent again while its content
+ * stays the same. Nothing else of the services is touched, and nothing is restarted here.
  *
- * The record of what the services have is kept in memory, per run. A run without one (the server
- * started since it did) gets every file that differs from the commit once.
+ * The record of what the services have is kept in memory, per run: the hash of each path they got,
+ * and ABSENT for a path that is gone (a gone path leaves the record once its deletion went out). A
+ * run without a record (the server started since it did) gets every file that differs from the
+ * commit once: "the full set" means exactly that. A run whose services failed to apply a batch
+ * loses its record too, so the next sync sends the full set again.
  */
 export class SandboxSync {
-  // per run, the fingerprint of each path the services last got, as far as this server knows
+  // per run, the print of each path the services last got, as far as this server knows
   private readonly records = new Map<string, Map<string, string>>()
   // the batches of each sandbox, one after another
   private readonly queues = new Map<string, Promise<void>>()
   // the batch of each sandbox that waits to start: it reads the files when it starts, so a
   // change that comes meanwhile is in it too
   private readonly waiting = new Map<string, Promise<void>>()
+  // per run, the lines already logged: a path that is refused says so once
+  private readonly logged = new Map<string, Set<string>>()
 
   constructor(private readonly options: SandboxSyncOptions) {}
 
@@ -109,14 +138,28 @@ export class SandboxSync {
     }
     const files = this.options.files(run.owner, run.source.id)
     const record = new Map<string, string>()
-    for (const path of await this.changedPaths(files)) {
-      record.set(path, fingerprint(await files.stat(path)))
+    const paths = (await this.changedPaths(files)).filter((path) => !unsafePath(path))
+    for (const item of await mapLimit(paths, READ_CONCURRENCY, (path) =>
+      this.inspect(files, path, (line) => this.log(line))
+    )) {
+      if (item.print !== undefined) {
+        record.set(item.path, item.print)
+      }
     }
     this.records.set(run.id, record)
   }
 
   // A run that ended: nothing is synced for it any more
   async forget(run: string): Promise<void> {
+    this.records.delete(run)
+    this.logged.delete(run)
+  }
+
+  /**
+   * The services of a run did not apply the last batch: its record goes, so the next sync sends
+   * every file that differs from the commit.
+   */
+  failed(run: string): void {
     this.records.delete(run)
   }
 
@@ -164,72 +207,127 @@ export class SandboxSync {
   /**
    * Sends the batch of one run: the paths that changed since the record of the run (or, without
    * one, the paths that differ from the commit). A batch over the caps goes in parts, one after the
-   * other. The record moves on once the services took every part; a part they refuse, or a file
-   * that can not be read, is in the next batch.
+   * other. The record moves on for each part the services took; a part they refuse is in the next
+   * batch.
    */
   private async sendTo(run: Run, sandbox: string, files: SandboxFiles, changed: string[]): Promise<void> {
-    const record = this.records.get(run.id)
-    const candidates = new Set([...changed, ...(record?.keys() ?? [])])
-    const fingerprints = new Map<string, string>()
-    const writes: Written[] = []
-    const deleted: string[] = []
-    for (const path of candidates) {
+    const record = this.records.get(run.id) ?? new Map<string, string>()
+    this.records.set(run.id, record)
+    const say = (line: string) => this.logOnce(run.id, line)
+    const candidates = [...new Set([...changed, ...record.keys()])].filter((path) => {
       const problem = unsafePath(path)
       if (problem) {
-        this.log(`skipped ${JSON.stringify(path)} of the sandbox: ${problem}`)
-        continue
+        say(`skipped ${JSON.stringify(path)} of the sandbox: ${problem}`)
+        record.delete(path)
       }
-      let stat
-      try {
-        stat = await files.stat(path)
-      } catch (e) {
-        this.log(`skipped ${JSON.stringify(path)} of the sandbox: ${getErrorMessage(e)}`)
+      return !problem
+    })
+    const writes: Inspected[] = []
+    const gone: string[] = []
+    for (const item of await mapLimit(candidates, READ_CONCURRENCY, (path) => this.inspect(files, path, say))) {
+      if (item.print === undefined) {
+        // refused: it is not in the record, so the next batch that has it sends it again
+        record.delete(item.path)
+      } else if (item.print === record.get(item.path)) {
         continue
-      }
-      const print = fingerprint(stat)
-      if (record?.get(path) === print) {
-        continue
-      }
-      fingerprints.set(path, print)
-      if (stat?.type === 'file') {
-        writes.push({ path, exec: stat.exec, size: stat.size, fingerprint: print })
+      } else if (item.print === ABSENT) {
+        // a path with no record may still be in the services (the commit has it, or a record
+        // was dropped): its deletion goes out
+        gone.push(item.path)
       } else {
-        deleted.push(path)
+        writes.push(item)
       }
     }
     const parts = partition(writes)
     if (parts.length > 1) {
-      this.log(`the changes of ${sandbox} are more than a batch takes, ${run.id} gets them in ${parts.length} parts`)
+      say(`the changes of ${sandbox} are more than a batch takes, ${run.id} gets them in ${parts.length} parts`)
     }
     // the gone paths go with the first part; with no file written, they go alone
     const batches = parts.length > 0 ? parts : [[]]
     for (const [index, part] of batches.entries()) {
       const entries: TarFile[] = []
-      const sent: string[] = []
+      const sent: Inspected[] = []
       for (const write of part) {
+        let content: Buffer
         try {
-          entries.push({
-            path: write.path,
-            mode: write.exec ? 0o755 : 0o644,
-            content: await this.contentOf(files, write.path),
-          })
-          sent.push(write.path)
+          content = await this.contentOf(files, write.path)
         } catch (e) {
           // a file that changed or can not be read: the next batch brings it
-          fingerprints.delete(write.path)
-          this.log(`skipped ${JSON.stringify(write.path)} of the sandbox: ${getErrorMessage(e)}`)
+          say(`skipped ${JSON.stringify(write.path)} of the sandbox: ${getErrorMessage(e)}`)
+          continue
         }
+        if (content.length > MAX_FILE_BYTES) {
+          say(`refused ${JSON.stringify(write.path)} of the sandbox: it grew over ${MAX_FILE_BYTES} bytes`)
+          record.delete(write.path)
+          continue
+        }
+        entries.push({ path: write.path, mode: write.exec ? 0o755 : 0o644, content })
+        sent.push(write)
       }
-      const gone = index === 0 ? deleted : []
-      if (sent.length + gone.length === 0) {
+      const removed = index === 0 ? gone : []
+      if (sent.length + removed.length === 0) {
         continue
       }
-      const changes: FileChanges = { archive: tarFiles(entries), written: sent, deleted: gone, restart: false }
+      const changes: FileChanges = {
+        archive: tarFiles(entries),
+        written: sent.map((write) => write.path),
+        deleted: removed,
+        restart: false,
+      }
       if (!this.options.send(run.id, changes)) {
         return
       }
+      for (const write of sent) {
+        record.set(write.path, write.print ?? ABSENT)
+      }
+      // a deletion stays in the record as ABSENT: git lists a deleted file until it is committed,
+      // and a deletion that is not recorded would be sent again on every sync
+      for (const path of removed) {
+        record.set(path, ABSENT)
+      }
     }
-    this.records.set(run.id, new Map([...(record ?? []), ...fingerprints]))
+  }
+
+  /**
+   * What a path of the sandbox is now: its print, or ABSENT when it is gone (a path that is not a
+   * file counts as gone). Undefined print when it is refused (over the cap) or can not be read.
+   */
+  private async inspect(files: SandboxFiles, path: string, say: (line: string) => void): Promise<Inspected> {
+    let stat
+    try {
+      stat = await files.stat(path)
+    } catch (e) {
+      say(`skipped ${JSON.stringify(path)} of the sandbox: ${getErrorMessage(e)}`)
+      return { path, exec: false, size: 0, print: undefined }
+    }
+    if (stat?.type !== 'file') {
+      return { path, exec: false, size: 0, print: ABSENT }
+    }
+    if (stat.size > MAX_FILE_BYTES) {
+      say(`refused ${JSON.stringify(path)} of the sandbox: it is over ${MAX_FILE_BYTES} bytes`)
+      return { path, exec: stat.exec, size: stat.size, print: undefined }
+    }
+    try {
+      const content = await this.contentOf(files, path)
+      if (content.length > MAX_FILE_BYTES) {
+        say(`refused ${JSON.stringify(path)} of the sandbox: it is over ${MAX_FILE_BYTES} bytes`)
+        return { path, exec: stat.exec, size: stat.size, print: undefined }
+      }
+      return { path, exec: stat.exec, size: stat.size, print: printOf(content, stat.exec) }
+    } catch (e) {
+      say(`skipped ${JSON.stringify(path)} of the sandbox: ${getErrorMessage(e)}`)
+      return { path, exec: stat.exec, size: stat.size, print: undefined }
+    }
+  }
+
+  // logs a line of a run once: a path that stays refused is not said again on every sync
+  private logOnce(run: string, line: string): void {
+    const lines = this.logged.get(run) ?? new Set<string>()
+    this.logged.set(run, lines)
+    if (!lines.has(line)) {
+      lines.add(line)
+      this.log(line)
+    }
   }
 
   private log(line: string): void {
