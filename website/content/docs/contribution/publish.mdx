@@ -83,6 +83,8 @@ Before you press **Approve** on a `release:minor` run in the dashboard, check th
 * The repository's releases are immutable, so the release is created together with its binaries
   and cannot be edited afterwards. If publishing fails before the release exists, fix the cause and
   re-run it from the tag: *Actions → publish → Run workflow*, choosing the `vX.Y.Z` tag as the ref.
+  That run checks the tag and publishes the Docker image too: the image has no dispatch of its own,
+  so it can only be re-published through this one, from a tag.
 * A patch tag (`vX.Y.Z`, Z > 0) publishes only when the minor tag of its line, `vX.Y.0`, exists and is
   in its history. `push.yaml` refuses it otherwise, before any publish job. A prerelease whose preid
   is `latest` is refused too, since npm would publish it as the latest release.
