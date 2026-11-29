@@ -663,6 +663,31 @@ describe('HostExecutor', () => {
     expect(second.events).toContainEqual(expect.objectContaining({ type: 'task', task: 'build', state: 'cached' }))
   })
 
+  it('writes a run that pushes to a cache of its own, and restores from none the other runs share', async () => {
+    const hash = await publish({
+      '.hammerkit.yaml':
+        'tasks:\n  build:\n    src: [input.txt]\n    generates: [out]\n    cmds:\n      - mkdir -p out\n      - cp input.txt out/copy.txt\n',
+    })
+    const credential = { repository: 'ghcr.io/corp/cache', username: 'ci', password: 'secret-token' }
+    // an untrusted run writes the cache its repository shares with the others
+    const untrusted = await execute(run(hash, { id: 'run_one' }))
+    expect(untrusted.events).toContainEqual(
+      expect.objectContaining({ type: 'task', task: 'build', state: 'succeeded' })
+    )
+
+    // a trusted run does not take a result from it: a shared entry could be anything a run wrote
+    executor = new HostExecutor({ ...options, cachePush: () => credential })
+    const trusted = await execute(run(hash, { id: 'run_two' }))
+    expect(trusted.events).toContainEqual(expect.objectContaining({ type: 'task', task: 'build', state: 'succeeded' }))
+    const spaces = readdirSync(join(root, 'cache'))
+    expect(spaces.filter((space) => space.startsWith('push-'))).toHaveLength(1)
+    expect(spaces.filter((space) => space.startsWith('ref-'))).toHaveLength(1)
+
+    // a later trusted run restores from its own namespace
+    const again = await execute(run(hash, { id: 'run_three' }))
+    expect(again.events).toContainEqual(expect.objectContaining({ type: 'task', task: 'build', state: 'cached' }))
+  })
+
   it('hands a task what the run is from, keys the cache by it and records no check of it', async () => {
     git(repository, 'branch', 'feature/x')
     const hash = await publish({

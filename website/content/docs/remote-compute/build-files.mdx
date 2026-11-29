@@ -170,7 +170,7 @@ task) when it
 
 - names `environments`: the docker host or Kubernetes cluster is the server's to choose,
 - has a service for Kubernetes (`selector`, `kubeconfig` or `context`),
-- names a cache backend the server keeps itself: an `s3` bucket, a `path`, or an `insecure` registry. A `registry` over https is read by every run and written only by a trusted run, see [Cache](/docs/remote-compute/runs#cache),
+- names a cache backend the server keeps itself: an `s3` bucket, a `path`, or a registry it can not read over https from a listed host (`cache.registries`). A registry on the list is read by every run and written only by a trusted run, see [Cache](/docs/remote-compute/runs#cache),
 - mounts a path outside of the bundle into a container, such as the docker socket, `/etc`
   or a home directory, or has a `src` or `generates` outside of it (the server would copy its
   own files into the task),

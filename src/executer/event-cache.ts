@@ -113,6 +113,8 @@ export async function storeCache(environment: Environment, path: string, workTre
   }
 }
 
+// `clean` is a command of the CLI: a server runs `exec` and `up` only, so no run of it removes the
+// entries of a registry (CacheWriteRefusedError, see push-credentials.ts)
 export async function cleanCache(
   workTree: WorkTree,
   environment: Environment,

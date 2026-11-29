@@ -16,6 +16,7 @@ import {
 import { SecretCatalog } from '../secrets/secret-catalog'
 import { isRepoPattern } from './repo'
 import { exceedsNetwork, formatNetwork, limitNetwork, parseWorkNetwork } from '../planner/work-network'
+import { parseRegistryReference } from '../cache/backends/registry/registry-reference'
 
 const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '::1']
 
@@ -499,8 +500,6 @@ export type Source = z.infer<typeof sourceSchema>
 export type Issuer = z.infer<typeof issuerSchema>
 export type Entitlement = z.infer<typeof entitlementSchema>
 
-// The server config is written by an operator and reviewed like code, so a typo
-// is an error and not a silently ignored key.
 // A trusted run of these repositories and branches writes a registry cache, with the credential
 // of its registry. A build file can name the registry it reads from, never the credential; a run
 // writes only the registry of the first rule that covers it, and only with that credential.
@@ -513,8 +512,20 @@ const cachePushSchema = z
     refs: z.array(branchPatternSchema).min(1),
     registry: z
       .object({
-        // the repository of the build file's `backend.repository`, written the same way
-        repository: z.string().min(1),
+        // the repository of the build file's `backend.repository`, written the same way; a password
+        // goes over https only, so a registry on localhost is refused here
+        repository: z
+          .string()
+          .min(1)
+          .superRefine((value, ctx) => {
+            try {
+              if (parseRegistryReference(value).insecure) {
+                ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'a push credential goes over https only' })
+              }
+            } catch (e) {
+              ctx.addIssue({ code: z.ZodIssueCode.custom, message: getErrorMessage(e) })
+            }
+          }),
         username: z.string().min(1),
         // the variable of the server's environment that holds its password or token; it is read
         // by the server and passed to the one run that pushes, never to a task
@@ -524,6 +535,8 @@ const cachePushSchema = z
   })
   .strict()
 
+// The server config is written by an operator and reviewed like code, so a typo
+// is an error and not a silently ignored key.
 export const serverConfigSchema = z
   .object({
     listen: z
@@ -574,10 +587,17 @@ export const serverConfigSchema = z
       .array(z.enum(['docker', 'local']))
       .min(1)
       .default(['docker']),
-    // the registry caches a trusted run writes (`cache.push`, see cachePushSchema); a run
-    // reads the caches of its build file, but writes none unless a rule covers it
+    // the registry caches of the build files a server runs: the hosts a run may read from
+    // (`registries`, besides those of the `push` rules, which are allowed already), and the rules
+    // by which a trusted run writes one (see cachePushSchema). A registry is read anonymously
+    // unless a rule of `push` writes it; nothing is read from a host not listed here.
     cache: z
-      .object({ push: z.array(cachePushSchema).default([]) })
+      .object({
+        registries: z
+          .array(z.string().regex(/^[A-Za-z0-9.-]+(:[0-9]{1,5})?$/, 'a registry host, such as ghcr.io'))
+          .default([]),
+        push: z.array(cachePushSchema).default([]),
+      })
       .strict()
       .default({}),
     // where the server keeps what must survive a restart: the published build files
@@ -797,6 +817,17 @@ export const serverConfigSchema = z
   })
   .strict()
   .superRefine((config, ctx) => {
+    // the password of a cache push is the server's alone: a variable a run sees would reach its tasks
+    config.cache.push.forEach((rule, index) => {
+      const name = rule.registry.passwordEnv
+      if (config.runs.env.allow.includes(name) || Object.prototype.hasOwnProperty.call(config.runs.env.set, name)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['cache', 'push', index, 'registry', 'passwordEnv'],
+          message: `${name} is seen by the runs (runs.env), the password of a cache push may not be`,
+        })
+      }
+    })
     const issuers = config.issuers.map((i) => i.issuer)
     config.entitlements.forEach((entitlement, index) => {
       const iss = (entitlement.subject ?? entitlement.group ?? entitlement.claims)?.iss

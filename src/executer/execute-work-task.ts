@@ -44,9 +44,11 @@ async function pushToBackend(
     await resolved.backend.push(work.id(), stateKey, cacheDir, environment)
     work.status.write('info', `${work.name} pushed to cache "${resolved.name}" (${resolved.backend.type})`)
   } catch (e) {
-    // a run that may only read a registry is not a failure of its task
+    // a run that may only read a registry is not a failure of its task; a trusted run that could
+    // not write its cache is, as the cache then holds nothing it pushed
     if (e instanceof CacheWriteRefusedError) {
-      work.status.write('debug', `${work.name} not pushed to cache "${resolved.name}" (${getErrorMessage(e)})`)
+      const level = environment.hosted?.cachePush ? 'warn' : 'debug'
+      work.status.write(level, `${work.name} not pushed to cache "${resolved.name}" (${getErrorMessage(e)})`)
       return
     }
     work.status.write('warn', `${work.name} failed to push to cache "${resolved.name}": ${getErrorMessage(e)}`)

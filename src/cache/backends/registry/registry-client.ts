@@ -95,12 +95,30 @@ export class RegistryClient {
     return `${scheme}://${this.reference.host}/v2/${this.reference.repository}/${path}`
   }
 
+  // A request is the registry's own only on its origin: an upload location, a blob on a CDN or a
+  // redirect elsewhere gets no credential and no token (fetch drops the header on a redirect too).
+  private isOwnOrigin(url: string): boolean {
+    return new URL(url).origin === new URL(this.url('')).origin
+  }
+
+  // On a server run the server's credential is the only one: the docker login of the run's home
+  // is never read, so a build file can not reach it (ADR-0010).
   private async getCredentials(): Promise<RegistryCredentials | null> {
     if (this.credentials === undefined) {
-      this.credentials =
-        this.serverCredentials ?? (await resolveRegistryCredentials(this.reference.credentialHost, this.environment))
+      this.credentials = this.environment.hosted
+        ? this.serverCredentials
+        : this.serverCredentials ?? (await resolveRegistryCredentials(this.reference.credentialHost, this.environment))
     }
     return this.credentials
+  }
+
+  // On a server run a token is requested only from https, and from the registry or an allowed host.
+  private mayAskForToken(tokenUrl: URL): boolean {
+    if (!this.environment.hosted) {
+      return true
+    }
+    const allowed = [this.reference.host, ...(this.environment.hosted.cacheRegistries ?? [])]
+    return tokenUrl.protocol === 'https:' && allowed.includes(tokenUrl.host)
   }
 
   private async authenticate(challengeHeader: string | null): Promise<boolean> {
@@ -120,6 +138,9 @@ export class RegistryClient {
       return false
     }
     const tokenUrl = new URL(challenge.params.realm)
+    if (!this.mayAskForToken(tokenUrl)) {
+      throw new RegistryError(`the registry names a token service this server does not trust: ${tokenUrl.host}`)
+    }
     if (challenge.params.service) {
       tokenUrl.searchParams.set('service', challenge.params.service)
     }
@@ -153,29 +174,39 @@ export class RegistryClient {
     } = {}
   ): Promise<Response> {
     const url = urlOrPath.startsWith('http') ? urlOrPath : this.url(urlOrPath)
-    // the credentials are the registry's: an upload location or a next page elsewhere (another
-    // host, another port, or http in place of https) gets none, as fetch does on a redirect
-    const own = new URL(url).origin === new URL(this.url('')).origin
-    const send = () =>
-      fetch(url, {
+    const send = (target: string) =>
+      fetch(target, {
         method,
         headers: {
           ...(init.headers ?? {}),
-          ...(own && this.authorization ? { authorization: this.authorization } : {}),
+          // the credentials are the registry's only: see isOwnOrigin
+          ...(this.authorization && this.isOwnOrigin(target) ? { authorization: this.authorization } : {}),
         },
         // BodyInit of Node's fetch, also when the dashboard checks these types with the DOM's
         body: init.body?.() as RequestInit['body'],
         redirect: init.redirect ?? 'follow',
       })
-    let response = await send()
-    if (own && response.status === 401 && (await this.authenticate(response.headers.get('www-authenticate')))) {
+    let response = await send(url)
+    // the origin the answer came from, after any redirect: a 401 of another origin is not the
+    // registry's to answer for, so it gets no token and the credential stays here
+    const reached = response.url || url
+    if (
+      this.isOwnOrigin(reached) &&
+      response.status === 401 &&
+      (await this.authenticate(response.headers.get('www-authenticate')))
+    ) {
       await response.body?.cancel()
-      response = await send()
+      response = await send(url)
     }
     return response
   }
 
   private async fail(response: Response, what: string): Promise<never> {
+    if (this.environment.hosted) {
+      // the body of a registry is its own text: a server run says the status and no more
+      await response.body?.cancel().catch(() => undefined)
+      throw new RegistryError(`${what} failed with ${response.status}`, response.status)
+    }
     const text = await response.text().catch(() => '')
     const hint = response.status === 401 || response.status === 403 ? ' (check `docker login` for this registry)' : ''
     throw new RegistryError(

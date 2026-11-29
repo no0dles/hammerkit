@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { cachePushOf } from './cache-push'
+import { cachePushOf, cacheRegistriesOf } from './cache-push'
 import type { Run } from './runs'
 import { serverConfigSchema, type ServerConfig } from './server-config'
 
@@ -12,18 +12,13 @@ const entitlements = [
   { subject: { iss: IDP, sub: 'agent' }, accounts: {}, repos: ['github.com/corp/*'], builds: 'run' },
 ]
 
-const config = {
-  entitlements,
-  cache: {
-    push: [
-      {
-        repo: 'github.com/corp/app',
-        refs: ['main', 'release/*'],
-        registry: { repository: 'ghcr.io/corp/cache', username: 'ci', passwordEnv: 'CACHE_TOKEN' },
-      },
-    ],
-  },
-} as unknown as Pick<ServerConfig, 'entitlements' | 'cache'>
+const rule = {
+  repo: 'github.com/corp/app',
+  refs: ['main', 'release/*'],
+  registry: { repository: 'ghcr.io/corp/cache', username: 'ci', passwordEnv: 'CACHE_TOKEN' },
+}
+
+const config = { entitlements, cache: { push: [rule] } } as unknown as Pick<ServerConfig, 'entitlements' | 'cache'>
 
 const env = { CACHE_TOKEN: 'secret-token' }
 
@@ -31,20 +26,15 @@ function runOf(sub: string, source: Run['source']): Pick<Run, 'source' | 'owner'
   return { source, owner: { iss: IDP, sub } }
 }
 
-const main = { type: 'ref', repo: 'github.com/corp/app', ref: 'main', commit: SHA } as const
+// a ref that resolved as a branch of the repository at its commit, when the server pinned it
+const main = { type: 'ref', repo: 'github.com/corp/app', ref: 'main', commit: SHA, branch: true } as const
 
 describe('cache.push in the server config', () => {
-  const rule = {
-    repo: 'github.com/corp/app',
-    refs: ['main'],
-    registry: { repository: 'ghcr.io/corp/cache', username: 'ci', passwordEnv: 'CACHE_TOKEN' },
-  }
-  const parse = (cache: object) =>
-    serverConfigSchema.safeParse({ issuers: [{ issuer: IDP, audience: 'hammerkit' }], cache })
+  const parse = (cache: object, runs: object = {}) =>
+    serverConfigSchema.safeParse({ issuers: [{ issuer: IDP, audience: 'hammerkit' }], cache, runs })
 
   it('takes a rule, and nothing is pushed without one', () => {
     expect(parse({ push: [rule] }).success).toBe(true)
-    expect(parse({}).success).toBe(true)
     const empty = parse({})
     expect(empty.success ? empty.data.cache.push : null).toEqual([])
   })
@@ -58,6 +48,32 @@ describe('cache.push in the server config', () => {
 
   it('refuses a rule that names no branch, which would push from nowhere', () => {
     expect(parse({ push: [{ ...rule, refs: [] }] }).success).toBe(false)
+  })
+
+  it('refuses a registry the server would read over http, or one it can not parse', () => {
+    const with_ = (repository: string) => ({ ...rule, registry: { ...rule.registry, repository } })
+    expect(parse({ push: [with_('localhost:5000/corp/cache')] }).success).toBe(false)
+    expect(parse({ push: [with_('ghcr.io/corp/cache:latest')] }).success).toBe(false)
+    expect(parse({ push: [with_('ghcr.io/corp/cache')] }).success).toBe(true)
+  })
+
+  it('refuses a password variable that runs see, in runs.env.allow or runs.env.set', () => {
+    expect(parse({ push: [rule] }, { env: { allow: ['CACHE_TOKEN'] } }).success).toBe(false)
+    expect(parse({ push: [rule] }, { env: { set: { CACHE_TOKEN: 'x' } } }).success).toBe(false)
+    expect(parse({ push: [rule] }, { env: { allow: ['PATH'] } }).success).toBe(true)
+  })
+})
+
+describe('cacheRegistriesOf', () => {
+  it('lists the operator registries and the registry of each push rule, once each', () => {
+    const cache = {
+      registries: ['registry.example.com'],
+      push: [rule, { ...rule, registry: { ...rule.registry, repository: 'ghcr.io/corp/other' } }],
+    }
+    expect(cacheRegistriesOf({ cache } as unknown as Pick<ServerConfig, 'cache'>)).toEqual([
+      'registry.example.com',
+      'ghcr.io',
+    ])
   })
 })
 
@@ -83,12 +99,24 @@ describe('cachePushOf', () => {
     expect(cachePushOf(runOf('pascal', { ...main, ref: SHA }), config, env)).toBeNull()
   })
 
+  it('never pushes for a ref that resolved as a tag, even when its name matches a branch pattern', () => {
+    // release/9 is a tag here: the server pinned it without the branch flag
+    const tag = { type: 'ref', repo: 'github.com/corp/app', ref: 'release/9', commit: SHA } as const
+    expect(cachePushOf(runOf('pascal', tag), config, env)).toBeNull()
+    expect(cachePushOf(runOf('pascal', { ...tag, branch: undefined }), config, env)).toBeNull()
+  })
+
   it('never pushes for a run of a repository no rule covers', () => {
     expect(cachePushOf(runOf('pascal', { ...main, repo: 'github.com/corp/other' }), config, env)).toBeNull()
   })
 
   it('never pushes for a caller who may only run, however trusted the branch', () => {
     expect(cachePushOf(runOf('agent', main), config, env)).toBeNull()
+  })
+
+  it('never pushes for a caller whose grant was revoked, as their entitlement is gone', () => {
+    const revoked = { ...config, entitlements: [] } as unknown as Pick<ServerConfig, 'entitlements' | 'cache'>
+    expect(cachePushOf(runOf('pascal', main), revoked, env)).toBeNull()
   })
 
   it('never pushes for a sandbox, whatever its branch', () => {
@@ -106,6 +134,12 @@ describe('cachePushOf', () => {
   })
 
   it('never pushes when no rule is configured', () => {
-    expect(cachePushOf(runOf('pascal', main), { ...config, cache: { push: [] } }, env)).toBeNull()
+    expect(cachePushOf(runOf('pascal', main), { ...config, cache: { registries: [], push: [] } }, env)).toBeNull()
+  })
+
+  it('takes the first rule that covers the run, when two do', () => {
+    const second = { ...rule, registry: { ...rule.registry, repository: 'ghcr.io/corp/other', passwordEnv: 'OTHER' } }
+    const both = { ...config, cache: { push: [rule, second] } } as unknown as typeof config
+    expect(cachePushOf(runOf('pascal', main), both, { ...env, OTHER: 'x' })?.repository).toBe('ghcr.io/corp/cache')
   })
 })

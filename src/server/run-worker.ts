@@ -2,7 +2,7 @@ import { createInterface } from 'readline'
 import { Writable } from 'stream'
 import { z } from 'zod'
 import { CliExecOptions, getCli } from '../cli'
-import { Environment } from '../executer/environment'
+import { Environment, HostedPolicy } from '../executer/environment'
 import { getFileContext } from '../file/get-file-context'
 import { consoleContext, getErrorMessage } from '../log'
 import type { FileChanges } from '../runtime/runtime'
@@ -17,7 +17,7 @@ import { iterateWorkServices, iterateWorkTasks } from '../planner/utils/plan-wor
 import { assertWorkTreePathsWithinRoot } from '../planner/utils/assert-item-paths'
 import { scopeServiceVolumes } from '../planner/utils/hosted-volumes'
 import { SecretCatalog } from '../secrets/secret-catalog'
-import { createSecretRegistry } from '../utils/redact'
+import { createSecretRegistry, SecretRegistry } from '../utils/redact'
 import { emptyWritable } from '../utils/empty-writable'
 import { parseDuration } from '../utils/units'
 import { runOptionsSchema } from './run-request'
@@ -83,11 +83,14 @@ export const workerInputSchema = z
     cachePush: z
       .object({
         repository: z.string().min(1),
-        username: z.string(),
+        username: z.string().min(1),
         password: z.string().min(1),
       })
       .strict()
       .optional(),
+    // the registry hosts the run may read its caches from (`cache.registries`, and each `cache.push`
+    // rule's registry): a build file's cache of any other is refused
+    cacheRegistries: z.array(z.string().min(1)).optional(),
     // the most any task or service reaches besides its needs, as `--network`: `runs.network`
     network: networkSchema.optional(),
     // for a run on a sandbox, `sandboxes.network`: the run gets the lower of the two
@@ -291,6 +294,30 @@ export async function removeCommandsOfRun(
   }
 }
 
+// The secrets of a run, masked in what it logs: the password of its cache push, as a secret of a
+// task is (ADR-0010).
+export function createRunSecrets(input: Pick<WorkerInput, 'cachePush'>): SecretRegistry {
+  const secrets = createSecretRegistry()
+  if (input.cachePush) {
+    secrets.register(input.cachePush.password)
+  }
+  return secrets
+}
+
+// What the engine of a run knows of its server: the credential to write a cache with, and the
+// registries it may read, which only a server run has (see HostedPolicy).
+export function getRunHosted(input: WorkerInput, commands: RunnerCommands): HostedPolicy {
+  return {
+    catalog: input.catalog,
+    accounts: input.accounts,
+    kubernetes: input.kubernetes,
+    capabilityRuntime: input.capabilityRuntime,
+    runnerCommands: commands,
+    cacheRegistries: input.cacheRegistries ?? [],
+    ...(input.cachePush ? { cachePush: input.cachePush } : {}),
+  }
+}
+
 // What a task says in the process of a run, as events: the lines it prints (with where the log
 // of its pod got to) and its warnings and errors, in the order they come. The `output` events
 // of the commands in a runner are emitted after the lines they count, on the same way (see
@@ -325,11 +352,7 @@ export async function runTasks(
   // they are up (undefined once they are not)
   register?: (sync?: (changes: FileChanges) => Promise<void>) => void
 ): Promise<void> {
-  const secrets = createSecretRegistry()
-  if (input.cachePush) {
-    // the password of the cache is masked in what the run logs, as a secret of a task is
-    secrets.register(input.cachePush.password)
-  }
+  const secrets = createRunSecrets(input)
   const status = statusConsole(emptyWritable(), secrets)
   // the process starts in a directory of the server, the tasks work on the run's files
   const work = input.directory?.work ?? cwd
@@ -337,14 +360,7 @@ export async function runTasks(
   // is what is streamed: it is redacted with the secrets of this run
   const environment: Environment = {
     processEnvs,
-    hosted: {
-      catalog: input.catalog,
-      accounts: input.accounts,
-      kubernetes: input.kubernetes,
-      capabilityRuntime: input.capabilityRuntime,
-      runnerCommands: commands,
-      ...(input.cachePush ? { cachePush: input.cachePush } : {}),
-    },
+    hosted: getRunHosted(input, commands),
     abortCtrl,
     cwd: work,
     file: getFileContext(work),

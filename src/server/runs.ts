@@ -52,7 +52,9 @@ export interface RunApproval {
 // together name the changes it held, and whether it held any. A run that waited for an
 // approval fails when the files are no longer the ones that were approved.
 export type RunSource =
-  | { type: 'ref'; repo: string; ref: string; commit: string }
+  // `branch`: the ref was a branch of the repository at `commit` when the run was submitted, so a
+  // run of it may write the caches that a branch of the operator's `cache.push` covers (cache-push.ts)
+  | { type: 'ref'; repo: string; ref: string; commit: string; branch?: true }
   | { type: 'upload'; snapshot: string }
   // `check`: the run works on a copy of the files `tree` names, not on the sandbox, so
   // what it passes counts for any commit with the same files (see checks.ts)

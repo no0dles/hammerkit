@@ -10,7 +10,7 @@ import { detectPlatform, getSandboxRuntimes, getSecretCatalog, getServerAccounts
 import { DiscoveryDocument, DISCOVERY_PATH, SERVER_PROTOCOL } from './discovery'
 import { displayName, Principal, quote, TokenError, TokenVerifier, TokenVerifierOptions } from './oauth'
 import { decideRun, endpointLevel, getGrant, mayRun, sandboxPushBranches } from './policy'
-import { cachePushOf } from './cache-push'
+import { cachePushOf, cacheRegistriesOf } from './cache-push'
 import { matchesAnyRepo } from './repo'
 import { FileRunStore } from './run-store'
 import {
@@ -862,7 +862,18 @@ async function startRun(
         send(res, 409, { error })
         return
       }
-      source = { type: 'ref', repo: request.source.repo, ref: request.source.ref, commit }
+      // a branch at that commit, or a tag or a commit: only a branch's run may write a cache
+      const branch = await repos.resolve(request.source.repo, request.source.ref, undefined, 'branch').then(
+        (found) => found === commit,
+        () => false
+      )
+      source = {
+        type: 'ref',
+        repo: request.source.repo,
+        ref: request.source.ref,
+        commit,
+        ...(branch ? { branch: true as const } : {}),
+      }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
       log(`refuse run iss=${principal.iss} sub=${principal.sub}: ${message}`)
@@ -1279,6 +1290,8 @@ export async function startServer(
     },
     policy: {
       envs: config.runs.env.allow,
+      // the registries a build file's cache may name: the operator's, see cache-push.ts
+      cacheRegistries: cacheRegistriesOf(config),
       reserved: getServerAccounts(config),
       runtimes: config.runtimes,
       backend: config.backend.type,
@@ -1391,6 +1404,7 @@ export async function startServer(
     localTasksOnHost,
     // the registry a trusted run writes its cache to, with the password of this server's environment
     cachePush: (run: Run) => cachePushOf(run, config, environment.processEnvs),
+    cacheRegistries: cacheRegistriesOf(config),
     ...(config.backend.type === 'host' && config.backend.capabilities
       ? { capabilityRuntime: config.backend.capabilities.runtime }
       : {}),

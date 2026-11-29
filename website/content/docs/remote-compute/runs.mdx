@@ -598,20 +598,23 @@ runs:
 
 ## Cache
 
-A build file can read a registry cache (`caches.<name>.backend` of `type: registry`). Every run reads it. Only a trusted run writes it, and it needs the password of a registry that the server holds:
+A build file can read a registry cache (`caches.<name>.backend` of `type: registry`, over https). A run reads only the registries listed here: `registries`, and the registry of each `push` rule. A registry it does not list is refused, and a build file that names one is refused when it is published. Only a trusted run writes a registry, and it needs the password of that registry, which the server holds:
 
 ```yaml title="server.yaml"
 cache:
+  registries: [registry.example.com] # default none: the hosts a run may read a cache from, besides push's
   push: # default none: no run writes a registry
     - repo: github.com/corp/app # the repositories, as patterns of host/path
       refs: [main, release/*] # the branches a trusted run is from
       registry:
-        repository: ghcr.io/corp/cache # as the build file writes its backend.repository
+        repository: ghcr.io/corp/cache # as the build file writes its backend.repository, over https
         username: ci
-        passwordEnv: CACHE_TOKEN # a variable of the server's environment, passed to the run that pushes only
+        passwordEnv: CACHE_TOKEN # a variable of the server's environment; runs never see it, the one run that pushes gets it
 ```
 
-A run writes a registry when a rule covers it: the run is from one of the branches of a listed repository, by a caller who may publish build files, and the server's environment holds the password. A sandbox, an upload, a commit and any other branch only read. A build file names the registry, never the password: a run writes only the registry of its rule, and a build file's cache of another registry is read only. The server's own cache directory, a `local` cache, is written by every run, one per source.
+A run pushes when a rule covers it: the run is from a branch of a listed repository, that was a branch when the run was submitted (a tag is not one), by a caller who may publish build files, and the server's environment holds the password. The first rule that covers a run decides. A sandbox, an upload, a commit and any other branch only read. A build file names the registry, never the password: a run writes only the registry of its rule, and a build file's cache of another registry is read only.
+
+A run that pushes keeps a local cache of its own, which only the runs that push write, so it never restores what an untrusted run left in the cache the repository's runs share. The server's own `local` cache is written by every other run, one per source, as before. Each pull is anonymous unless the run pushes. A task that uses the `local` runtime runs as the user of the server, which can read the password in memory; keep such a server to one level of trust, as ADR-0010 says.
 
 ## Network
 

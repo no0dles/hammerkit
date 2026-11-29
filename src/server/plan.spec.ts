@@ -852,6 +852,31 @@ tasks:
     )
   })
 
+  it('refuses a registry cache the server would read over http, or one not on its allowlist', async () => {
+    const allowing = { policy: { ...policy, cacheRegistries: ['ghcr.io'] } }
+    const cache = (backend: string) =>
+      bundle(`caches:\n  ci: { method: checksum, backend: ${backend} }\ntasks:\n  a:\n    cmds: [echo]\n`)
+    const refuse = (backend: string, message: RegExp) =>
+      expect(planBundle(cache(backend), hosted, allowing)).rejects.toThrow(message)
+
+    // a registry the build file names on this machine, or as an address of the server's own network
+    await refuse('{ type: registry, repository: localhost:5000/o/c }', /caches.ci: a server keeps its own cache/)
+    await refuse('{ type: registry, repository: 127.0.0.1/o/c }', /caches.ci: a server keeps its own cache/)
+    await refuse('{ type: registry, repository: "[::1]/o/c" }', /caches.ci: a server keeps its own cache/)
+    // a registry the operator did not list, and an s3 bucket (the server keeps the cache on its own)
+    await refuse(
+      '{ type: registry, repository: evil.example/o/c }',
+      /caches.ci: registry evil.example is not one of the registries/
+    )
+    await refuse('{ type: s3, bucket: b }', /caches.ci: a server keeps its own cache/)
+    // a repository that is not a valid reference
+    await refuse('{ type: registry, repository: "ghcr.io/o/c:latest" }', /caches.ci: .*must not contain a tag/)
+    // and nothing is refused for a registry the operator listed
+    await expect(
+      planBundle(cache('{ type: registry, repository: ghcr.io/o/c }'), hosted, allowing)
+    ).resolves.toBeTruthy()
+  })
+
   it('accepts a registry cache and a local one without a path, which the server reads and writes itself', async () => {
     await expect(
       planBundle(
@@ -860,7 +885,7 @@ tasks:
             'tasks:\n  a:\n    cmds: [echo]\n'
         ),
         hosted,
-        { policy }
+        { policy: { ...policy, cacheRegistries: ['ghcr.io'] } }
       )
     ).resolves.toBeTruthy()
     await expect(

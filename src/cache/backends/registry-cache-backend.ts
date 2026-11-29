@@ -6,7 +6,7 @@ import { packArchive } from '../../utils/tar'
 import { CacheBackend, CacheEntry } from '../cache-backend'
 import { Environment } from '../../executer/environment'
 import { parseRegistryReference } from './registry/registry-reference'
-import { assertMayWrite, pushCredentialFor } from './registry/push-credentials'
+import { assertMayRead, assertMayWrite, pushCredentialFor } from './registry/push-credentials'
 import {
   digestBuffer,
   digestFile,
@@ -54,6 +54,7 @@ export function createRegistryCacheBackend(spec: RegistryCacheBackendSpec): Cach
   const reference = parseRegistryReference(spec.repository, spec.insecure)
   const clients = new WeakMap<Environment, RegistryClient>()
   const client = (environment: Environment) => {
+    assertMayRead(environment, reference.host)
     let instance = clients.get(environment)
     if (!instance) {
       instance = new RegistryClient(reference, environment, pushCredentialFor(environment, spec.repository))

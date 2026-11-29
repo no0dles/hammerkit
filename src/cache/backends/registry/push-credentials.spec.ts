@@ -19,6 +19,15 @@ describe('pushCredentialFor', () => {
     expect(pushCredentialFor(serverRun(push), 'ghcr.io/evil/cache')).toBeNull()
   })
 
+  it('matches the same registry and repository however the build file writes them', () => {
+    expect(pushCredentialFor(serverRun(push), 'https://ghcr.io/corp/cache/')).toEqual({
+      username: 'ci',
+      password: 'secret-token',
+    })
+    expect(pushCredentialFor(serverRun(push), 'ghcr.io/corp/cache2')).toBeNull()
+    expect(pushCredentialFor(serverRun(push), 'not a reference:tag')).toBeNull()
+  })
+
   it('gives nothing to a run without the credential, such as an untrusted one', () => {
     expect(pushCredentialFor(serverRun(), REPOSITORY)).toBeNull()
   })
