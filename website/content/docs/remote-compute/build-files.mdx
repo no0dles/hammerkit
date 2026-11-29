@@ -1,7 +1,8 @@
 ---
-title: "Build files"
-description: "Publish, propose and yank the build files a server runs, and the versions runs are pinned to."
+title: 'Build files'
+description: 'Publish, propose and yank the build files a server runs, and the versions runs are pinned to.'
 ---
+
 A run does not bring its own build file. The server keeps the build files that
 were published to it, and a run says which one to use and which of its tasks to
 execute. So whoever may run work cannot change what a task does, and what a task
@@ -45,15 +46,15 @@ one follows the other in: a name would be the publisher's choice, so a new name 
 always start a new line, and a comparison with the version before would prove nothing.
 Whoever reviews a version reads all of it, its [plan](#plan-and-accounts) and its files.
 
-| Call | What it does |
-| --- | --- |
-| `POST /v1/definitions` | Publish a bundle. Needs `builds: publish`, else `403`. With `builds: propose`, or when the bundle names accounts the caller does not `use`, it is a [proposal](#proposing-a-version) and answers `202`. The answer carries the `hash`. |
-| `GET /v1/definitions` | Every version, newest first, with who published (and approved) it and when, its [annotations](#annotations), the tasks and services it has, the `accounts` it uses and whether it was yanked. `?repo=github.com/corp/payments&machine=ci-7` keeps the versions with those annotations, an annotation repeated those with any of its values. `q` keeps those with the text in their hash, path, annotations, tasks, services or publisher. `limit` and `cursor` page them, and `values=<annotation>` answers the values of an annotation, see [Pages](/docs/remote-compute/status#pages); `q`, `limit`, `cursor`, `values` and `search` are therefore no annotations to filter by. |
-| `GET /v1/definitions/<hash>` | One version, with its `plan` and what each task works on (`inputs`). |
-| `GET /v1/definitions/<hash>/files` | The files of one version, to see what would run. |
-| `POST /v1/definitions/plan` | What publishing the bundle would do, without storing anything. See [Checking before publishing](#checking-before-publishing). |
-| `POST /v1/definitions/<hash>/yank` | Pull a version back, see [Yanking](#yanking-a-version). The body is optional: `{ "reason": "..." }`. |
-| `POST /v1/definitions/<hash>/unyank` | Let a yanked version go on. Needs `builds: publish`. |
+| Call                                 | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /v1/definitions`               | Publish a bundle. Needs `builds: publish`, else `403`. With `builds: propose`, or when the bundle names accounts the caller does not `use`, it is a [proposal](#proposing-a-version) and answers `202`. The answer carries the `hash`.                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `GET /v1/definitions`                | Every version, newest first, with who published (and approved) it and when, its [annotations](#annotations), the tasks and services it has, the `accounts` it uses and whether it was yanked. `?repo=github.com/corp/payments&machine=ci-7` keeps the versions with those annotations, an annotation repeated those with any of its values. `q` keeps those with the text in their hash, path, annotations, tasks, services or publisher. `limit` and `cursor` page them, and `values=<annotation>` answers the values of an annotation, see [Pages](/docs/remote-compute/status#pages); `q`, `limit`, `cursor`, `values` and `search` are therefore no annotations to filter by. |
+| `GET /v1/definitions/<hash>`         | One version, with its `plan` and what each task works on (`inputs`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `GET /v1/definitions/<hash>/files`   | The files of one version, to see what would run.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `POST /v1/definitions/plan`          | What publishing the bundle would do, without storing anything. See [Checking before publishing](#checking-before-publishing).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `POST /v1/definitions/<hash>/yank`   | Pull a version back, see [Yanking](#yanking-a-version). The body is optional: `{ "reason": "..." }`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `POST /v1/definitions/<hash>/unyank` | Let a yanked version go on. Needs `builds: publish`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
 Reading needs a token and at least one service account or `builds` level. Versions are kept in the `storage` directory and survive a restart.
 
@@ -167,27 +168,27 @@ A build file is written by whoever publishes it and runs
 with what the operator gave the server, so a bundle is refused (`400`, naming the file and
 task) when it
 
-* names `environments`: the docker host or Kubernetes cluster is the server's to choose,
-* has a service for Kubernetes (`selector`, `kubeconfig` or `context`),
-* names a cache backend other than the server's own (`s3`, `registry`, or a `path`),
-* mounts a path outside of the bundle into a container, such as the docker socket, `/etc`
+- names `environments`: the docker host or Kubernetes cluster is the server's to choose,
+- has a service for Kubernetes (`selector`, `kubeconfig` or `context`),
+- names a cache backend the server keeps itself: an `s3` bucket, a `path`, or an `insecure` registry. A `registry` over https is read by every run and written only by a trusted run, see [Cache](/docs/remote-compute/runs#cache),
+- mounts a path outside of the bundle into a container, such as the docker socket, `/etc`
   or a home directory, or has a `src` or `generates` outside of it (the server would copy its
   own files into the task),
-* has a service volume whose name is a path (`/var/run/docker.sock:/var/run/docker.sock`),
+- has a service volume whose name is a path (`/var/run/docker.sock:/var/run/docker.sock`),
   which docker would mount from the host,
-* has a task on a runtime that `runtimes` does not allow,
-* has a task that adds a capability (`capAdd`) that [`backend.capabilities`](/docs/remote-compute/backend#capabilities)
+- has a task on a runtime that `runtimes` does not allow,
+- has a task that adds a capability (`capAdd`) that [`backend.capabilities`](/docs/remote-compute/backend#capabilities)
   does not allow, which is any when the server names no sandbox for them,
-* has a task or service whose `network` reaches more than [`runs.network`](/docs/remote-compute/runs#network) allows,
-* declares `secretProviders` or `secretAccounts` (keep them in your
+- has a task or service whose `network` reaches more than [`runs.network`](/docs/remote-compute/runs#network) allows,
+- declares `secretProviders` or `secretAccounts` (keep them in your
   [host config](/docs/task/secret-providers#on-this-machine-only)), reads a `file:` secret, reads an `env:`
   secret the server does not list in `runs.env.allow`, or reads a secret as the account
   that reads repositories (see [Accounts](/docs/remote-compute/accounts) and [Sources](/docs/remote-compute/sources)).
-* reads a secret of a provider the server does not have, or as an account it does not have
+- reads a secret of a provider the server does not have, or as an account it does not have
   or that has no credentials for the provider: the server's own are the ones that count, and
   the task could never run there. A task that only runs on your machine is `publish: false`
   (see [below](#only-part-of-a-build-file)).
-* on a [Kubernetes backend](/docs/remote-compute/backend#secrets-in-the-job), reads a provider
+- on a [Kubernetes backend](/docs/remote-compute/backend#secrets-in-the-job), reads a provider
   secret in a service, one with `cache: true`, or one in a task with a limited
   [`network`](/docs/remote-compute/backend#network).
 
@@ -310,13 +311,13 @@ and only then it is published, as the proposer's version with the approver recor
 `approvedBy`. That is the version runs refer to by hash, so what was approved is what
 runs.
 
-| Call | What it does |
-| --- | --- |
-| `GET /v1/proposals` | The proposals the caller made or may see, newest first, with `state` (`waiting`, `approved`, `rejected`, `expired`), who proposed it, the tasks and services, the `accounts` and the `missing` ones, `plan` and whether the caller `canDecide`. |
-| `GET /v1/proposals/<hash>` | One of them. |
-| `GET /v1/proposals/<hash>/files` | Its files, to read what would be published. |
-| `POST /v1/proposals/<hash>/approve` | Publish it. The body is optional: `{ "reason": "..." }`. |
-| `POST /v1/proposals/<hash>/reject` | Drop it; the reason (up to 500 characters) is kept with it. |
+| Call                                | What it does                                                                                                                                                                                                                                    |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /v1/proposals`                 | The proposals the caller made or may see, newest first, with `state` (`waiting`, `approved`, `rejected`, `expired`), who proposed it, the tasks and services, the `accounts` and the `missing` ones, `plan` and whether the caller `canDecide`. |
+| `GET /v1/proposals/<hash>`          | One of them.                                                                                                                                                                                                                                    |
+| `GET /v1/proposals/<hash>/files`    | Its files, to read what would be published.                                                                                                                                                                                                     |
+| `POST /v1/proposals/<hash>/approve` | Publish it. The body is optional: `{ "reason": "..." }`.                                                                                                                                                                                        |
+| `POST /v1/proposals/<hash>/reject`  | Drop it; the reason (up to 500 characters) is kept with it.                                                                                                                                                                                     |
 
 A proposal is visible to its proposer and to everyone who may publish; what the caller
 neither proposed nor may decide does not exist for them (`404`), and one that is

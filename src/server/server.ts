@@ -10,6 +10,7 @@ import { detectPlatform, getSandboxRuntimes, getSecretCatalog, getServerAccounts
 import { DiscoveryDocument, DISCOVERY_PATH, SERVER_PROTOCOL } from './discovery'
 import { displayName, Principal, quote, TokenError, TokenVerifier, TokenVerifierOptions } from './oauth'
 import { decideRun, endpointLevel, getGrant, mayRun, sandboxPushBranches } from './policy'
+import { cachePushOf } from './cache-push'
 import { matchesAnyRepo } from './repo'
 import { FileRunStore } from './run-store'
 import {
@@ -1388,6 +1389,8 @@ export async function startServer(
       syncFailed: (runId: string): void => sandboxSync.failed(runId),
     },
     localTasksOnHost,
+    // the registry a trusted run writes its cache to, with the password of this server's environment
+    cachePush: (run: Run) => cachePushOf(run, config, environment.processEnvs),
     ...(config.backend.type === 'host' && config.backend.capabilities
       ? { capabilityRuntime: config.backend.capabilities.runtime }
       : {}),

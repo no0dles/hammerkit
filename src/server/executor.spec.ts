@@ -349,6 +349,27 @@ describe('HostExecutor', () => {
     expect(refused?.message).toContain('build: asks for network open, more than this server allows')
   })
 
+  it('hands the cache credential to the process of a run only when the server trusts it to push', async () => {
+    const hash = await publish({ '.hammerkit.yaml': 'tasks:\n  build:\n    cmds: [echo]\n' })
+    const credential = { repository: 'ghcr.io/corp/cache', username: 'ci', password: 'secret-token' }
+    const read = async (key: string, cachePush: () => typeof credential | null, runOptions: Run['options'] = {}) => {
+      const telling = new HostExecutor({ ...options, worker: tellingWorker(key), cachePush })
+      const events: RunEventData[] = []
+      await telling.execute(run(hash, { options: runOptions }), {
+        emit: (e) => events.push(e),
+        signal: new AbortController().signal,
+      })
+      return events
+    }
+    const said = (text: unknown) => ({ type: 'log', task: 't', stream: 'stdout', text: JSON.stringify(text) })
+
+    // a run that is not trusted to push is handed no credential, and its options are the caller's
+    expect(await read('cachePush ?? null', () => null)).toContainEqual(said(null))
+    expect(await read('options', () => null, { cacheReadOnly: true })).toContainEqual(said({ cacheReadOnly: true }))
+    // a trusted run is handed the server's credential for the registry it pushes to
+    expect(await read('cachePush ?? null', () => credential)).toContainEqual(said(credential))
+  })
+
   it("hands the run's volume scope to the process of the run", async () => {
     const hash = await publish({ '.hammerkit.yaml': 'tasks:\n  build:\n    cmds: [echo]\n' })
     const telling = new HostExecutor({ ...options, worker: tellingWorker('volumeScope') })

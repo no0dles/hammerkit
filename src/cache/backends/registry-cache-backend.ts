@@ -6,6 +6,7 @@ import { packArchive } from '../../utils/tar'
 import { CacheBackend, CacheEntry } from '../cache-backend'
 import { Environment } from '../../executer/environment'
 import { parseRegistryReference } from './registry/registry-reference'
+import { assertMayWrite, pushCredentialFor } from './registry/push-credentials'
 import {
   digestBuffer,
   digestFile,
@@ -55,7 +56,7 @@ export function createRegistryCacheBackend(spec: RegistryCacheBackendSpec): Cach
   const client = (environment: Environment) => {
     let instance = clients.get(environment)
     if (!instance) {
-      instance = new RegistryClient(reference, environment)
+      instance = new RegistryClient(reference, environment, pushCredentialFor(environment, spec.repository))
       clients.set(environment, instance)
     }
     return instance
@@ -86,6 +87,7 @@ export function createRegistryCacheBackend(spec: RegistryCacheBackendSpec): Cach
       })
     },
     async push(taskId, stateKey, from, environment): Promise<void> {
+      assertMayWrite(environment, spec.repository)
       const registry = client(environment)
       await withTempDir(environment, async (dir) => {
         const layerFile = join(dir, 'layer.tar')
@@ -118,6 +120,7 @@ export function createRegistryCacheBackend(spec: RegistryCacheBackendSpec): Cach
       })
     },
     async clear(taskId, environment): Promise<void> {
+      assertMayWrite(environment, spec.repository)
       const registry = client(environment)
       const tags = (await registry.listTags()).filter((tag) => tag.startsWith(`${taskId}-`))
       for (const tag of tags) {
@@ -154,6 +157,7 @@ export function createRegistryCacheBackend(spec: RegistryCacheBackendSpec): Cach
       return entries
     },
     async remove(taskId, stateKey, environment): Promise<void> {
+      assertMayWrite(environment, spec.repository)
       const registry = client(environment)
       const digest = await registry.manifestDigest(entryTag(taskId, stateKey))
       if (digest) {

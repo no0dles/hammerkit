@@ -816,6 +816,10 @@ tasks:
       /caches.shared/
     )
     await refuse(
+      'caches:\n  shared: { method: checksum, backend: { type: registry, repository: ghcr.io/o/c, insecure: true } }\ntasks:\n  a:\n    cmds: [echo]\n',
+      /caches.shared: a server keeps its own cache/
+    )
+    await refuse(
       'services:\n  api:\n    kubeconfig: /home/x/.kube/config\n    selector: { type: deployment, name: api }\n    ports: [80]\ntasks:\n  a:\n    cmds: [echo]\n',
       /services.api: Kubernetes services are not supported on a server/
     )
@@ -846,6 +850,26 @@ tasks:
       'services:\n  db:\n    image: postgres\n    volumes: ["/etc:/data:ro"]\n',
       "db: volume /etc is not a volume name, a path of the server can't be mounted"
     )
+  })
+
+  it('accepts a registry cache and a local one without a path, which the server reads and writes itself', async () => {
+    await expect(
+      planBundle(
+        bundle(
+          'caches:\n  ci: { method: checksum, backend: { type: registry, repository: ghcr.io/no0dles/hammerkit-cache } }\n' +
+            'tasks:\n  a:\n    cmds: [echo]\n'
+        ),
+        hosted,
+        { policy }
+      )
+    ).resolves.toBeTruthy()
+    await expect(
+      planBundle(
+        bundle('caches:\n  own: { method: checksum, backend: { type: local } }\ntasks:\n  a:\n    cmds: [echo]\n'),
+        hosted,
+        { policy }
+      )
+    ).resolves.toBeTruthy()
   })
 
   it('says when a mount is in the home directory, which $PWD names', async () => {

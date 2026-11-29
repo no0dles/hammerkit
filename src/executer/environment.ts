@@ -33,6 +33,9 @@ export interface HostedPolicy {
   buildFileEnvs?: { [key: string]: string | undefined }
   // what the commands of a task in a sandbox's runner know of the run (see sandbox-runner.ts)
   runnerCommands?: RunnerCommands
+  // the credential a trusted run writes its registry cache with, set by the server for that
+  // run only (see push-credentials.ts); left out for any other run, which only reads
+  cachePush?: { repository: string; username: string; password: string }
 }
 
 export interface Environment {

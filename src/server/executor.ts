@@ -32,6 +32,7 @@ import { toNetworkSchema } from '../planner/work-network'
 import Dockerode from 'dockerode'
 import { createDockerClient } from '../executer/execute-docker'
 import { runPlanningEnvironment, withRunSource } from './run-source-environment'
+import type { CachePushCredential } from '../cache/backends/registry/push-credentials'
 import { ARTIFACTS_MANIFEST, ArtifactsManifest, LOCAL_TASKS_REFUSAL, refuseArtifacts } from './run-artifacts'
 
 // `.git` as a file system may read it: any case, and a name Windows reads without its
@@ -74,6 +75,9 @@ export interface HostExecutorOptions {
   cache: string
   // the command that starts the process of a run, see defaultWorker
   worker?: string[]
+  // the registry a run writes its cache to, and with which credential: set for a trusted run
+  // only (cache-push.ts), null for any other, which then only reads the caches of its build file
+  cachePush?: (run: Run) => CachePushCredential | null
   // the sandboxes runs may work on, and what such a run may do
   sandboxes?: SandboxRunOptions
   // where container tasks run when not on this machine's docker daemon
@@ -503,6 +507,9 @@ export class HostExecutor implements RunExecutor {
       await mkdir(home, { recursive: true })
       const cache = join(this.options.cache, cacheNamespace(run))
       await mkdir(cache, { recursive: true })
+      // a run writes a registry cache only with the server's credential for it (ADR-0010); the
+      // server's own cache directory is not a registry and keeps the entries of the run as before
+      const push = this.options.cachePush?.(run) ?? null
       const placement = this.options.placement
       const namespaceStarted = new Date()
       const placed = placement ? await placement.prepare(run, context, { root: work, claim }) : undefined
@@ -516,6 +523,7 @@ export class HostExecutor implements RunExecutor {
             ...input,
             tasks: run.tasks,
             options: run.options,
+            ...(push ? { cachePush: push } : {}),
             accounts: run.accounts,
             volumeScope: volumeScope(run, this.options.directory),
             ...(isCheckRun(run) ? { check: true } : {}),

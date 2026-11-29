@@ -501,6 +501,29 @@ export type Entitlement = z.infer<typeof entitlementSchema>
 
 // The server config is written by an operator and reviewed like code, so a typo
 // is an error and not a silently ignored key.
+// A trusted run of these repositories and branches writes a registry cache, with the credential
+// of its registry. A build file can name the registry it reads from, never the credential; a run
+// writes only the registry of the first rule that covers it, and only with that credential.
+const cachePushSchema = z
+  .object({
+    // the repositories, as a pattern of `host/path`, such as github.com/corp/*
+    repo: repoPatternSchema,
+    // the branches a trusted run is from: the default branch, such as `main` or `release/*`. A
+    // commit is never one, nor a tag, so a sandbox and an upload never are.
+    refs: z.array(branchPatternSchema).min(1),
+    registry: z
+      .object({
+        // the repository of the build file's `backend.repository`, written the same way
+        repository: z.string().min(1),
+        username: z.string().min(1),
+        // the variable of the server's environment that holds its password or token; it is read
+        // by the server and passed to the one run that pushes, never to a task
+        passwordEnv: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
+      })
+      .strict(),
+  })
+  .strict()
+
 export const serverConfigSchema = z
   .object({
     listen: z
@@ -551,6 +574,12 @@ export const serverConfigSchema = z
       .array(z.enum(['docker', 'local']))
       .min(1)
       .default(['docker']),
+    // the registry caches a trusted run writes (`cache.push`, see cachePushSchema); a run
+    // reads the caches of its build file, but writes none unless a rule covers it
+    cache: z
+      .object({ push: z.array(cachePushSchema).default([]) })
+      .strict()
+      .default({}),
     // where the server keeps what must survive a restart: the published build files
     storage: z
       .object({ directory: z.string().min(1).optional() })

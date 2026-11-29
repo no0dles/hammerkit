@@ -85,7 +85,9 @@ export class RegistryClient {
 
   constructor(
     private readonly reference: RegistryReference,
-    private readonly environment: Environment
+    private readonly environment: Environment,
+    // the server's own credential for this repository, when the run has one (push-credentials.ts)
+    private readonly serverCredentials: RegistryCredentials | null = null
   ) {}
 
   private url(path: string): string {
@@ -95,7 +97,8 @@ export class RegistryClient {
 
   private async getCredentials(): Promise<RegistryCredentials | null> {
     if (this.credentials === undefined) {
-      this.credentials = await resolveRegistryCredentials(this.reference.credentialHost, this.environment)
+      this.credentials =
+        this.serverCredentials ?? (await resolveRegistryCredentials(this.reference.credentialHost, this.environment))
     }
     return this.credentials
   }

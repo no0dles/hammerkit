@@ -22,6 +22,7 @@ import { archiveTaskEntry } from './archive-task-entry'
 import { formatDuration } from '../utils/units'
 import { restoreDeferred } from './deferred-restore'
 import { recordTaskDuration } from './task-priority'
+import { CacheWriteRefusedError } from '../cache/backends/registry/push-credentials'
 
 async function pushToBackend(
   work: WorkItemState<WorkTask, TaskState>,
@@ -43,6 +44,11 @@ async function pushToBackend(
     await resolved.backend.push(work.id(), stateKey, cacheDir, environment)
     work.status.write('info', `${work.name} pushed to cache "${resolved.name}" (${resolved.backend.type})`)
   } catch (e) {
+    // a run that may only read a registry is not a failure of its task
+    if (e instanceof CacheWriteRefusedError) {
+      work.status.write('debug', `${work.name} not pushed to cache "${resolved.name}" (${getErrorMessage(e)})`)
+      return
+    }
     work.status.write('warn', `${work.name} failed to push to cache "${resolved.name}": ${getErrorMessage(e)}`)
   }
 }

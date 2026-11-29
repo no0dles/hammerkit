@@ -78,6 +78,16 @@ export const workerInputSchema = z
     // on the server's docker host, the runtime a container that adds capabilities runs in
     // (`backend.capabilities.runtime`)
     capabilityRuntime: z.string().min(1).optional(),
+    // the server's credential to write a registry cache with, for a trusted run only (`cache.push`,
+    // see cache-push.ts); left out for any other run, which may only read the caches
+    cachePush: z
+      .object({
+        repository: z.string().min(1),
+        username: z.string(),
+        password: z.string().min(1),
+      })
+      .strict()
+      .optional(),
     // the most any task or service reaches besides its needs, as `--network`: `runs.network`
     network: networkSchema.optional(),
     // for a run on a sandbox, `sandboxes.network`: the run gets the lower of the two
@@ -316,6 +326,10 @@ export async function runTasks(
   register?: (sync?: (changes: FileChanges) => Promise<void>) => void
 ): Promise<void> {
   const secrets = createSecretRegistry()
+  if (input.cachePush) {
+    // the password of the cache is masked in what the run logs, as a secret of a task is
+    secrets.register(input.cachePush.password)
+  }
   const status = statusConsole(emptyWritable(), secrets)
   // the process starts in a directory of the server, the tasks work on the run's files
   const work = input.directory?.work ?? cwd
@@ -329,6 +343,7 @@ export async function runTasks(
       kubernetes: input.kubernetes,
       capabilityRuntime: input.capabilityRuntime,
       runnerCommands: commands,
+      ...(input.cachePush ? { cachePush: input.cachePush } : {}),
     },
     abortCtrl,
     cwd: work,

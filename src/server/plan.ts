@@ -204,9 +204,10 @@ function checkGitSource(
 }
 
 // What a build file may not name on a server: the places it would run or store things
-// are the operator's. The docker host, a Kubernetes cluster and a remote cache are
-// credentials of the machine, not of the build file, and a project file that could carry
-// them could send runs, or the cache, anywhere.
+// are the operator's. The docker host and a Kubernetes cluster are credentials of the machine,
+// not of the build file, and a project file that could carry them could send runs anywhere. A
+// remote cache is named by the build file only as a registry, which the server reads, and writes
+// with its own credential for it (cache.push, ADR-0010).
 // A file a server leaves out (`publish: false`) is not checked, and neither is a service
 // with `publish: false`: what is left out is never run there.
 function findHostProblems(files: { [path: string]: string }): string[] {
@@ -227,8 +228,15 @@ function findHostProblems(files: { [path: string]: string }): string[] {
       )
     }
     for (const [name, cache] of Object.entries<any>(document.caches ?? {})) {
-      if (cache?.backend?.type !== 'local' || cache.backend.path !== undefined) {
-        problems.push(`${path}: caches.${name}: a server keeps its own cache, a build file names no backend or path`)
+      // a registry is read over https; the server writes it only as a trusted run (cache.push), so
+      // the build file names no credential and no route to the registry the operator did not allow
+      const backend = cache?.backend
+      const registry = backend?.type === 'registry' && typeof backend.repository === 'string' && !backend.insecure
+      const local = backend?.type === 'local' && backend.path === undefined
+      if (!registry && !local) {
+        problems.push(
+          `${path}: caches.${name}: a server keeps its own cache, a build file names no path, s3 bucket or insecure registry`
+        )
       }
     }
     for (const [name, service] of Object.entries<any>(document.services ?? {})) {
