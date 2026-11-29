@@ -103,6 +103,7 @@ function fakeCluster(root: string) {
     },
     appsApi: {
       async listNamespacedDeployment({ namespace, labelSelector }: any) {
+        await holds.get('list-deployments')?.promise
         const terms: string[][] = labelSelector.split(',').map((term: string) => term.split('='))
         return {
           items: [...objects.values()].filter(
@@ -729,6 +730,26 @@ describe('sandboxes on a cluster', () => {
     }
   })
 
+  // Lets timers and the work of the files go on, in turns, until `condition` holds
+  const until = async (condition: () => boolean) => {
+    for (let turn = 0; turn < 3000 && !condition(); turn++) {
+      await vi.advanceTimersByTimeAsync(10)
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    expect(condition()).toBe(true)
+  }
+
+  // Until nothing new reaches the cluster for a while: what can start has started
+  const quiet = async () => {
+    let still = 0
+    for (let last = -1; still < 30; ) {
+      still = cluster.commands.length === last ? still + 1 : 0
+      last = cluster.commands.length
+      await vi.advanceTimersByTimeAsync(1)
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+  }
+
   it('does not take the pod a request started while the pod of the run made way, and so cuts its copy', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
@@ -738,8 +759,9 @@ describe('sandboxes on a cluster', () => {
       const attached = await registry.attach(sandbox.id, join(root, 'run', 'sandbox'))
       // a request under way (a read of the sync of a service run) which the pod answers first
       cluster.hold('hammerkit')
+      const before = cluster.commands.length
       const reading = registry.files(alice, sandbox.id).read('src/app.ts', {})
-      await vi.advanceTimersByTimeAsync(10)
+      await until(() => cluster.commands.length > before)
       cluster.objects.set(`Pod/${namespace}/job-1`, {
         kind: 'Pod',
         metadata: { name: 'job-1', namespace, labels: { 'hammerkit.dev/sandbox': names.label } },
@@ -760,28 +782,53 @@ describe('sandboxes on a cluster', () => {
       cluster.hold('tar')
       const copying = registry.attach(sandbox.id, join(root, 'next', 'sandbox'))
       copying.catch(() => undefined)
-      // the request goes to the pod before the pod is deleted: let the work of the files settle
-      for (let turn = 0; turn < 100; turn++) {
-        await new Promise((resolve) => setImmediate(resolve))
-      }
+      await quiet()
       cluster.release('hammerkit')
-      await vi.advanceTimersByTimeAsync(500)
+      await until(() => cluster.podDeletes.length > 0)
       cluster.release('tar')
       let done = false
-      const next = await Promise.race([
-        copying.finally(() => (done = true)),
-        (async () => {
-          while (!done) {
-            await vi.advanceTimersByTimeAsync(100)
-            await new Promise((resolve) => setImmediate(resolve))
-          }
-          return copying
-        })(),
-      ])
+      void copying.finally(() => (done = true))
+      await until(() => done)
+      const next = await copying
       await reading
       expect(readFileSync(join(root, 'next', 'sandbox', 'src', 'app.ts'), 'utf8')).toContain('41')
+      // the pod made way once: the one after it was not deleted by the name of the first
+      expect(cluster.podDeletes).toEqual([{ name: names.pod, propagationPolicy: 'Orphan' }])
       next.release?.()
       attached.release?.()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('copies the files for a run with the pod it holds, while the pod is stopped meanwhile', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const storage = storageWith()
+      const registry = registryWith(storage)
+      const sandbox = await registry.create(alice, REPO, 'main')
+      // the attach holds the pod and waits for the proxies of the run before
+      cluster.hold('list-deployments')
+      const attaching = registry.attach(sandbox.id, join(root, 'run', 'sandbox'))
+      attaching.catch(() => undefined)
+      await quiet()
+      const stopping = (storage as unknown as { stopPod(key: unknown): Promise<void> }).stopPod({
+        id: sandbox.id,
+        owner: alice,
+      })
+      stopping.catch(() => undefined)
+      await quiet()
+      cluster.release('list-deployments')
+      let done = false
+      void attaching.finally(() => (done = true))
+      // well before the five minutes a pod waits for requests that do not end
+      await vi.advanceTimersByTimeAsync(1000)
+      await until(() => done)
+      const attached = await attaching
+      expect(readFileSync(join(root, 'run', 'sandbox', 'src', 'app.ts'), 'utf8')).toContain('41')
+      attached.release?.()
+      await until(() => cluster.podDeletes.length > 0)
+      await stopping
     } finally {
       vi.useRealTimers()
     }
