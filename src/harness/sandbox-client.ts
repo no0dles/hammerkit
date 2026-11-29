@@ -1,3 +1,4 @@
+import { createHash } from 'crypto'
 import { posix, relative, sep, isAbsolute } from 'path'
 import type { FileStat, ReadResult, SearchQuery, SearchResult, TreeQuery, TreeResult } from '../server/sandbox-files'
 import type { Run, TaskResult } from '../server/runs'
@@ -75,11 +76,12 @@ export interface SandboxView {
   run: string | null
 }
 
+// `ifHash`: the sha256 of the file as the agent last read it, the server refuses the edit when it changed
 export type SandboxEdit =
-  | { op: 'replace'; path: string; old_string: string; new_string: string; replace_all?: boolean }
-  | { op: 'write'; path: string; content: string; encoding?: 'utf8' | 'base64' }
-  | { op: 'delete'; path: string }
-  | { op: 'move'; path: string; to: string }
+  | { op: 'replace'; path: string; old_string: string; new_string: string; replace_all?: boolean; ifHash?: string }
+  | { op: 'write'; path: string; content: string; encoding?: 'utf8' | 'base64'; ifHash?: string }
+  | { op: 'delete'; path: string; ifHash?: string }
+  | { op: 'move'; path: string; to: string; ifHash?: string }
   | { op: 'patch'; patch: string }
 
 export interface EditedFile {
@@ -213,6 +215,11 @@ export class SandboxClient {
     readonly build: { hash: string; shell: string }
   ) {}
 
+  // What the agent last read of each file, or wrote, by its sha256. A write sends it as If-Match,
+  // so a write over a file that changed since is refused. A file this client never read is written
+  // as it is, and so is a new file: there is no hash to check.
+  private readonly seen = new Map<string, string>()
+
   get id(): string {
     return this.sandbox.id
   }
@@ -260,17 +267,34 @@ export class SandboxClient {
     if (response.headers.get('x-hammerkit-type') === 'directory') {
       throw new SandboxClientError(`${path} is a directory`, 400)
     }
-    return Buffer.from(await response.arrayBuffer())
+    const content = Buffer.from(await response.arrayBuffer())
+    this.remember(checkSandboxPath(path), sha256Of(content))
+    return content
   }
 
-  // not sent again after a lost answer: a write sent again would write over what the agent did since
+  // not sent again after a lost answer: a write sent again would write over what the agent did since.
+  // Refused with 412 when the file changed since the agent read it (see `seen`).
   async writeRaw(path: string, content: string | Uint8Array): Promise<EditedFile> {
-    return json(await call(this.connection, 'PUT', this.file(path), { raw: content, repeat: 'unsent' }))
+    const key = checkSandboxPath(path)
+    const written: EditedFile = await json(
+      await call(this.connection, 'PUT', this.file(path), {
+        raw: content,
+        repeat: 'unsent',
+        ifMatch: this.seen.get(key),
+      })
+    )
+    this.remember(key, sha256Of(content))
+    return written
   }
 
   // numbered lines, like `cat -n`
   async read(path: string, offset?: number, limit?: number): Promise<ReadResult> {
-    return json(await call(this.connection, 'GET', this.file(path), { query: { offset, limit } }))
+    const read: ReadResult = await json(
+      await call(this.connection, 'GET', this.file(path), { query: { offset, limit } })
+    )
+    // the hash is of the whole file, however many lines were asked for
+    this.remember(checkSandboxPath(path), read.sha256)
+    return read
   }
 
   async tree(query: TreeQuery): Promise<TreeResult> {
@@ -285,10 +309,21 @@ export class SandboxClient {
   // dry run is sent again on a broken connection
   async edit(ops: SandboxEdit[], dryRun = false): Promise<EditedFile[]> {
     const answer = await call(this.connection, 'POST', `${this.base()}/edits`, {
-      body: { dryRun, ops },
+      body: { dryRun, ops: this.withHashes(ops) },
       repeat: dryRun ? 'always' : 'unsent',
     })
-    return (await json<{ files: EditedFile[] }>(answer)).files
+    const files = (await json<{ files: EditedFile[] }>(answer)).files
+    // a dry run changes nothing, so what the agent read stays as it was
+    if (!dryRun) {
+      for (const file of files) {
+        const key = fileKey(file.path)
+        // a file the edit left without a hash is one the agent has to read again
+        if (key !== undefined) {
+          this.remember(key, file.change === 'deleted' ? undefined : file.sha256)
+        }
+      }
+    }
+    return files
   }
 
   async changes(): Promise<{ commit: string; files: ChangedFile[] }> {
@@ -467,6 +502,42 @@ export class SandboxClient {
     return `/v1/sandboxes/${encodeURIComponent(this.id)}`
   }
 
+  // The ops of an edit as they go to the server, with the paths the server checks. The first op on
+  // a file carries the hash the agent read of it. The server checks a file as the edit has changed
+  // it so far, so an op after one that changed its file, a move's destination included, or after a
+  // patch (which names files of its own, with no hash), carries none. An invalid path goes as it is.
+  private withHashes(ops: SandboxEdit[]): SandboxEdit[] {
+    const changed = new Set<string>()
+    let patched = false
+    return ops.map((op): SandboxEdit => {
+      if (op.op === 'patch') {
+        patched = true
+        return op
+      }
+      const key = fileKey(op.path)
+      if (key === undefined) {
+        return op
+      }
+      const hash = !patched && !changed.has(key) ? this.seen.get(key) : undefined
+      changed.add(key)
+      const to = op.op === 'move' ? fileKey(op.to) : undefined
+      if (to !== undefined) {
+        changed.add(to)
+      }
+      const sent: SandboxEdit = op.op === 'move' ? { ...op, path: key, to: to ?? op.to } : { ...op, path: key }
+      return hash === undefined || op.ifHash !== undefined ? sent : { ...sent, ifHash: hash }
+    })
+  }
+
+  // a hash the server gave that is not a sha256 is not one the agent read, so the file is read again
+  private remember(key: string, sha256: string | undefined): void {
+    if (sha256 !== undefined && SHA256.test(sha256)) {
+      this.seen.set(key, sha256)
+    } else {
+      this.seen.delete(key)
+    }
+  }
+
   private file(path: string): string {
     const clean = checkSandboxPath(path)
     if (!clean) {
@@ -474,6 +545,22 @@ export class SandboxClient {
     }
     return `${this.base()}/files/${clean.split('/').map(encodeURIComponent).join('/')}`
   }
+}
+
+// The key of a file in the record of what the agent read: its clean path, or undefined for a path
+// outside the sandbox, which the server refuses anyway
+function fileKey(path: string): string | undefined {
+  try {
+    return checkSandboxPath(path)
+  } catch {
+    return undefined
+  }
+}
+
+const SHA256 = /^[0-9a-f]{64}$/
+
+function sha256Of(content: string | Uint8Array): string {
+  return createHash('sha256').update(content).digest('hex')
 }
 
 // The first lines of every shell command: it stops when the working directory is empty,
@@ -897,6 +984,8 @@ export interface CallOptions {
   query?: { [key: string]: string | number | boolean | undefined }
   body?: unknown
   raw?: string | Uint8Array
+  // the sha256 of the file the call writes over, sent as If-Match: the server refuses the write when it changed
+  ifMatch?: string
   // a 404 is an answer, not an error
   missing?: boolean
   // how long the call, with its answer, may take; TIMEOUT_MS when left out
@@ -959,6 +1048,7 @@ export async function request(
         ...(token !== undefined ? { authorization: `Bearer ${token}` } : {}),
         ...(options.body !== undefined ? { 'content-type': 'application/json' } : {}),
         ...(options.raw !== undefined ? { 'content-type': 'application/octet-stream' } : {}),
+        ...(options.ifMatch !== undefined ? { 'if-match': `"${options.ifMatch}"` } : {}),
       },
       body: options.body !== undefined ? JSON.stringify(options.body) : options.raw,
       signal: stop ? AbortSignal.any([timeout, stop]) : timeout,
