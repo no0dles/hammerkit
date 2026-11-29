@@ -58,7 +58,7 @@ function fakeCluster(root: string) {
   let uids = 0
   let quotaFull = false
   // commands (by program) that wait before they run, until `release`
-  const holds = new Map<string, { promise: Promise<void>; open: () => void }>()
+  const holds = new Map<string, { promise: Promise<void>; open: () => void; reached: number }>()
   // namespaces the server can not read: those of another server
   const forbidden = new Set<string>()
   // when the claims made next were made
@@ -103,7 +103,11 @@ function fakeCluster(root: string) {
     },
     appsApi: {
       async listNamespacedDeployment({ namespace, labelSelector }: any) {
-        await holds.get('list-deployments')?.promise
+        const held = holds.get('list-deployments')
+        if (held) {
+          held.reached++
+          await held.promise
+        }
         const terms: string[][] = labelSelector.split(',').map((term: string) => term.split('='))
         return {
           items: [...objects.values()].filter(
@@ -280,8 +284,10 @@ function fakeCluster(root: string) {
     hold: (program: string) => {
       let open!: () => void
       const promise = new Promise<void>((resolve) => (open = resolve))
-      holds.set(program, { promise, open })
+      holds.set(program, { promise, open, reached: 0 })
     },
+    // how many commands or calls waited at the hold of `program` so far
+    reached: (program: string) => holds.get(program)?.reached ?? 0,
     release: (program: string) => holds.get(program)?.open(),
     forbid: (namespace: string) => forbidden.add(namespace),
     makeClaimsAt: (time: number) => (created = time),
@@ -814,7 +820,7 @@ describe('sandboxes on a cluster', () => {
       cluster.hold('list-deployments')
       const attaching = registry.attach(sandbox.id, join(root, 'run', 'sandbox'))
       attaching.catch(() => undefined)
-      await quiet()
+      await until(() => cluster.reached('list-deployments') > 0)
       const stopping = (storage as unknown as { stopPod(key: unknown): Promise<void> }).stopPod({
         id: sandbox.id,
         owner: alice,
@@ -848,7 +854,8 @@ describe('sandboxes on a cluster', () => {
       cluster.hold('list-deployments')
       const copying = registry.attach(sandbox.id, join(root, 'next', 'sandbox'))
       copying.catch(() => undefined)
-      await quiet()
+      // it holds the pod once it waits for the proxies of the run before
+      await until(() => cluster.reached('list-deployments') > 0)
       cluster.objects.set(`Pod/${namespace}/job-1`, {
         kind: 'Pod',
         metadata: { name: 'job-1', namespace, labels: { 'hammerkit.dev/sandbox': names.label } },
