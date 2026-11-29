@@ -255,23 +255,24 @@ export function podFolderOf(
   dir: string,
   paths: string[]
 ): PodFolder | undefined {
-  const mounts = persistence.mounts.flatMap(({ mount }) =>
+  const mounts = persistence.mounts.flatMap(({ mount, sync }) =>
     mount.subPath?.startsWith(`${dir}/`)
-      ? [{ rel: mount.subPath.slice(dir.length + 1), mountPath: mount.mountPath, readOnly: !!mount.readOnly }]
+      ? [{ rel: mount.subPath.slice(dir.length + 1), mountPath: mount.mountPath, sync: !!sync && !mount.readOnly }]
       : []
   )
   if (paths.length === 0) {
     return undefined
   }
+  // the writable twins of the mounts of a live service are the ones a pod writes through
   const [best] = mounts
-    .filter((candidate) => !candidate.readOnly && paths.every((path) => path.startsWith(`${candidate.rel}/`)))
+    .filter((candidate) => candidate.sync && paths.every((path) => path.startsWith(`${candidate.rel}/`)))
     .sort((a, b) => b.rel.length - a.rel.length)
   if (!best) {
     return undefined
   }
-  const inside = mounts.some(
-    (other) => other !== best && (other.rel === best.rel || other.rel.startsWith(`${best.rel}/`))
-  )
+  // a mount of a file or a folder inside the one taken would have what the archive replaces (the
+  // inode rule of SYNC_CHANGES); the mounts of the same folder are its own twin and the app's mount
+  const inside = mounts.some((other) => other.rel.startsWith(`${best.rel}/`))
   return inside ? undefined : { mountPath: best.mountPath, rel: best.rel }
 }
 

@@ -23,7 +23,8 @@ export interface KubernetesPersistence {
   workspace: V1Volume[]
   // `workspace` for a mount of the sandbox's claim: nothing is uploaded to it, and only
   // the pods of the work itself mount it
-  mounts: { mount: V1VolumeMount; cwd: string; uploadPath: string; workspace?: true }[]
+  // `sync`: the writable twin of a live service's read-only mount, at SYNC_MOUNT_DIR (see addSyncMounts)
+  mounts: { mount: V1VolumeMount; cwd: string; uploadPath: string; workspace?: true; sync?: true }[]
   sources: KubernetesPersistenceSource[]
   initCommands: string[]
   // what is made in the claim of the work before it runs, by where it is relative to its
@@ -186,7 +187,30 @@ export async function getKubernetesPersistence(
     }
   }
 
+  if (isLiveService(work, kubernetes)) {
+    addSyncMounts(persistence)
+  }
   return persistence
+}
+
+/**
+ * A live service's mounts of its watched folder are read only, as the app sees them. Each gets a
+ * twin: the same claim and subPath, writable, at SYNC_MOUNT_DIR and its app path. The changes of
+ * the sandbox are written through the twins (see syncChangedFiles), and the app sees them through
+ * its own mounts of the same folders. The app's mounts are not changed.
+ */
+function addSyncMounts(persistence: KubernetesPersistence): void {
+  const twins = persistence.mounts
+    .filter(
+      ({ mount, workspace, sync }) =>
+        !workspace && !sync && mount.readOnly && mount.subPath?.startsWith(`${LIVE_FILES_DIR}/`)
+    )
+    .map((entry) => ({
+      ...entry,
+      mount: { ...entry.mount, mountPath: `${SYNC_MOUNT_DIR}${entry.mount.mountPath}`, readOnly: false },
+      sync: true as const,
+    }))
+  persistence.mounts.push(...twins)
 }
 
 // Whether the path `localPath` is a file: what it is on disk, as docker binds it, and else
@@ -411,6 +435,9 @@ export function getStateFilesDir(stateKey: string): string {
 // are uploaded into the folder of that state, and synced into this one from there: the pod
 // stays, and the service sees the files of the new commit (syncLiveFiles).
 export const LIVE_FILES_DIR = `${STATE_FILES_PREFIX}live`
+// Where the writable twins of a live service's mounts are in its pod: a folder of its own, which
+// no app path is in (the transfer tools are in /.hammerkit, a different folder)
+export const SYNC_MOUNT_DIR = '/.hammerkit-sync'
 
 export function isLiveService(
   work: WorkItem<WorkTask | WorkService>,

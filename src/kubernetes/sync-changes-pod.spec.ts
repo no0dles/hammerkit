@@ -112,8 +112,31 @@ describe('APPLY_PATHS', () => {
 
 describe('podFolderOf', () => {
   // a mount of the claim folder `dir` at `mountPath`, for the folder `rel` of it
+  // a writable mount of a live service is a sync mount (its twin of a read-only app mount)
   const mount = (rel: string, mountPath: string, readOnly = false) => ({
     mount: { name: 'claim', mountPath, subPath: `dir/${rel}`, readOnly },
+    sync: !readOnly,
+  })
+  const twin = (rel: string, mountPath: string) => ({
+    mount: { name: 'claim', mountPath, subPath: `dir/${rel}`, readOnly: false },
+    sync: true,
+  })
+
+  it('takes the writable twin of an app mount, at the hidden path, and not the read-only app mount', () => {
+    const persistence = { mounts: [mount('src', '/app/src', true), twin('src', '/.hammerkit-sync/app/src')] } as any
+    expect(podFolderOf(persistence, 'dir', ['src/a.ts'])).toEqual({ mountPath: '/.hammerkit-sync/app/src', rel: 'src' })
+  })
+
+  it('takes no mount when a file the batch writes has a mount of its own (the inode rule)', () => {
+    const persistence = {
+      mounts: [
+        twin('src', '/.hammerkit-sync/app/src'),
+        mount('src/config.json', '/app/src/config.json', true),
+        twin('src/config.json', '/.hammerkit-sync/app/src/config.json'),
+      ],
+    } as any
+    expect(podFolderOf(persistence, 'dir', ['src/a.ts'])).toBeUndefined()
+    expect(podFolderOf(persistence, 'dir', ['src/config.json'])).toBeUndefined()
   })
 
   it('takes the writable mount that holds every path of the batch, with the folder relative to the claim folder', () => {
@@ -213,7 +236,7 @@ function serviceOf(id: string) {
 function persistenceOf(dir: string, { readOnly = false, others = [] as string[] } = {}) {
   return {
     mounts: [
-      { mount: { name: 'claim', mountPath: '/app/src', subPath: `${dir}/src`, readOnly } },
+      { mount: { name: 'claim', mountPath: '/app/src', subPath: `${dir}/src`, readOnly }, sync: !readOnly },
       ...others.map((rel) => ({
         mount: { name: 'claim', mountPath: `/app/src/${rel}`, subPath: `${dir}/src/${rel}`, readOnly: false },
       })),
