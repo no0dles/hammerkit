@@ -12,14 +12,29 @@ services:
   dashboard:
     description: the dashboard dev server with fake run data, on port 5173
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    deps: [install:dashboard]
     mounts: [dashboard, src]
     envs:
       HAMMERKIT_MOCK: "1"
     ports: [5173]
-    cmd: sh -c "cd dashboard && npm ci --no-audit --no-fund && npx vite --host 0.0.0.0 --port 5173"
-    network: { allow: [registry.npmjs.org] }
+    cmd: sh -c "cd dashboard && npx vite --host 0.0.0.0 --port 5173"
+    network: none
 
 tasks:
+  install:dashboard:
+    description: install the npm dependencies of the dashboard (npm ci in dashboard/)
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    mounts: [.]
+    src:
+      - dashboard/package.json
+      - dashboard/package-lock.json
+    generates:
+      - dashboard/node_modules
+    args: false
+    cmds: [sh -c "cd dashboard && npm ci --no-audit --no-fund"]
+    network: { allow: [registry.npmjs.org] }
+    timeout: 10m
+
   # the shell of the agent, see https://hammerkit.dev/docs/remote-compute/agents
   sh:
     description: a shell on the files of the sandbox, node and npm are installed
