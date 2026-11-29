@@ -981,6 +981,49 @@ describe('sandbox client', () => {
     })
   })
 
+  it('refuses a write over a file that changed since the agent read it, and writes after a fresh read', async () => {
+    await withSandboxServer('harness-client-if-match', async ({ connection, client }) => {
+      // another writer: it reads nothing, so its own writes are not checked
+      const other = new SandboxClient(connection, client.sandbox, client.build)
+      await client.readRaw('input.txt')
+      await other.writeRaw('input.txt', 'theirs\n')
+      await expect(client.writeRaw('input.txt', 'mine\n')).rejects.toMatchObject({
+        status: 412,
+        message: expect.stringMatching(/input\.txt changed since you read it.*read it again/),
+      })
+      expect((await client.readRaw('input.txt')).toString()).toBe('theirs\n')
+      await client.writeRaw('input.txt', 'mine\n')
+      expect((await client.readRaw('input.txt')).toString()).toBe('mine\n')
+    })
+  })
+
+  it('refuses an edit over a file that changed since the agent read it, and edits after a fresh read', async () => {
+    await withSandboxServer('harness-client-if-match-edit', async ({ connection, client }) => {
+      const other = new SandboxClient(connection, client.sandbox, client.build)
+      const replace = { op: 'replace' as const, path: 'src/app.ts', old_string: '41', new_string: '42' }
+      await client.read('src/app.ts')
+      await other.writeRaw('src/app.ts', 'export const answer = 41\n// moved\n')
+      await expect(client.edit([replace])).rejects.toMatchObject({
+        status: 412,
+        message: expect.stringMatching(/src\/app\.ts changed since you read it.*read it again/),
+      })
+      await client.read('src/app.ts')
+      await expect(client.edit([replace])).resolves.toHaveLength(1)
+      expect((await client.readRaw('src/app.ts')).toString()).toBe('export const answer = 42\n// moved\n')
+    })
+  })
+
+  it('writes a file the agent never read, creates a new file, and writes again after its own write', async () => {
+    await withSandboxServer('harness-client-if-match-unread', async ({ connection, client }) => {
+      const other = new SandboxClient(connection, client.sandbox, client.build)
+      await other.writeRaw('input.txt', 'theirs\n')
+      expect(await client.writeRaw('input.txt', 'mine\n')).toMatchObject({ change: 'modified' })
+      expect(await client.writeRaw('docs/fresh.md', '# New\n')).toMatchObject({ change: 'added' })
+      await client.writeRaw('docs/fresh.md', '# Newer\n')
+      expect((await client.readRaw('docs/fresh.md')).toString()).toBe('# Newer\n')
+    })
+  })
+
   it('sees an edit of the same size made in the second the sandbox was created', async () => {
     await withSandboxServer('harness-client-racy', async ({ connection, build }) => {
       const view = await SandboxClient.create(connection, SANDBOX_REPO, 'main')
