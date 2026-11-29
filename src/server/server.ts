@@ -557,6 +557,9 @@ function listRun(registry: RunRegistry, definitions: DefinitionStore, viewer: Vi
 // where in its repository the build file of a version is
 const entryOf = (definitions: DefinitionStore) => (definition: string) => definitions.find(definition)?.entry
 
+// a full commit hash, 40 or 64 hex digits: the ref of a run that names its commit
+const FULL_COMMIT = /^[0-9a-f]{40}([0-9a-f]{24})?$/i
+
 async function submitRun(
   config: ServerConfig,
   registry: RunRegistry,
@@ -862,11 +865,14 @@ async function startRun(
         send(res, 409, { error })
         return
       }
-      // a branch at that commit, or a tag or a commit: only a branch's run may write a cache
-      const branch = await repos.resolve(request.source.repo, request.source.ref, undefined, 'branch').then(
-        (found) => found === commit,
-        () => false
-      )
+      // a branch at that commit, or a tag or a commit: only a branch's run may write a cache. A
+      // full commit names no branch, whatever the repository says of it.
+      const branch = FULL_COMMIT.test(request.source.ref)
+        ? false
+        : await repos.resolve(request.source.repo, request.source.ref, undefined, 'branch').then(
+            (found) => found === commit,
+            () => false
+          )
       source = {
         type: 'ref',
         repo: request.source.repo,

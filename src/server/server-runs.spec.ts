@@ -925,7 +925,14 @@ describe('runs api', () => {
   it('pins the ref to a commit when the run is submitted, or says why it can not', async () => {
     await withApi('runs-api-pin', undefined, async (api) => {
       const run = await (await api.submit(request)).json()
-      expect(run.source).toEqual({ type: 'ref', repo: REPO, ref: 'main', commit: COMMIT })
+      // main is a branch of the repository at that commit, so a run of it may write a cache
+      expect(run.source).toEqual({ type: 'ref', repo: REPO, ref: 'main', commit: COMMIT, branch: true })
+
+      // a tag is no branch, and a commit names none: neither carries the flag
+      const tag = await (await api.submit({ ...request, source: { type: 'ref', repo: REPO, ref: 'v1' } })).json()
+      expect(tag.source).toEqual({ type: 'ref', repo: REPO, ref: 'v1', commit: COMMIT })
+      const byCommit = await (await api.submit({ ...request, source: { type: 'ref', repo: REPO, ref: COMMIT } })).json()
+      expect(byCommit.source).toEqual({ type: 'ref', repo: REPO, ref: COMMIT, commit: COMMIT })
 
       const missing = await api.submit({ ...request, source: { type: 'ref', repo: REPO, ref: 'missing' } })
       expect(missing.status).toBe(400)
