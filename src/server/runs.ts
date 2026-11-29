@@ -101,6 +101,8 @@ export interface RunEndpoint {
   // the label of its host below the endpoints domain, and the address it is opened at
   host: string
   url: string
+  // the paths of the endpoint that need no sign-in of the server, see public-paths.ts
+  publicPaths?: string[]
 }
 
 // Where the server reaches the port of an endpoint, once its service is up.

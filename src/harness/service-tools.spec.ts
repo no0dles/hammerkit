@@ -1,7 +1,50 @@
 import { SandboxClient } from './sandbox-client'
-import { SERVICE_TOOLS } from './service-tools'
+import { parsePublicPath, SERVICE_TOOLS } from './service-tools'
 
 const endpointGet = SERVICE_TOOLS.find((tool) => tool.name === 'endpoint_get')!
+const servicesUp = SERVICE_TOOLS.find((tool) => tool.name === 'services_up')!
+
+describe('parsePublicPath', () => {
+  it('reads run:service:port=paths, the paths separated by commas', () => {
+    expect(parsePublicPath('preview:preview-management:4200=/mcp,/.well-known')).toEqual({
+      run: 'preview',
+      service: 'preview-management',
+      port: 4200,
+      paths: ['/mcp', '/.well-known'],
+    })
+  })
+
+  it('refuses a value without a run, a port or paths', () => {
+    expect(() => parsePublicPath('web:8080=/mcp')).toThrow(/is not a public path, write it as run:service:port=/)
+    expect(() => parsePublicPath('preview:web:http=/mcp')).toThrow(/is not a public path/)
+    expect(() => parsePublicPath('preview:web:8080')).toThrow(/is not a public path/)
+    expect(() => parsePublicPath('preview:web:8080=/mcp,')).toThrow(/is not a public path/)
+  })
+})
+
+describe('services_up with public paths', () => {
+  it('starts the services with the public paths they are given', async () => {
+    let sent: unknown
+    const client = {
+      up: async (request: unknown) => {
+        sent = request
+        return { run: { id: 'run_1', state: 'queued' } }
+      },
+    } as unknown as SandboxClient
+    await servicesUp.call(
+      client,
+      {
+        services: ['preview-management'],
+        endpoints: ['preview-management:4200'],
+        publicPaths: ['preview:preview-management:4200=/mcp,/.well-known'],
+      },
+      new AbortController().signal
+    )
+    expect(sent).toMatchObject({
+      publicPaths: [{ run: 'preview', service: 'preview-management', port: 4200, paths: ['/mcp', '/.well-known'] }],
+    })
+  })
+})
 
 function clientAnswering(body: string, truncated: boolean): SandboxClient {
   return {
