@@ -1,3 +1,10 @@
+# [2.1.0-next.20](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.19...v2.1.0-next.20) (2026-11-29)
+
+
+### Performance Improvements
+
+* **sandbox:** sync a sandbox's edits straight into the service pod ([#191](https://github.com/no0dles/hammerkit/issues/191)) ([cc53fce](https://github.com/no0dles/hammerkit/commit/cc53fce120d7859b2f9d30fc1c55c1d059d6397d))
+
 # [2.1.0-next.19](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.18...v2.1.0-next.19) (2026-11-29)
 
 
