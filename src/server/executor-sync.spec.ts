@@ -1,7 +1,27 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { FileChanges } from '../runtime/runtime'
 import { tarFiles } from '../utils/tar-files'
-import { HostExecutor } from './executor'
+import { HostExecutor, relayWorkerLine } from './executor'
+
+describe('relayWorkerLine of a sync-failed message', () => {
+  it('calls the sync failure of the sandboxes with the run id', () => {
+    const syncFailed = vi.fn()
+    const result = vi.fn()
+    relayWorkerLine(JSON.stringify({ kind: 'sync-failed' }), 'run_1', {
+      emit: vi.fn(),
+      syncFailed,
+      result,
+    })
+    expect(syncFailed).toHaveBeenCalledWith('run_1')
+    expect(result).not.toHaveBeenCalled()
+  })
+
+  it('ignores a line that is not a message of the worker', () => {
+    const syncFailed = vi.fn()
+    relayWorkerLine('some output of a task', 'run_1', { emit: vi.fn(), syncFailed, result: vi.fn() })
+    expect(syncFailed).not.toHaveBeenCalled()
+  })
+})
 
 const archive = tarFiles([{ path: 'a.ts', mode: 0o644, content: Buffer.from('A') }])
 const changes: FileChanges = { archive, written: ['a.ts'], deleted: ['b.ts'], restart: true }

@@ -167,7 +167,7 @@ if [ -d "$src/files" ]; then
     if ! under "$t"; then echo "skipped $f: a link is in its way"; continue; fi
     if [ -d "$t" ]; then rm -rf "$t" || exit 1; fi
     if [ -e "$t" ]; then
-      if ! cmp -s "$s" "$t"; then cat "$s" > "$t" || exit 1; fi
+      if ! cmp -s "$s" "$t"; then cat "$s" > "$t" && touch -r "$s" "$t" || exit 1; fi
     else
       cp -p "$s" "$t" || exit 1
     fi
@@ -287,8 +287,9 @@ async function execIn(
   container: string,
   command: string[],
   stdin: Readable | null
-): Promise<{ failure: string | null; output: string }> {
+): Promise<{ failure: string | null; output: string; exitCode?: number }> {
   let failure: string | null = null
+  let exitCode: number | undefined
   let output = ''
   const out = new PassThrough()
   out.on('data', (chunk: Buffer) => (output += chunk.toString('utf8')))
@@ -304,6 +305,9 @@ async function execIn(
     (status) => {
       if (status.status !== 'Success') {
         failure = status.message ?? status.reason ?? 'unknown'
+        // the exit code of the command, as the API gives it in its causes
+        const code = status.details?.causes?.find((cause) => cause.reason === 'ExitCode')?.message
+        exitCode = code === undefined ? undefined : Number(code)
       }
     }
   )
@@ -311,7 +315,18 @@ async function execIn(
     res.on('error', reject)
     res.on('close', () => resolve())
   })
-  return { failure, output }
+  return { failure, output, exitCode }
+}
+
+// The key of the tools answer for a container: the image it runs
+function toolsKey(env: WorkKubernetesEnvironment, container: V1Container): string {
+  return `${env.namespace}/${container.image}`
+}
+
+// one line of what a group took: how many paths, and the first few of them
+function describePaths(paths: string[]): string {
+  const shown = paths.slice(0, 5).join(', ')
+  return `${paths.length} path${paths.length === 1 ? '' : 's'}: ${shown}${paths.length > 5 ? ', ...' : ''}`
 }
 
 // Runs `command` in the upload pod `pod`: what failed (null when it went well), and what it printed
@@ -324,13 +339,9 @@ function execCapturing(
   return execIn(instance, env, pod, 'volume', inTransferPod(command), null)
 }
 
-// What the probe of an image says when the image has no tool of the probe: the shell is not
-// there, or one of the tools is not (`command -v` exits 127 or 1). Any other failure (a pod that
-// is gone, an out of memory exit) is not a fact about the image.
-const NO_TOOLS = /executable file not found|exit code (127|1)\b/
-
-// Whether the image of a container has sh, tar, tr and rm, by image: a probe that fails another
-// way is thrown, and asked again next time
+// Whether the image of a container has sh, tar, tr and rm, by image. A probe that says one of them
+// is missing (`command -v` exits 127 or 1, or the shell is not in the image) answers no; any other
+// failure (a pod that is gone, an out of memory exit) is thrown, and asked again next time.
 const toolsOf = new Map<string, boolean>()
 
 // The running pod of the service whose container mounts `mountPath`, with that container
@@ -365,12 +376,12 @@ async function hasTools(
   pod: V1Pod,
   container: V1Container
 ): Promise<boolean> {
-  const key = `${env.namespace}/${container.image}`
+  const key = toolsKey(env, container)
   const known = toolsOf.get(key)
   if (known !== undefined) {
     return known
   }
-  const { failure } = await execIn(
+  const { failure, exitCode } = await execIn(
     instance,
     env,
     pod.metadata?.name ?? '',
@@ -378,11 +389,16 @@ async function hasTools(
     ['sh', '-c', 'command -v tar && command -v tr && command -v rm'],
     null
   )
-  if (failure !== null && !NO_TOOLS.test(failure)) {
+  if (failure === null) {
+    toolsOf.set(key, true)
+    return true
+  }
+  const missing = exitCode === 127 || exitCode === 1 || /executable file not found/.test(failure)
+  if (!missing) {
     throw new Error(`unable to find out whether ${service.name} has its tools: ${failure}`)
   }
-  toolsOf.set(key, failure === null)
-  return failure === null
+  toolsOf.set(key, false)
+  return false
 }
 
 /**
@@ -398,7 +414,9 @@ async function applyThroughServicePod(
   pod: V1Pod,
   folder: PodFolder,
   written: TarFile[],
-  deleted: string[]
+  deleted: string[],
+  // the key of the tools answer of the container's image (see toolsKey)
+  imageKey: string
 ): Promise<{ skipped: string[]; applied: boolean }> {
   const name = pod.metadata?.name ?? ''
   const container = getServiceContainerName(service)
@@ -434,9 +452,11 @@ async function applyThroughServicePod(
     piecesOf(tarFiles(written))
   )
   if (extracted.failure) {
-    throw new Error(
-      `unable to sync the changed files of ${service.name} into ${folder.mountPath}: ${extracted.failure}`
-    )
+    // the image can not take the archive in its pod: the group goes through the transfer pod, and
+    // the image is not asked for the fast path again
+    toolsOf.set(imageKey, false)
+    service.status.write('info', `the archive could not be extracted into ${folder.mountPath}: ${extracted.failure}`)
+    return { skipped, applied: false }
   }
   return { skipped, applied: true }
 }
@@ -548,16 +568,18 @@ export async function syncChangedFiles(
         target.pod,
         group.folder,
         group.written,
-        group.deleted
+        group.deleted,
+        toolsKey(env, target.container)
       )
       skipped.push(...result.skipped)
       if (result.applied) {
-        service.status.write('info', `synced ${paths.join(', ')} through ${group.folder.mountPath}`)
+        service.status.write('info', `synced ${describePaths(paths)} through ${group.folder.mountPath}`)
         continue
       }
     }
-    // no pod of the service mounts it with the tools, or the script skipped a path of it
-    service.status.write('info', `synced ${paths.join(', ')} through the transfer pod`)
+    // no pod of the service mounts it with the tools, the script skipped a path of it, or the
+    // archive did not extract
+    service.status.write('info', `synced ${describePaths(paths)} through the transfer pod`)
     transfer.written.push(...group.written)
     transfer.deleted.push(...group.deleted)
   }

@@ -4,11 +4,14 @@ import { posix } from 'path'
 // A tar archive of regular files, built in memory: what the server sends to the services of a
 // sandbox for a batch of changes. node-tar packs from the disk, and a batch is not staged there.
 // A path longer than a header's name takes a pax extended header before its own header, as
-// node-tar writes it. Every file's mtime is 0, so the same files always give the same bytes.
+// node-tar writes it. Each file keeps its own mtime (the sandbox's), so a watcher that compares
+// mtimes sees the change.
 export interface TarFile {
   path: string
   mode: number
   content: Buffer
+  // the file's mtime; the time of packing when left out
+  mtime?: Date
 }
 
 const BLOCK = 512
@@ -27,13 +30,13 @@ function padded(content: Buffer): Buffer {
 }
 
 /**
- * The archive of `files`: each at its path, with its mode and content. An empty list is an
- * empty archive, the two blocks that end one.
+ * The archive of `files`: each at its path, with its mode, mtime and content. An empty list is
+ * an empty archive, the two blocks that end one.
  */
 export function tarFiles(files: TarFile[]): Buffer {
   const blocks: Buffer[] = []
-  const mtime = new Date(0)
   for (const file of files) {
+    const mtime = file.mtime ?? new Date()
     const header = new Header({
       path: file.path,
       mode: file.mode,

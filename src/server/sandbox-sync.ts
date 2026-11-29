@@ -1,7 +1,7 @@
 import { createHash } from 'crypto'
 import type { FileChanges } from '../runtime/runtime'
 import { getErrorMessage } from '../log'
-import { tarFiles, TarFile } from '../utils/tar-files'
+import { tarFiles } from '../utils/tar-files'
 import { MAX_FILE_BYTES, type SandboxFiles } from './sandbox-files'
 import type { Run } from './runs'
 
@@ -11,8 +11,32 @@ export const MAX_BATCH_BYTES = 16 * 1024 * 1024
 export const MAX_BATCH_FILES = 10_000
 // how many files of a sandbox are read at once, while a batch is worked out
 const READ_CONCURRENCY = 8
-// what a path looks like to the services when it is gone
+// a file whose mtime is this recent may be written again in the same timestamp: it is read again
+// on every sync, as git does with its index (the racy rule)
+const RACY_MS = 2000
+// how long a run whose services failed to apply a batch waits before the full set is sent again:
+// the first wait, doubled on each failure up to RETRY_MAX_MS
+const RETRY_MIN_MS = 1000
+const RETRY_MAX_MS = 10_000
+// what a path is in the services when it is gone
 const ABSENT = 'absent'
+
+// what the services have of a file: its stat, and the hash of its content
+interface FileMark {
+  size: number
+  modifiedAt: string
+  exec: boolean
+  hash: string
+}
+type Mark = FileMark | typeof ABSENT
+
+// what a path of a sync is: refused (not sent, not recorded), the same as the services have it
+// (the mark is recorded again), gone, or changed with its content read
+type Looked =
+  | { path: string; kind: 'refused' }
+  | { path: string; kind: 'same'; mark: Mark }
+  | { path: string; kind: 'gone' }
+  | { path: string; kind: 'changed'; mark: FileMark; content: Buffer }
 
 export interface SandboxSyncOptions {
   // the files of a sandbox, as its owner sees them
@@ -48,21 +72,17 @@ export function unsafePath(path: string): string | undefined {
   return undefined
 }
 
-/**
- * What a path looks like to the services, as the content it has: its length, its hash and its
- * exec bit. A file written again has another one, whatever its size or its mtime says.
- */
-function printOf(content: Buffer, exec: boolean): string {
-  return `${content.length}:${createHash('sha256').update(content).digest('hex')}:${exec ? 'x' : '-'}`
+// whether a file with this mtime may still change without its mtime changing: an mtime that is
+// recent, or one that is not a date, is read on every sync
+function racy(modifiedAt: string): boolean {
+  const time = Date.parse(modifiedAt)
+  return Number.isNaN(time) || Date.now() - time < RACY_MS
 }
 
-// a file of a batch: its path, its exec bit, its size on disk and what it is now (`print`;
-// ABSENT when it is gone, undefined when it can not be sent)
-interface Inspected {
-  path: string
-  exec: boolean
-  size: number
-  print?: string
+// the mtime of a file as it is in the sandbox, for its entry of an archive
+function mtimeOf(modifiedAt: string): Date {
+  const time = Date.parse(modifiedAt)
+  return Number.isNaN(time) ? new Date() : new Date(time)
 }
 
 /**
@@ -70,9 +90,9 @@ interface Inspected {
  * order they came. A file over the byte cap goes alone in its part: the parts are sent one after
  * another, so each stays under the cap in memory.
  */
-function partition(writes: Inspected[]): Inspected[][] {
-  const parts: Inspected[][] = []
-  let part: Inspected[] = []
+function partition<T extends { size: number }>(writes: T[]): T[][] {
+  const parts: T[][] = []
+  let part: T[] = []
   let bytes = 0
   for (const write of writes) {
     if (part.length > 0 && (part.length === MAX_BATCH_FILES || bytes + write.size > MAX_BATCH_BYTES)) {
@@ -106,18 +126,23 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 /**
  * Keeps the services of the service runs on a sandbox in step with its files. Each change of the
  * sandbox (batched by SandboxFollow) goes to each run that is up, as the files that changed since
- * the services last got their files: a file the services have is not sent again while its content
- * stays the same. Nothing else of the services is touched, and nothing is restarted here.
+ * the services last got their files. Nothing else of the services is touched, and nothing is
+ * restarted here.
  *
- * The record of what the services have is kept in memory, per run: the hash of each path they got,
- * and ABSENT for a path that is gone (a gone path leaves the record once its deletion went out). A
- * run without a record (the server started since it did) gets every file that differs from the
- * commit once: "the full set" means exactly that. A run whose services failed to apply a batch
- * loses its record too, so the next sync sends the full set again.
+ * The record of what the services have is kept in memory, per run: for each path, the stat and
+ * the hash of the file the services got, or ABSENT once its deletion went out. A file whose stat
+ * did not change, and whose mtime is not recent, is not read at all. A run without a record (the
+ * server started since it did) gets every file that differs from the commit once: "the full set"
+ * means exactly that. A run whose services failed to apply a batch loses its record, and the full
+ * set is sent again after a backoff.
  */
 export class SandboxSync {
-  // per run, the print of each path the services last got, as far as this server knows
-  private readonly records = new Map<string, Map<string, string>>()
+  // per run, what the services have of each path they got (see the class comment)
+  private readonly records = new Map<string, Map<string, Mark>>()
+  // the sandbox of each run that was started here, for the retry of its failed batch
+  private readonly sandboxes = new Map<string, string>()
+  // per run, the timer of its retry and how long the wait was
+  private readonly retries = new Map<string, { timer: NodeJS.Timeout; delay: number }>()
   // the batches of each sandbox, one after another
   private readonly queues = new Map<string, Promise<void>>()
   // the batch of each sandbox that waits to start: it reads the files when it starts, so a
@@ -136,31 +161,65 @@ export class SandboxSync {
     if (run.source.type !== 'sandbox') {
       return
     }
+    this.sandboxes.set(run.id, run.source.id)
     const files = this.options.files(run.owner, run.source.id)
-    const record = new Map<string, string>()
+    const record = new Map<string, Mark>()
     const paths = (await this.changedPaths(files)).filter((path) => !unsafePath(path))
-    for (const item of await mapLimit(paths, READ_CONCURRENCY, (path) =>
-      this.inspect(files, path, (line) => this.log(line))
-    )) {
-      if (item.print !== undefined) {
-        record.set(item.path, item.print)
+    const looked = await mapLimit(paths, READ_CONCURRENCY, (path) => this.look(files, path, undefined, () => undefined))
+    for (const item of looked) {
+      if (item.kind === 'same') {
+        record.set(item.path, item.mark)
+      } else if (item.kind === 'changed') {
+        record.set(item.path, item.mark)
+      } else if (item.kind === 'gone') {
+        record.set(item.path, ABSENT)
       }
     }
     this.records.set(run.id, record)
   }
 
-  // A run that ended: nothing is synced for it any more
+  // A run that ended: nothing is synced for it any more, and its retry is stopped
   async forget(run: string): Promise<void> {
     this.records.delete(run)
+    this.sandboxes.delete(run)
     this.logged.delete(run)
+    this.clearRetry(run)
   }
 
   /**
-   * The services of a run did not apply the last batch: its record goes, so the next sync sends
-   * every file that differs from the commit.
+   * The services of a run did not apply the last batch: its record goes, and the full set is sent
+   * again after a backoff (1 s, doubled on each failure up to 10 s).
    */
   failed(run: string): void {
     this.records.delete(run)
+    const sandbox = this.sandboxes.get(run)
+    if (sandbox === undefined) {
+      return
+    }
+    const previous = this.retries.get(run)
+    const delay = previous ? Math.min(previous.delay * 2, RETRY_MAX_MS) : RETRY_MIN_MS
+    if (previous) {
+      clearTimeout(previous.timer)
+    }
+    const timer = setTimeout(() => void this.follow(sandbox), delay)
+    timer.unref?.()
+    this.retries.set(run, { timer, delay })
+  }
+
+  // Stops the retries: nothing is sent after the server closes
+  close(): void {
+    for (const { timer } of this.retries.values()) {
+      clearTimeout(timer)
+    }
+    this.retries.clear()
+  }
+
+  private clearRetry(run: string): void {
+    const retry = this.retries.get(run)
+    if (retry) {
+      clearTimeout(retry.timer)
+      this.retries.delete(run)
+    }
   }
 
   // The batch of changes of a sandbox, after the ones before it. One that waits already has the
@@ -211,7 +270,7 @@ export class SandboxSync {
    * batch.
    */
   private async sendTo(run: Run, sandbox: string, files: SandboxFiles, changed: string[]): Promise<void> {
-    const record = this.records.get(run.id) ?? new Map<string, string>()
+    const record = this.records.get(run.id) ?? new Map<string, Mark>()
     this.records.set(run.id, record)
     const say = (line: string) => this.logOnce(run.id, line)
     const candidates = [...new Set([...changed, ...record.keys()])].filter((path) => {
@@ -222,20 +281,19 @@ export class SandboxSync {
       }
       return !problem
     })
-    const writes: Inspected[] = []
+    const writes: (FileMark & { path: string; content: Buffer })[] = []
     const gone: string[] = []
-    for (const item of await mapLimit(candidates, READ_CONCURRENCY, (path) => this.inspect(files, path, say))) {
-      if (item.print === undefined) {
-        // refused: it is not in the record, so the next batch that has it sends it again
+    const looked = await mapLimit(candidates, READ_CONCURRENCY, (path) => this.look(files, path, record.get(path), say))
+    for (const item of looked) {
+      if (item.kind === 'refused') {
+        // not in the record: the next batch that has it sends it again
         record.delete(item.path)
-      } else if (item.print === record.get(item.path)) {
-        continue
-      } else if (item.print === ABSENT) {
-        // a path with no record may still be in the services (the commit has it, or a record
-        // was dropped): its deletion goes out
+      } else if (item.kind === 'same') {
+        record.set(item.path, item.mark)
+      } else if (item.kind === 'gone') {
         gone.push(item.path)
       } else {
-        writes.push(item)
+        writes.push({ ...item.mark, path: item.path, content: item.content })
       }
     }
     const parts = partition(writes)
@@ -245,79 +303,96 @@ export class SandboxSync {
     // the gone paths go with the first part; with no file written, they go alone
     const batches = parts.length > 0 ? parts : [[]]
     for (const [index, part] of batches.entries()) {
-      const entries: TarFile[] = []
-      const sent: Inspected[] = []
-      for (const write of part) {
-        let content: Buffer
-        try {
-          content = await this.contentOf(files, write.path)
-        } catch (e) {
-          // a file that changed or can not be read: the next batch brings it
-          say(`skipped ${JSON.stringify(write.path)} of the sandbox: ${getErrorMessage(e)}`)
-          continue
-        }
-        if (content.length > MAX_FILE_BYTES) {
-          say(`refused ${JSON.stringify(write.path)} of the sandbox: it grew over ${MAX_FILE_BYTES} bytes`)
-          record.delete(write.path)
-          continue
-        }
-        entries.push({ path: write.path, mode: write.exec ? 0o755 : 0o644, content })
-        sent.push(write)
-      }
       const removed = index === 0 ? gone : []
-      if (sent.length + removed.length === 0) {
+      if (part.length + removed.length === 0) {
         continue
       }
       const changes: FileChanges = {
-        archive: tarFiles(entries),
-        written: sent.map((write) => write.path),
+        archive: tarFiles(
+          part.map((write) => ({
+            path: write.path,
+            mode: write.exec ? 0o755 : 0o644,
+            content: write.content,
+            mtime: mtimeOf(write.modifiedAt),
+          }))
+        ),
+        written: part.map((write) => write.path),
         deleted: removed,
         restart: false,
       }
       if (!this.options.send(run.id, changes)) {
         return
       }
-      for (const write of sent) {
-        record.set(write.path, write.print ?? ABSENT)
+      for (const write of part) {
+        record.set(write.path, { size: write.size, modifiedAt: write.modifiedAt, exec: write.exec, hash: write.hash })
       }
       // a deletion stays in the record as ABSENT: git lists a deleted file until it is committed,
       // and a deletion that is not recorded would be sent again on every sync
       for (const path of removed) {
         record.set(path, ABSENT)
       }
+      // a batch went: the next failure starts the backoff again
+      this.clearRetry(run.id)
     }
   }
 
   /**
-   * What a path of the sandbox is now: its print, or ABSENT when it is gone (a path that is not a
-   * file counts as gone). Undefined print when it is refused (over the cap) or can not be read.
+   * What a path of the sandbox is, against what the services have of it (`known`). A file whose
+   * size, mtime and exec bit are the ones the services have, and whose mtime is not racy, is the
+   * same without a read. Otherwise its content is read once and hashed, and the read is kept for
+   * the entry of the batch.
    */
-  private async inspect(files: SandboxFiles, path: string, say: (line: string) => void): Promise<Inspected> {
+  private async look(
+    files: SandboxFiles,
+    path: string,
+    known: Mark | undefined,
+    say: (line: string) => void
+  ): Promise<Looked> {
     let stat
     try {
       stat = await files.stat(path)
     } catch (e) {
       say(`skipped ${JSON.stringify(path)} of the sandbox: ${getErrorMessage(e)}`)
-      return { path, exec: false, size: 0, print: undefined }
+      return { path, kind: 'refused' }
     }
     if (stat?.type !== 'file') {
-      return { path, exec: false, size: 0, print: ABSENT }
+      return known === ABSENT ? { path, kind: 'same', mark: ABSENT } : { path, kind: 'gone' }
     }
     if (stat.size > MAX_FILE_BYTES) {
       say(`refused ${JSON.stringify(path)} of the sandbox: it is over ${MAX_FILE_BYTES} bytes`)
-      return { path, exec: stat.exec, size: stat.size, print: undefined }
+      return { path, kind: 'refused' }
     }
+    if (
+      known !== undefined &&
+      known !== ABSENT &&
+      known.size === stat.size &&
+      known.modifiedAt === stat.modifiedAt &&
+      known.exec === stat.exec &&
+      !racy(stat.modifiedAt)
+    ) {
+      return { path, kind: 'same', mark: known }
+    }
+    let read: { content: Buffer; sha256?: string } | undefined
     try {
-      const content = await this.contentOf(files, path)
-      if (content.length > MAX_FILE_BYTES) {
-        say(`refused ${JSON.stringify(path)} of the sandbox: it is over ${MAX_FILE_BYTES} bytes`)
-        return { path, exec: stat.exec, size: stat.size, print: undefined }
-      }
-      return { path, exec: stat.exec, size: stat.size, print: printOf(content, stat.exec) }
+      read = await this.readOf(files, path)
     } catch (e) {
       say(`skipped ${JSON.stringify(path)} of the sandbox: ${getErrorMessage(e)}`)
-      return { path, exec: stat.exec, size: stat.size, print: undefined }
+      return { path, kind: 'refused' }
     }
+    if (read === undefined || read.content.length > MAX_FILE_BYTES) {
+      say(`refused ${JSON.stringify(path)} of the sandbox: it is over ${MAX_FILE_BYTES} bytes`)
+      return { path, kind: 'refused' }
+    }
+    const mark: FileMark = {
+      size: stat.size,
+      modifiedAt: stat.modifiedAt,
+      exec: stat.exec,
+      hash: read.sha256 ?? createHash('sha256').update(read.content).digest('hex'),
+    }
+    if (known !== undefined && known !== ABSENT && known.hash === mark.hash && known.exec === mark.exec) {
+      return { path, kind: 'same', mark }
+    }
+    return { path, kind: 'changed', mark, content: read.content }
   }
 
   // logs a line of a run once: a path that stays refused is not said again on every sync
@@ -334,17 +409,18 @@ export class SandboxSync {
     this.options.log?.(line)
   }
 
-  // the content of a file of the sandbox, read whole
-  private async contentOf(files: SandboxFiles, path: string): Promise<Buffer> {
+  /**
+   * The content of a file of the sandbox, read whole, with its hash when the files give one.
+   * Undefined for a file that is over the cap at open: its stream is destroyed, and nothing is
+   * read into memory.
+   */
+  private async readOf(files: SandboxFiles, path: string): Promise<{ content: Buffer; sha256?: string } | undefined> {
     const raw = await files.raw(path)
     if (raw.content) {
-      return raw.content
+      return { content: raw.content, sha256: raw.sha256 }
     }
-    const chunks: Buffer[] = []
-    for await (const chunk of raw.stream as AsyncIterable<Buffer>) {
-      chunks.push(chunk)
-    }
-    return Buffer.concat(chunks)
+    raw.stream?.destroy()
+    return undefined
   }
 
   private async changedPaths(files: SandboxFiles): Promise<string[]> {

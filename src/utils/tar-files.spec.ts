@@ -45,6 +45,23 @@ function typeflags(archive: Buffer): string[] {
   return flags
 }
 
+// the path and mtime (in ms) of each entry of an archive
+async function readMtimes(archive: Buffer): Promise<{ path: string; mtime: number }[]> {
+  const entries: { path: string; mtime: number }[] = []
+  await new Promise<void>((resolve, reject) => {
+    const parser = new Parser({
+      onReadEntry: (entry: ReadEntry) => {
+        entry.resume()
+        entries.push({ path: entry.path, mtime: entry.mtime?.getTime() ?? 0 })
+      },
+    })
+    parser.on('end', () => resolve())
+    parser.on('error', reject)
+    parser.end(archive)
+  })
+  return entries
+}
+
 describe('tarFiles', () => {
   it('packs each file with its path, mode and content, and reads back the same', async () => {
     const archive = tarFiles([
@@ -83,10 +100,18 @@ describe('tarFiles', () => {
     expect(tarFiles([{ path: 'a', mode: 0o644, content: Buffer.from('a') }]).length % 512).toBe(0)
   })
 
-  it('writes the same bytes for the same files, whatever the time: the mtime is fixed', async () => {
-    const files = [{ path: 'a.ts', mode: 0o644, content: Buffer.from('A') }]
-    const first = tarFiles(files)
-    await new Promise((resolve) => setTimeout(resolve, 1100))
-    expect(tarFiles(files).equals(first)).toBe(true)
+  it('keeps the mtime of each file, not 0', async () => {
+    const mtime = new Date('2026-03-04T05:06:07Z')
+    const archive = tarFiles([{ path: 'a.ts', mode: 0o644, content: Buffer.from('A'), mtime }])
+    const entries = await readMtimes(archive)
+    expect(entries).toEqual([{ path: 'a.ts', mtime: mtime.getTime() }])
+  })
+
+  it('gives a file the time of packing when no mtime is given, never 0', async () => {
+    const before = Date.now()
+    const archive = tarFiles([{ path: 'a.ts', mode: 0o644, content: Buffer.from('A') }])
+    const [entry] = await readMtimes(archive)
+    expect(entry.mtime).toBeGreaterThan(0)
+    expect(entry.mtime).toBeGreaterThanOrEqual(Math.floor(before / 1000) * 1000 - 1000)
   })
 })

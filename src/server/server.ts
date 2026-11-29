@@ -1629,6 +1629,7 @@ export async function startServer(
       clearInterval(sweepingArtifacts)
       proposals.close()
       follower.close()
+      sandboxSync.close()
       await registry.close()
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()))

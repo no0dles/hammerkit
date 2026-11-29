@@ -1,6 +1,17 @@
 import { execFileSync } from 'child_process'
 import { EventEmitter } from 'events'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+  existsSync,
+} from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { Readable } from 'stream'
@@ -47,7 +58,7 @@ interface Ran {
 let images = 0
 function clusterWith(
   pods: { name: string; image?: string; mounts: string[] }[],
-  answer: (ran: Ran) => { failure?: string; output?: string } = () => ({})
+  answer: (ran: Ran) => { failure?: string; exitCode?: number; output?: string } = () => ({})
 ) {
   const image = `api:${++images}`
   const ran: Ran[] = []
@@ -62,7 +73,7 @@ function clusterWith(
         _stderr: NodeJS.WritableStream,
         stdin: Readable | null,
         _tty: boolean,
-        status?: (status: { status: string; message?: string }) => void
+        status?: (status: { status: string; message?: string; details?: unknown }) => void
       ) => {
         const chunks: Buffer[] = []
         let pieces = 0
@@ -81,7 +92,14 @@ function clusterWith(
         const res = new EventEmitter()
         setImmediate(() => {
           if (result.failure) {
-            status?.({ status: 'Failure', message: result.failure })
+            status?.({
+              status: 'Failure',
+              message: result.failure,
+              details:
+                result.exitCode === undefined
+                  ? undefined
+                  : { causes: [{ reason: 'ExitCode', message: String(result.exitCode) }] },
+            })
           }
           res.emit('close')
         })
@@ -225,7 +243,7 @@ describe('a batch into the pods of a service', () => {
   it('probes the tools of the image with tar, tr and rm, and answers "no tools" only on exit 127 or 1', async () => {
     const { instance, ran } = clusterWith([{ name: 'api-probe', mounts: [twinOf('src')] }], (entry) =>
       entry.command[2]?.startsWith('command -v')
-        ? { failure: 'command terminated with non-zero exit code: exit code 127' }
+        ? { failure: 'command terminated with non-zero exit code', exitCode: 127 }
         : {}
     )
     await syncChangedFiles(
@@ -260,11 +278,11 @@ describe('a batch into the pods of a service', () => {
 
   it('does not take an out-of-memory exit for an image without tar', async () => {
     const { instance } = clusterWith([{ name: 'api-oom', mounts: [twinOf('src')] }], (entry) =>
-      entry.command[2]?.startsWith('command -v') ? { failure: 'command terminated with exit code 137 (killed)' } : {}
+      entry.command[2]?.startsWith('command -v') ? { failure: 'killed', exitCode: 137 } : {}
     )
     await expect(
       syncChangedFiles(instance, env, service('svc-oom'), persistenceOf('dir-oom', ['src']), 'dir-oom', changes)
-    ).rejects.toThrow('137')
+    ).rejects.toThrow('killed')
   })
 
   it('takes a missing executable as an image without the tools, from the probe of its image', async () => {
@@ -280,7 +298,7 @@ describe('a batch into the pods of a service', () => {
       [{ name: 'api-a', image: 'api:old', mounts: [twinOf('src')] }],
       (entry) =>
         entry.command[2]?.startsWith('command -v')
-          ? { failure: 'command terminated with non-zero exit code: exit code 1' }
+          ? { failure: 'command terminated with non-zero exit code', exitCode: 1 }
           : {}
     )
     const id = 'svc-image'
@@ -343,8 +361,8 @@ describe('a batch into the pods of a service', () => {
     expect(after).toBe(before)
   })
 
-  it('fails when the pod can not extract the archive, and nothing is taken for it', async () => {
-    const { instance } = clusterWith([{ name: 'api-x', mounts: [twinOf('src')] }], (entry) =>
+  it('sends a group through the transfer pod when its archive does not extract in the pod, and does not throw', async () => {
+    const { instance, ran } = clusterWith([{ name: 'api-x', mounts: [twinOf('src')] }], (entry) =>
       entry.command[0] === 'tar' ? { failure: 'tar: boom' } : {}
     )
     await expect(
@@ -356,7 +374,56 @@ describe('a batch into the pods of a service', () => {
         'dir-extract',
         changes
       )
-    ).rejects.toThrow('tar: boom')
+    ).resolves.toEqual([])
+    expect(getPodForPersistence).toHaveBeenCalled()
+    expect(ran.filter((entry) => entry.command[0] === 'tar' && entry.container === 'api')).toHaveLength(1)
+  })
+
+  it('does not ask an image again for the fast path once its archive failed to extract', async () => {
+    const { instance, ran } = clusterWith([{ name: 'api-y', mounts: [twinOf('src')] }], (entry) =>
+      entry.command[0] === 'tar' ? { failure: 'tar: boom' } : {}
+    )
+    const svc = service('svc-extract-again')
+    await syncChangedFiles(instance, env, svc, persistenceOf('dir-again', ['src']), 'dir-again', changes)
+    ran.length = 0
+    await syncChangedFiles(instance, env, svc, persistenceOf('dir-again', ['src']), 'dir-again', changes)
+    expect(ran.some((entry) => entry.container === 'api')).toBe(false)
+  })
+
+  it('writes the count and the first five paths of a group to the status, not every path', async () => {
+    const paths = Array.from({ length: 9 }, (_, i) => `src/f${i}.ts`)
+    const many: FileChanges = {
+      archive: tarFiles(paths.map((path) => ({ path, mode: 0o644, content: Buffer.from('x') }))),
+      written: paths,
+      deleted: [],
+      restart: false,
+    }
+    const { instance } = clusterWith([{ name: 'api-many', mounts: [twinOf('src')] }])
+    const svc = service('svc-many')
+    await syncChangedFiles(instance, env, svc, persistenceOf('dir-many', ['src']), 'dir-many', many)
+    const lines = svc.status.write.mock.calls.map((call: unknown[]) => String(call[1]))
+    const line = lines.find((text: string) => text.includes('9 paths'))
+    expect(line).toBe(`synced 9 paths: ${paths.slice(0, 5).join(', ')}, ... through ${twinOf('src')}`)
+  })
+
+  it('keeps the mtime of a file the transfer pod writes over an old one', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'hammerkit-mtime-'))
+    try {
+      const dst = join(root, 'claim')
+      mkdirSync(dst, { recursive: true })
+      writeFileSync(join(dst, 'a.ts'), 'old content')
+      const src = join(root, 'staging')
+      mkdirSync(join(src, 'files'), { recursive: true })
+      writeFileSync(join(src, 'files', 'a.ts'), 'new content')
+      const sandboxTime = new Date('2020-05-06T07:08:09Z')
+      utimesSync(join(src, 'files', 'a.ts'), sandboxTime, sandboxTime)
+      writeFileSync(join(src, 'deleted'), '')
+      execFileSync('sh', ['-c', SYNC_CHANGES, 'sh', src, dst], { stdio: 'pipe' })
+      expect(readFileSync(join(dst, 'a.ts'), 'utf8')).toBe('new content')
+      expect(statSync(join(dst, 'a.ts')).mtime.getTime()).toBe(sandboxTime.getTime())
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   it('sends a group to the transfer pod when no pod of the service mounts its folder', async () => {
