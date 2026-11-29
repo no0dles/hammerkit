@@ -466,71 +466,47 @@ export class EndpointGateway {
     return headers
   }
 
-  // What a request without a signed-in caller is told when the run is not up: the status of
-  // the answer as for a caller, and nothing of the run that is not for anybody (its owner, who
-  // stopped it, its error).
-  private notUpPlainly(res: ServerResponse, run: Run): void {
-    if (run.state === 'queued' || run.state === 'running' || run.state === 'awaiting-approval') {
-      res.setHeader('refresh', '5')
-      res.setHeader('retry-after', '5')
-      return page(
-        res,
-        503,
-        'Starting',
-        '<p>The services of this endpoint are not up yet, this page reloads until they are.</p>'
-      )
-    }
-    if (run.state === 'asleep') {
-      res.setHeader('refresh', '30')
-      res.setHeader('retry-after', '30')
-      return page(res, 503, 'Asleep', '<p>The services of this endpoint sleep, a signed-in visit wakes them.</p>')
-    }
-    return page(res, 410, 'Ended', '<p>This endpoint ended.</p>')
-  }
-
+  // What a request is told when the run is not up: the status and headers of its state, here
+  // once. Only a signed-in caller hears why it is not up (its owner, who stopped it, its error);
+  // anybody else hears the state alone.
   private notUp(res: ServerResponse, run: Run, refused: string | undefined, signedIn: boolean): void {
-    if (!signedIn) {
-      return this.notUpPlainly(res, run)
-    }
-    if (run.state === 'queued' || run.state === 'running' || run.state === 'awaiting-approval') {
-      res.setHeader('refresh', '5')
-      res.setHeader('retry-after', '5')
+    const starting = run.state === 'queued' || run.state === 'running' || run.state === 'awaiting-approval'
+    const asleep = run.state === 'asleep'
+    if (!starting && !asleep) {
+      if (!signedIn) {
+        return page(res, 410, 'Ended', '<p>This endpoint ended.</p>')
+      }
+      const why =
+        run.stoppedBy === 'ttl'
+          ? 'its time ran out'
+          : run.stoppedBy === 'replaced'
+            ? 'a newer run of the same name replaced it'
+            : run.stoppedBy
+              ? `${escape(run.stoppedBy.sub)} stopped it`
+              : escape(run.error ?? run.state)
       return page(
         res,
-        503,
-        'Starting',
-        `<p>The services of this endpoint are ${
-          run.wakes ? `waking up${run.volumesKept ? ' with the volumes they kept' : ''}` : 'starting'
-        } (${escape(run.state)}), this page reloads until they are up.</p>`
+        410,
+        'Ended',
+        `<p>This endpoint ended${
+          run.finishedAt ? ` at ${escape(run.finishedAt)}` : ''
+        }: ${why}.</p><p>Ask <code>${escape(run.owner.sub)}</code> to start it again.</p>`
       )
     }
-    if (run.state === 'asleep') {
-      // it may wake on a later request, once there is a place for it
-      res.setHeader('refresh', '30')
-      res.setHeader('retry-after', '30')
-      return page(
-        res,
-        503,
-        'Asleep',
-        `<p>The services of this endpoint sleep and can not wake now: ${escape(refused ?? 'try again')}.</p>`
-      )
-    }
-    const why =
-      run.stoppedBy === 'ttl'
-        ? 'its time ran out'
-        : run.stoppedBy === 'replaced'
-          ? 'a newer run of the same name replaced it'
-          : run.stoppedBy
-            ? `${escape(run.stoppedBy.sub)} stopped it`
-            : escape(run.error ?? run.state)
-    return page(
-      res,
-      410,
-      'Ended',
-      `<p>This endpoint ended${run.finishedAt ? ` at ${escape(run.finishedAt)}` : ''}: ${why}.</p><p>Ask <code>${escape(
-        run.owner.sub
-      )}</code> to start it again.</p>`
-    )
+    // a page reloads until the services are up, and a sleeping run is asked again once there is a place for it
+    const seconds = asleep ? '30' : '5'
+    res.setHeader('refresh', seconds)
+    res.setHeader('retry-after', seconds)
+    const text = !signedIn
+      ? asleep
+        ? 'The services of this endpoint sleep, a signed-in visit wakes them.'
+        : 'The services of this endpoint are not up yet, this page reloads until they are.'
+      : asleep
+        ? `The services of this endpoint sleep and can not wake now: ${escape(refused ?? 'try again')}.`
+        : `The services of this endpoint are ${
+            run.wakes ? `waking up${run.volumesKept ? ' with the volumes they kept' : ''}` : 'starting'
+          } (${escape(run.state)}), this page reloads until they are up.`
+    return page(res, 503, asleep ? 'Asleep' : 'Starting', `<p>${text}</p>`)
   }
 
   private async status(

@@ -138,7 +138,8 @@ sign-in or from somebody who may not open the run, reaches the app with no calle
 
 Such a request neither keeps the services up nor wakes them: only a signed-in visit does. A run
 that sleeps stays asleep until somebody who may open it visits it signed in, and the page an
-anonymous request gets says so. That page shows neither the owner of the run, nor who stopped it,
+anonymous request gets says so. So a run that is used only through its public paths should leave
+`sleepTtl` out: it would sleep and wait for a signed-in visit that may never come. That page shows neither the owner of the run, nor who stopped it,
 nor its error.
 
 A request the path doesn't match, or a request written in another form (`..`, `%2e`, `//`, a

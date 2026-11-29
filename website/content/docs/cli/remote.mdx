@@ -377,7 +377,7 @@ run_Vd1rX9pQ2mT7wN4a is up until 2026-10-28T10:12:00.000Z, asleep after 30m with
 | Option | What it is | Left out |
 | --- | --- | --- |
 | `--endpoint <service:port>` | A port of a service to publish, the container port it declares. More than once for more. | No endpoints. |
-| `--public-path <run:service:port=paths>` | Paths of an endpoint that need no sign-in of the server, such as `preview:web:8080=/mcp,/.well-known`, for an app that signs in on its own. `run` is the `--name` of this run. More than once for more, see [Paths without sign-in](/docs/remote-compute/service-runs#paths-without-sign-in). | No public paths. |
+| `--public-path <run:service:port=paths>` | Paths of an endpoint that need no sign-in of the server, such as `preview:web:8080=/mcp,/.well-known`, for an app that signs in on its own. `run` is the `--name` of this run. A service that reads a secret can not have them, and the run is refused. More than once for more, see [Paths without sign-in](/docs/remote-compute/service-runs#paths-without-sign-in). | No public paths. |
 | `--ttl <duration>` | How long the run lasts once its services are ready, asleep or not; then they are removed. | The server's `runs.up.ttl`. |
 | `--sleep-ttl <duration>` | How long the services stay up without a request, then they [sleep](/docs/remote-compute/service-runs#sleeping) until the next request wakes them. | The server's `runs.up.sleepTtl`, or never. |
 | `--name <name>` | Lower case letters, digits and `-`. A later `remote up` of yours with this name moves this run to its commit, or replaces it when it starts other services or another build file; the addresses stay. | The branch. |
