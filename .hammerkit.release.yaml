@@ -11,9 +11,9 @@
 # gives its output. The account of a task is the one that holds its token, see
 # https://hammerkit.dev/docs/remote-compute/accounts.
 #
-# The tasks keep an open network: the op secret is read in the task's Job, and this
-# server names no endpoints of op in backend.providers.op.allow for the egress proxy
-# to let through, so a limited network would cut op off.
+# No `network` on these tasks: the op secret is read in the task's Job, and this
+# server names no endpoints of op for the egress proxy (backend.providers.op.allow).
+# A limited network would cut op off, so the tasks keep an open network.
 
 tasks:
   release:version:
