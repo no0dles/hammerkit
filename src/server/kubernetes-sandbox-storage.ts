@@ -158,6 +158,8 @@ export class KubernetesSandboxStorage implements SandboxStorage {
   // one request at a time per sandbox, as a host has it: the objects `state` writes are
   // pruned again in the pod, which must not meet another request that still needs them
   private readonly queues = new Map<string, Promise<unknown>>()
+  // per sandbox, the pod that is being taken away: until it is gone no pod of the sandbox starts
+  private readonly leaving = new Map<string, Promise<void>>()
 
   constructor(
     config: ServerConfig & { backend: KubernetesBackend },
@@ -505,16 +507,14 @@ export class KubernetesSandboxStorage implements SandboxStorage {
             )
         )
         if (stuck && !signal.aborted && this.pods.get(key.id) === pod) {
-          // requests under way are answered first; the next one starts a pod next to the run's
-          this.pods.delete(key.id)
-          clearTimeout(pod.idle)
-          for (let i = 0; pod.busy > pod.runs && i < REQUEST_TIMEOUT_MS / 100; i++) {
-            await sleep(100)
-          }
-          // what it owns stays for the run (the egress proxies of its tasks) and goes
-          // when the run released it
-          pod.movedAside = true
-          await this.deletePod(pod.namespace, pod.name, 'Orphan')
+          // requests under way are answered first; the next one starts a pod next to the run's,
+          // once this one is gone: it has the name of this one, and would be the one deleted
+          await this.retire(key.id, pod, pod.runs, async () => {
+            // what it owns stays for the run (the egress proxies of its tasks) and goes
+            // when the run released it
+            pod.movedAside = true
+            await this.deletePod(pod.namespace, pod.name, 'Orphan')
+          })
           return
         }
       } catch {
@@ -755,6 +755,10 @@ export class KubernetesSandboxStorage implements SandboxStorage {
 
   // The running pod of the sandbox's files, which stays until `leavePod`.
   private async usePod(key: SandboxKey): Promise<FilesPod> {
+    // a pod that goes (stopPod, makeWayForRun) has the name the next one gets
+    while (this.leaving.has(key.id)) {
+      await this.leaving.get(key.id)
+    }
     let pod = this.pods.get(key.id)
     if (pod?.started !== undefined && pod.busy === 0 && Date.now() - pod.started > POD_RENEW_MS) {
       // nothing uses it and its deadline nears: a new one, before a run needs it for long
@@ -807,15 +811,42 @@ export class KubernetesSandboxStorage implements SandboxStorage {
 
   // Takes the pod of the sandbox's files down, once the requests under way are answered.
   private async stopPod(key: SandboxKey, namespace = this.namespaces.name(key.owner)): Promise<void> {
+    await this.leaving.get(key.id)
     const pod = this.pods.get(key.id)
     if (pod) {
-      this.pods.delete(key.id)
-      clearTimeout(pod.idle)
-      for (let i = 0; pod.busy > 0 && i < REQUEST_TIMEOUT_MS / 100; i++) {
-        await sleep(100)
-      }
+      await this.retire(key.id, pod, 0, () => this.deletePod(namespace, getSandboxNames(key.id).pod))
+      return
     }
     await this.deletePod(namespace, getSandboxNames(key.id).pod)
+  }
+
+  /**
+   * Takes `pod` out of use, waits until no more than `keep` of its users are left (the requests
+   * under way are answered, the runs that hold it stay) and then runs
+   * `remove`. A pod after it has the same name, so none starts (usePod) before `remove` is
+   * done: it would take the pod that goes, or be deleted by its name.
+   */
+  private async retire(id: string, pod: FilesPod, keep: number, remove: () => Promise<void>): Promise<void> {
+    if (this.pods.get(id) === pod) {
+      this.pods.delete(id)
+    }
+    clearTimeout(pod.idle)
+    const gone = (async () => {
+      for (let i = 0; pod.busy > keep && i < REQUEST_TIMEOUT_MS / 100; i++) {
+        await sleep(100)
+      }
+      await remove()
+    })()
+    const settled = gone.catch(() => undefined)
+    this.leaving.set(id, settled)
+    try {
+      await gone
+    } finally {
+      await settled
+      if (this.leaving.get(id) === settled) {
+        this.leaving.delete(id)
+      }
+    }
   }
 
   private async deletePod(namespace: string, name: string, propagationPolicy?: 'Orphan'): Promise<void> {

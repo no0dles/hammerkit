@@ -57,6 +57,8 @@ function fakeCluster(root: string) {
   const podDeletes: { name: string; propagationPolicy?: string }[] = []
   let uids = 0
   let quotaFull = false
+  // commands (by program) that wait before they run, until `release`
+  const holds = new Map<string, { promise: Promise<void>; open: () => void }>()
   // namespaces the server can not read: those of another server
   const forbidden = new Set<string>()
   // when the claims made next were made
@@ -221,15 +223,20 @@ function fakeCluster(root: string) {
         const socket = new EventEmitter() as EventEmitter & { close(): void }
         socket.close = () => undefined
         const run = async () => {
+          await holds.get(command[0])?.promise
           if (command[0] === 'hammerkit') {
             await sandboxPodMain(directory, stdin as Readable, stdout)
           } else if (command[0] === 'tar') {
+            const archive: Buffer[] = []
             await new Promise<void>((resolve, reject) =>
               Readable.from(packArchive({ cwd: realpathSync(local(command[4])), portable: true }, ['.']))
                 .on('error', reject)
+                .on('data', (chunk) => archive.push(Buffer.from(chunk)))
                 .on('end', resolve)
-                .pipe(stdout, { end: false })
             )
+            // a pod that was deleted while its command ran ends the stream where it was
+            const whole = Buffer.concat(archive)
+            stdout.write(objects.get(keyOf('Pod', namespace, podName)) === pod ? whole : whole.subarray(0, 700))
           } else {
             const target = local(command[4])
             await rm(target, { recursive: true, force: true })
@@ -266,6 +273,12 @@ function fakeCluster(root: string) {
     podDeletes,
     claimDirectory,
     fullQuota: () => (quotaFull = true),
+    hold: (program: string) => {
+      let open!: () => void
+      const promise = new Promise<void>((resolve) => (open = resolve))
+      holds.set(program, { promise, open })
+    },
+    release: (program: string) => holds.get(program)?.open(),
     forbid: (namespace: string) => forbidden.add(namespace),
     makeClaimsAt: (time: number) => (created = time),
   }
@@ -711,6 +724,64 @@ describe('sandboxes on a cluster', () => {
         expect(cluster.objects.has(`${kind}/${namespace}/proxy-a`)).toBe(false)
         expect(cluster.objects.has(`${kind}/${namespace}/proxy-b`)).toBe(true)
       }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not take the pod a request started while the pod of the run made way, and so cuts its copy', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const registry = registryWith()
+      const sandbox = await registry.create(alice, REPO, 'main')
+      const names = getSandboxNames(sandbox.id)
+      const attached = await registry.attach(sandbox.id, join(root, 'run', 'sandbox'))
+      // a request under way (a read of the sync of a service run) which the pod answers first
+      cluster.hold('hammerkit')
+      const reading = registry.files(alice, sandbox.id).read('src/app.ts', {})
+      await vi.advanceTimersByTimeAsync(10)
+      cluster.objects.set(`Pod/${namespace}/job-1`, {
+        kind: 'Pod',
+        metadata: { name: 'job-1', namespace, labels: { 'hammerkit.dev/sandbox': names.label } },
+        status: {
+          phase: 'Pending',
+          conditions: [
+            {
+              type: 'PodScheduled',
+              status: 'False',
+              reason: 'Unschedulable',
+              lastTransitionTime: new Date(Date.now() - 60 * 1000).toISOString(),
+            },
+          ],
+        },
+      })
+      await vi.advanceTimersByTimeAsync(3100)
+      // the next run of the sandbox copies its files while the pod waits for the read
+      cluster.hold('tar')
+      const copying = registry.attach(sandbox.id, join(root, 'next', 'sandbox'))
+      copying.catch(() => undefined)
+      // the request goes to the pod before the pod is deleted: let the work of the files settle
+      for (let turn = 0; turn < 100; turn++) {
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+      cluster.release('hammerkit')
+      await vi.advanceTimersByTimeAsync(500)
+      cluster.release('tar')
+      let done = false
+      const next = await Promise.race([
+        copying.finally(() => (done = true)),
+        (async () => {
+          while (!done) {
+            await vi.advanceTimersByTimeAsync(100)
+            await new Promise((resolve) => setImmediate(resolve))
+          }
+          return copying
+        })(),
+      ])
+      await reading
+      expect(readFileSync(join(root, 'next', 'sandbox', 'src', 'app.ts'), 'utf8')).toContain('41')
+      next.release?.()
+      attached.release?.()
     } finally {
       vi.useRealTimers()
     }
