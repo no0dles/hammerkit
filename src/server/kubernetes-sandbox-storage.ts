@@ -424,7 +424,8 @@ export class KubernetesSandboxStorage implements SandboxStorage {
     const names = getSandboxNames(key.id)
     const namespace = this.namespaces.name(key.owner)
     const pod = await this.usePod(key)
-    pod.runs++
+    // the pod counts this run only once the copy is over: until then the pod is a request
+    // under way, which a pod that makes way for another run waits for (makeWayForRun)
     const leave = () => {
       pod.runs--
       this.leavePod(key, pod)
@@ -450,9 +451,10 @@ export class KubernetesSandboxStorage implements SandboxStorage {
         pod
       )
     } catch (e) {
-      leave()
+      this.leavePod(key, pod)
       throw e
     }
+    pod.runs++
     const watching = new AbortController()
     void this.makeWayForRun(key, pod, watching.signal)
     return {
@@ -512,12 +514,17 @@ export class KubernetesSandboxStorage implements SandboxStorage {
         if (stuck && !signal.aborted && this.pods.get(key.id) === pod) {
           // requests under way are answered first; the next one starts a pod next to the run's,
           // once this one is gone: it has the name of this one, and would be the one deleted
-          await this.retire(key.id, pod, pod.runs, async () => {
-            // what it owns stays for the run (the egress proxies of its tasks) and goes
-            // when the run released it
-            await this.deletePod(pod.namespace, pod.name, 'Orphan')
-            pod.movedAside = true
-          })
+          await this.retire(
+            key.id,
+            pod,
+            () => pod.runs,
+            async () => {
+              // what it owns stays for the run (the egress proxies of its tasks) and goes
+              // when the run released it
+              await this.deletePod(pod.namespace, pod.name, 'Orphan', pod.uid)
+              pod.movedAside = true
+            }
+          )
           return
         }
       } catch {
@@ -824,11 +831,16 @@ export class KubernetesSandboxStorage implements SandboxStorage {
     while (this.leaving.has(key.id)) {
       await this.leaving.get(key.id)
     }
-    await this.retire(key.id, this.pods.get(key.id), 0, () => this.deletePod(namespace, getSandboxNames(key.id).pod))
+    await this.retire(
+      key.id,
+      this.pods.get(key.id),
+      () => 0,
+      () => this.deletePod(namespace, getSandboxNames(key.id).pod)
+    )
   }
 
   /**
-   * Takes `pod` (if there is one) out of use, waits until no more than `keep` of its users are
+   * Takes `pod` (if there is one) out of use, waits until no more than `keep()` of its users are
    * left (the requests under way are answered, the runs that hold it stay) and then runs
    * `remove`, for at most POD_REMOVE_MS. A pod after it has the same name, so none starts
    * (usePod) before this is over: it would take the pod that goes, or be deleted by its name.
@@ -836,7 +848,7 @@ export class KubernetesSandboxStorage implements SandboxStorage {
   private async retire(
     id: string,
     pod: FilesPod | undefined,
-    keep: number,
+    keep: () => number,
     remove: () => Promise<void>
   ): Promise<void> {
     if (pod) {
@@ -846,7 +858,7 @@ export class KubernetesSandboxStorage implements SandboxStorage {
       clearTimeout(pod.idle)
     }
     const gone = (async () => {
-      for (let i = 0; pod && pod.busy > keep && i < REQUEST_TIMEOUT_MS / 100; i++) {
+      for (let i = 0; pod && pod.busy > keep() && i < REQUEST_TIMEOUT_MS / 100; i++) {
         await sleep(100)
       }
       let timer: NodeJS.Timeout | undefined
@@ -874,23 +886,30 @@ export class KubernetesSandboxStorage implements SandboxStorage {
     }
   }
 
-  private async deletePod(namespace: string, name: string, propagationPolicy?: 'Orphan'): Promise<void> {
+  // Deletes a pod and waits until it is gone. With its `uid` only that pod goes: one that has
+  // the name now is another, which a late delete must not remove.
+  private async deletePod(namespace: string, name: string, propagationPolicy?: 'Orphan', uid?: string): Promise<void> {
     try {
       await this.instance.coreApi.deleteNamespacedPod({
         name,
         namespace,
         gracePeriodSeconds: 0,
         ...(propagationPolicy ? { propagationPolicy } : {}),
+        ...(uid ? { body: { preconditions: { uid } } } : {}),
       })
     } catch (e) {
-      if (statusCodeOf(e) === 404) {
+      // 409: the precondition failed, the pod of that uid is gone
+      if (statusCodeOf(e) === 404 || (uid && statusCodeOf(e) === 409)) {
         return
       }
       throw e
     }
     for (let attempt = 0; attempt < 120; attempt++) {
       try {
-        await this.instance.coreApi.readNamespacedPod({ name, namespace })
+        const found = await this.instance.coreApi.readNamespacedPod({ name, namespace })
+        if (uid && found.metadata?.uid !== uid) {
+          return
+        }
       } catch (e) {
         if (statusCodeOf(e) === 404) {
           return

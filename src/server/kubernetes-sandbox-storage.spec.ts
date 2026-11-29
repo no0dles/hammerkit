@@ -159,8 +159,11 @@ function fakeCluster(root: string) {
           ),
         }
       },
-      async deleteNamespacedPod({ name, namespace, propagationPolicy }: any) {
-        read('Pod', namespace, name)
+      async deleteNamespacedPod({ name, namespace, propagationPolicy, body }: any) {
+        const pod = read('Pod', namespace, name)
+        if (body?.preconditions?.uid && body.preconditions.uid !== pod.metadata.uid) {
+          throw Object.assign(new Error('the uid precondition failed'), { code: 409 })
+        }
         podDeletes.push({ name, propagationPolicy })
         objects.delete(keyOf('Pod', namespace, name))
       },
@@ -829,6 +832,50 @@ describe('sandboxes on a cluster', () => {
       attached.release?.()
       await until(() => cluster.podDeletes.length > 0)
       await stopping
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the pod for a run that copies the files while the pod of another run finds no room', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const registry = registryWith()
+      const sandbox = await registry.create(alice, REPO, 'main')
+      const names = getSandboxNames(sandbox.id)
+      const first = await registry.attach(sandbox.id, join(root, 'first', 'sandbox'))
+      // the next run holds the pod too, and waits for the proxies of the run before its copy
+      cluster.hold('list-deployments')
+      const copying = registry.attach(sandbox.id, join(root, 'next', 'sandbox'))
+      copying.catch(() => undefined)
+      await quiet()
+      cluster.objects.set(`Pod/${namespace}/job-1`, {
+        kind: 'Pod',
+        metadata: { name: 'job-1', namespace, labels: { 'hammerkit.dev/sandbox': names.label } },
+        status: {
+          phase: 'Pending',
+          conditions: [
+            {
+              type: 'PodScheduled',
+              status: 'False',
+              reason: 'Unschedulable',
+              lastTransitionTime: new Date(Date.now() - 60 * 1000).toISOString(),
+            },
+          ],
+        },
+      })
+      await vi.advanceTimersByTimeAsync(3100)
+      await quiet()
+      // the pod of the first run found no room, and the copy of the next one is not over
+      expect(cluster.podDeletes).toEqual([])
+      cluster.release('list-deployments')
+      let done = false
+      void copying.finally(() => (done = true))
+      await until(() => done)
+      const next = await copying
+      expect(readFileSync(join(root, 'next', 'sandbox', 'src', 'app.ts'), 'utf8')).toContain('41')
+      next.release?.()
+      first.release?.()
     } finally {
       vi.useRealTimers()
     }
