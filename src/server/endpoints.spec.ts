@@ -1,7 +1,7 @@
 import { createHash } from 'crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { createServer, IncomingMessage, request as httpRequest, Server } from 'http'
-import { AddressInfo, connect } from 'net'
+import { AddressInfo, connect, Socket } from 'net'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { EndpointGateway, ownPath, returnPath } from './endpoints'
@@ -849,5 +849,178 @@ describe('EndpointGateway', () => {
     expect(asleep.headers['retry-after']).toBe('30')
     expect(asleep.body).toContain('it wakes once one of them stops or sleeps')
     expect(registry.get(alice, sleepy.id)?.state).toBe('asleep')
+  })
+
+  describe('public paths of an endpoint', () => {
+    let open: string
+
+    beforeEach(async () => {
+      open = getEndpointHosts('preview', alice, [{ service: 'web', port: 80 }])[0]
+      const run = registry.submit(alice, {
+        definition: 'sha256:' + 'a'.repeat(64),
+        tasks: [],
+        accounts: [],
+        source: { type: 'ref', repo: 'github.com/corp/shop', ref: 'preview', commit: 'c'.repeat(40) },
+        options: {},
+        up: {
+          services: ['web'],
+          ttl: 60_000,
+          name: 'preview',
+          endpoints: [
+            {
+              service: 'web',
+              port: 80,
+              host: open,
+              url: gateway.url(open),
+              publicPaths: ['/mcp', '/.well-known'],
+            },
+          ],
+        },
+      })
+      await until(() => registry.get(alice, run.id)?.state === 'up')
+    })
+
+    it('lets a request to a public path through to the app without a sign-in', async () => {
+      const token = await get(open, '/mcp/oauth/token')
+      expect(token.status).toBe(200)
+      expect(token.body).toBe('app /mcp/oauth/token')
+      expect((await get(open, '/.well-known/oauth-protected-resource/mcp')).status).toBe(200)
+    })
+
+    it('keeps the sign-in for every other path of the endpoint, and for tricks around the public ones', async () => {
+      const seen = app.seen.length
+      for (const path of [
+        '/',
+        '/page',
+        '/mcpx',
+        '/MCP',
+        '/mcp/../page',
+        '/mcp/%2e%2e/page',
+        '/mcp/..%2fpage',
+        '/mcp%2F..%2Fpage',
+        '/mcp//page',
+      ]) {
+        expect((await get(open, path)).status, path).toBe(401)
+      }
+      expect(app.seen.length).toBe(seen)
+    })
+
+    it('sends no who-asked header to a request let through without a caller', async () => {
+      const answer = await get(open, '/mcp', { 'x-hammerkit-caller': `${ISS} mallory`, authorization: 'Bearer app' })
+      expect(answer.status).toBe(200)
+      const received = app.seen[app.seen.length - 1]
+      expect(received['x-hammerkit-caller']).toBeUndefined()
+      // what the app gets of its own, such as its own token, goes on as before
+      expect(received.authorization).toBe('Bearer app')
+    })
+
+    it('keeps the who-asked header of a signed-in caller on a public path', async () => {
+      const answer = await get(open, '/mcp', { 'hammerkit-authorization': `Bearer ${token('alice')}` })
+      expect(answer.status).toBe(200)
+      expect(app.seen[app.seen.length - 1]['x-hammerkit-caller']).toBe(`${ISS} alice`)
+    })
+
+    it('never opens the server’s own paths', async () => {
+      const seen = app.seen.length
+      expect((await get(open, '/.hammerkit/status')).status).toBe(401)
+      expect((await get(open, '/.hammerkit/anything')).status).toBe(401)
+      expect(app.seen.length).toBe(seen)
+    })
+
+    it('keeps the sign-in on an endpoint without public paths', async () => {
+      expect((await get(host, '/mcp')).status).toBe(401)
+    })
+
+    it('forwards a public path of a signed-in caller who may not open the run, with no caller', async () => {
+      const other = { 'hammerkit-authorization': `Bearer ${token('other')}`, 'x-hammerkit-caller': 'mallory' }
+      const answer = await get(open, '/mcp', other)
+      expect(answer.status).toBe(200)
+      expect(app.seen[app.seen.length - 1]['x-hammerkit-caller']).toBeUndefined()
+      // the same person on a path that is not public is still refused
+      expect((await get(open, '/page', other)).status).toBe(403)
+    })
+
+    it('does not open a WebSocket on a public path without a sign-in', async () => {
+      const seen = app.seen.length
+      const answer = await new Promise<string>((resolve, reject) => {
+        let data = ''
+        const socket: Socket = connect(port, '127.0.0.1', () =>
+          socket.write(
+            `GET /mcp HTTP/1.1\r\nhost: ${open}.${DOMAIN}:${port}\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n`
+          )
+        )
+        socket.on('data', (chunk: Buffer) => (data += chunk))
+        socket.on('end', () => resolve(data))
+        socket.on('error', reject)
+      })
+      expect(answer.split('\r\n')[0]).toBe('HTTP/1.1 401 Unauthorized')
+      expect(app.seen.length).toBe(seen)
+    })
+
+    it('does not renew or wake a run for a request without a caller, and tells it plainly', async () => {
+      const [sleepy] = getEndpointHosts('sleepy', alice, [{ service: 'web', port: 80 }])
+      const run = registry.submit(alice, {
+        definition: 'sha256:' + 'a'.repeat(64),
+        tasks: [],
+        accounts: [],
+        source: { type: 'ref', repo: 'github.com/corp/shop', ref: 'sleepy', commit: 'c'.repeat(40) },
+        options: {},
+        up: {
+          services: ['web'],
+          ttl: 60_000,
+          sleepTtl: 300,
+          name: 'sleepy',
+          endpoints: [{ service: 'web', port: 80, host: sleepy, url: gateway.url(sleepy), publicPaths: ['/mcp'] }],
+        },
+      })
+      await until(() => registry.get(alice, run.id)?.state === 'up')
+      // anonymous requests keep nothing awake: the run sleeps on its sleepTtl all the same. A
+      // request may land after the run fell asleep (a slow runner), then it gets the plain page of
+      // a sleeping run; either way it is not renewed, which is what the asleep state below shows.
+      for (let i = 0; i < 100 && registry.get(alice, run.id)?.state !== 'asleep'; i++) {
+        const answer = await get(sleepy, '/mcp')
+        expect([200, 503]).toContain(answer.status)
+        if (answer.status === 503) {
+          expect(answer.body).not.toContain('alice')
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      expect(registry.get(alice, run.id)?.state).toBe('asleep')
+      const asleep = await get(sleepy, '/mcp', { accept: 'text/html' })
+      expect(asleep.status).toBe(503)
+      expect(asleep.body).not.toContain('alice')
+      expect(asleep.body).toContain('signed-in')
+      expect(registry.get(alice, run.id)?.wakes ?? 0).toBe(0)
+      // a signed-in visit wakes it
+      expect((await get(sleepy, '/mcp', { 'hammerkit-authorization': `Bearer ${token('reviewer')}` })).status).toBe(503)
+      await until(() => registry.get(alice, run.id)?.state === 'up')
+      expect(registry.get(alice, run.id)?.wakes).toBe(1)
+    })
+
+    it('shows an anonymous request the end of a run without its owner, and a signed-in one with it', async () => {
+      const [ended] = getEndpointHosts('ended', alice, [{ service: 'web', port: 80 }])
+      const run = registry.submit(alice, {
+        definition: 'sha256:' + 'a'.repeat(64),
+        tasks: [],
+        accounts: [],
+        source: { type: 'ref', repo: 'github.com/corp/shop', ref: 'ended', commit: 'c'.repeat(40) },
+        options: {},
+        up: {
+          services: ['web'],
+          ttl: 60_000,
+          name: 'ended',
+          endpoints: [{ service: 'web', port: 80, host: ended, url: gateway.url(ended), publicPaths: ['/mcp'] }],
+        },
+      })
+      await until(() => registry.get(alice, run.id)?.state === 'up')
+      registry.cancel(alice, run.id)
+      await until(() => registry.get(alice, run.id)?.state !== 'up')
+      const anonymous = await get(ended, '/mcp', { accept: 'text/html' })
+      expect(anonymous.status).toBe(410)
+      expect(anonymous.body).not.toContain('alice')
+      const signedIn = await get(ended, '/mcp', { 'hammerkit-authorization': `Bearer ${token('reviewer')}` })
+      expect(signedIn.status).toBe(410)
+      expect(signedIn.body).toContain('alice')
+    })
   })
 })

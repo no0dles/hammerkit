@@ -1,3 +1,55 @@
+# [2.2.0-next.1](https://github.com/no0dles/hammerkit/compare/v2.1.0...v2.2.0-next.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* a sandbox write is refused when the file changed since the agent read it ([#192](https://github.com/no0dles/hammerkit/issues/192)) ([fafe5fa](https://github.com/no0dles/hammerkit/commit/fafe5fa50ec2831f5260e2dc593832123a282f23))
+* a sandbox's files pod is not reused and deleted under a request while it goes ([#190](https://github.com/no0dles/hammerkit/issues/190)) ([ee24498](https://github.com/no0dles/hammerkit/commit/ee24498681d61e2e5b753c0382f2a597df71d379)), closes [#189](https://github.com/no0dles/hammerkit/issues/189)
+* don't warn that a variable the server sets for a run is set nowhere ([#170](https://github.com/no0dles/hammerkit/issues/170)) ([b3d5f1a](https://github.com/no0dles/hammerkit/commit/b3d5f1a5afa328eab7edb44a4b7ac2eb119f0d56))
+* give services that differ only in what they run an id of their own ([#169](https://github.com/no0dles/hammerkit/issues/169)) ([a01ca8f](https://github.com/no0dles/hammerkit/commit/a01ca8f74f258558233217ea296aeea75248fa40))
+* **harness:** a fetch or write whose answer is lost is not sent again ([#188](https://github.com/no0dles/hammerkit/issues/188)) ([d53809d](https://github.com/no0dles/hammerkit/commit/d53809dfc43087f0a49abe1c83806dfc62d275f2))
+* **kubernetes:** a task's timeout doesn't count its wait for room under the quota ([#179](https://github.com/no0dles/hammerkit/issues/179)) ([303e9ad](https://github.com/no0dles/hammerkit/commit/303e9ad32672bdbae37e7b87a05af5f231c5bb0c))
+* **kubernetes:** mount a dependency's file a task lists in its src from the dependency ([#168](https://github.com/no0dles/hammerkit/issues/168)) ([e9a977b](https://github.com/no0dles/hammerkit/commit/e9a977baadb4e0de1ed853787c5cc7f6a1fb0034))
+* plan a mount without a target as the build file names it ([#176](https://github.com/no0dles/hammerkit/issues/176)) ([835c1f7](https://github.com/no0dles/hammerkit/commit/835c1f7082432717471263e4d93c27af7d056bb4))
+* print the endpoints of a service run that moved while asleep ([#172](https://github.com/no0dles/hammerkit/issues/172)) ([1cf2f9f](https://github.com/no0dles/hammerkit/commit/1cf2f9ffb4b0bc9da05000e2cfcb1b75828a3bda))
+* **remote:** say what to do when a run finds no build file, no branch, or a failed helper pod ([#178](https://github.com/no0dles/hammerkit/issues/178)) ([f4f7e87](https://github.com/no0dles/hammerkit/commit/f4f7e878f505641837843649811d1c7ecded0aef))
+* **server:** hold the kept claims of a run's tasks, not the whole branch ([06167ad](https://github.com/no0dles/hammerkit/commit/06167ad235b1b77b1de3fc15ea319cad73b87600))
+
+
+### Features
+
+* a service run from a sandbox starts on a cluster and follows its edits ([#189](https://github.com/no0dles/hammerkit/issues/189)) ([df44a45](https://github.com/no0dles/hammerkit/commit/df44a457751f1b07f3faa8de145f7ddf50f816ba))
+* extend for image builds and abstract bases ([#167](https://github.com/no0dles/hammerkit/issues/167)) ([0d897e5](https://github.com/no0dles/hammerkit/commit/0d897e5a5b3a4b223beddbc441aa9c5204c82e61))
+* fail on an undeclared secret provider only when a task that runs reads it ([#175](https://github.com/no0dles/hammerkit/issues/175)) ([1421997](https://github.com/no0dles/hammerkit/commit/1421997775a6f74bfe20e572815d8fd5e25f00de))
+* http and tcp healthchecks for services ([#166](https://github.com/no0dles/hammerkit/issues/166)) ([59b96b4](https://github.com/no0dles/hammerkit/commit/59b96b4dd5627f0114a36c1d03fdb93268916f4b))
+* observe reads every sandbox; the sandbox, build file and approval pages reworked ([#174](https://github.com/no0dles/hammerkit/issues/174)) ([cb5367a](https://github.com/no0dles/hammerkit/commit/cb5367abcf8b70a21c9ba88cc0005f661a05a89b))
+* page the dashboard's lists and their filters on the server ([#177](https://github.com/no0dles/hammerkit/issues/177)) ([8d46223](https://github.com/no0dles/hammerkit/commit/8d46223c4280bad771c5aa75ea97278e4a34b7c7))
+* **remote:** clients reconnect after a server restart ([#182](https://github.com/no0dles/hammerkit/issues/182)) ([f1276f0](https://github.com/no0dles/hammerkit/commit/f1276f0cbb218fa95d7a475c6c5c11ebd95b2f24))
+* **remote:** one-shot commands retry through a server restart ([#187](https://github.com/no0dles/hammerkit/issues/187)) ([0058139](https://github.com/no0dles/hammerkit/commit/005813987d5d4191dfc2daa6aadcaf33bf83eaf5))
+* **server:** a resumed run takes over its Kubernetes Jobs and services ([#184](https://github.com/no0dles/hammerkit/issues/184)) ([a63c853](https://github.com/no0dles/hammerkit/commit/a63c85310145a55625cc7706467f590354b02a38))
+* **server:** let a caller borrow quota above its share while the nodes have room ([ca17b9c](https://github.com/no0dles/hammerkit/commit/ca17b9c58a929427cbb5ce141dd4ba42ae620676))
+* **server:** runs resume after a server restart ([#183](https://github.com/no0dles/hammerkit/issues/183)) ([301e065](https://github.com/no0dles/hammerkit/commit/301e0659d1907b439f198b34525859928c5f4473))
+* **server:** sandbox commands run on over a server restart ([#186](https://github.com/no0dles/hammerkit/issues/186)) ([80186c9](https://github.com/no0dles/hammerkit/commit/80186c9082ae0ea62843728bf5c8ba0eabe2e3ab))
+
+
+### Performance Improvements
+
+* **sandbox:** sync a sandbox's edits straight into the service pod ([#191](https://github.com/no0dles/hammerkit/issues/191)) ([cc53fce](https://github.com/no0dles/hammerkit/commit/cc53fce120d7859b2f9d30fc1c55c1d059d6397d))
+
+# [2.1.0](https://github.com/no0dles/hammerkit/compare/v2.0.0...v2.1.0) (2026-11-29)
+
+
+### Features
+
+* **server:** public paths of an endpoint skip the server's sign-in ([#193](https://github.com/no0dles/hammerkit/issues/193)) ([6bed57d](https://github.com/no0dles/hammerkit/commit/6bed57d40f26f8590e4fae30d06ade747ab4f076))
+
+# [2.1.0-next.22](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.21...v2.1.0-next.22) (2026-11-29)
+
+
+### Bug Fixes
+
+* a sandbox's files pod is not reused and deleted under a request while it goes ([#190](https://github.com/no0dles/hammerkit/issues/190)) ([ee24498](https://github.com/no0dles/hammerkit/commit/ee24498681d61e2e5b753c0382f2a597df71d379)), closes [#189](https://github.com/no0dles/hammerkit/issues/189)
+
 # [2.1.0-next.21](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.20...v2.1.0-next.21) (2026-11-29)
 
 
