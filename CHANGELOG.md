@@ -1,3 +1,10 @@
+# [2.1.0-next.21](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.20...v2.1.0-next.21) (2026-11-29)
+
+
+### Bug Fixes
+
+* a sandbox write is refused when the file changed since the agent read it ([#192](https://github.com/no0dles/hammerkit/issues/192)) ([fafe5fa](https://github.com/no0dles/hammerkit/commit/fafe5fa50ec2831f5260e2dc593832123a282f23))
+
 # [2.1.0-next.20](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.19...v2.1.0-next.20) (2026-11-29)
 
 
