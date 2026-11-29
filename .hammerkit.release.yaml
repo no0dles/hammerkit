@@ -10,6 +10,10 @@
 # Every task runs at the commit of its run and takes no cache, so a run always
 # gives its output. The account of a task is the one that holds its token, see
 # https://hammerkit.dev/docs/remote-compute/accounts.
+#
+# No `network` on these tasks: the op secret is read in the task's Job, and this
+# server names no endpoints of op for the egress proxy (backend.providers.op.allow).
+# A limited network would cut op off, so the tasks keep an open network.
 
 tasks:
   release:version:
@@ -26,7 +30,6 @@ tasks:
       - from: 'op:op://hammerkit-release-patch/github-token/credential'
         account: release-patch
         env: GITHUB_TOKEN
-    network: { allow: [github.com, api.github.com, registry.npmjs.org] }
     cmds: [sh scripts/release.sh version]
     timeout: 15m
 
@@ -43,7 +46,6 @@ tasks:
       - from: 'op:op://hammerkit-release/github-token/credential'
         account: release
         env: GITHUB_TOKEN
-    network: { allow: [github.com, api.github.com, registry.npmjs.org] }
     cmds: [sh scripts/release.sh minor]
     timeout: 20m
 
@@ -60,6 +62,5 @@ tasks:
       - from: 'op:op://hammerkit-release-patch/github-token/credential'
         account: release-patch
         env: GITHUB_TOKEN
-    network: { allow: [github.com, api.github.com, registry.npmjs.org] }
     cmds: [sh scripts/release.sh patch]
     timeout: 20m
