@@ -1,4 +1,10 @@
-<<<<<<< origin/agent/tri-262-release-2-2-0
+# [2.1.0](https://github.com/no0dles/hammerkit/compare/v2.0.0...v2.1.0) (2026-11-29)
+
+
+### Features
+
+* **server:** public paths of an endpoint skip the server's sign-in ([#193](https://github.com/no0dles/hammerkit/issues/193)) ([6bed57d](https://github.com/no0dles/hammerkit/commit/6bed57d40f26f8590e4fae30d06ade747ab4f076))
+
 # [2.1.0-next.22](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.21...v2.1.0-next.22) (2026-11-29)
 
 
@@ -21,14 +27,10 @@
 * **sandbox:** sync a sandbox's edits straight into the service pod ([#191](https://github.com/no0dles/hammerkit/issues/191)) ([cc53fce](https://github.com/no0dles/hammerkit/commit/cc53fce120d7859b2f9d30fc1c55c1d059d6397d))
 
 # [2.1.0-next.19](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.18...v2.1.0-next.19) (2026-11-29)
-=======
-# [2.1.0](https://github.com/no0dles/hammerkit/compare/v2.0.0...v2.1.0) (2026-11-29)
->>>>>>> origin/master
 
 
 ### Features
 
-<<<<<<< origin/agent/tri-262-release-2-2-0
 * a service run from a sandbox starts on a cluster and follows its edits ([#189](https://github.com/no0dles/hammerkit/issues/189)) ([df44a45](https://github.com/no0dles/hammerkit/commit/df44a457751f1b07f3faa8de145f7ddf50f816ba))
 
 # [2.1.0-next.18](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.17...v2.1.0-next.18) (2026-11-28)
@@ -162,9 +164,6 @@
 ### Features
 
 * **server:** let a caller borrow quota above its share while the nodes have room ([ca17b9c](https://github.com/no0dles/hammerkit/commit/ca17b9c58a929427cbb5ce141dd4ba42ae620676))
-=======
-* **server:** public paths of an endpoint skip the server's sign-in ([#193](https://github.com/no0dles/hammerkit/issues/193)) ([6bed57d](https://github.com/no0dles/hammerkit/commit/6bed57d40f26f8590e4fae30d06ade747ab4f076))
->>>>>>> origin/master
 
 # [2.0.0](https://github.com/no0dles/hammerkit/compare/v1.26.0...v2.0.0) (2026-11-15)
 

@@ -27,17 +27,12 @@ import {
 import type { LogLine } from '../server/run-logs'
 import { formatDuration, formatSize } from '../utils/units'
 import type { Run } from '../server/runs'
-<<<<<<< origin/agent/tri-262-release-2-2-0
-import { parseEndpoint } from '../harness/service-tools'
+import { parseEndpoint, parsePublicPath } from '../harness/service-tools'
 import { showUrl } from '../harness/reconnect'
 import { dirname, join, posix, resolve } from 'path'
 import { mkdir, mkdtemp, rm } from 'fs/promises'
 import { tmpdir } from 'os'
 import { extractOutput } from '../utils/tar'
-=======
-import { parseEndpoint, parsePublicPath } from '../harness/service-tools'
-import { dirname } from 'path'
->>>>>>> origin/master
 import { getCheckKeys } from '../optimizer/check-keys'
 import type { ListedRun, Overview } from '../server/overview'
 import {
@@ -376,7 +371,6 @@ export function describePlan(plan: Record<string, PlanView>): string[] {
   ])
 }
 
-<<<<<<< origin/agent/tri-262-release-2-2-0
 // A path in the project, as the server names an output: relative, `/` separated, no `.` or
 // `..` in it. A file is written at it.
 export function isProjectPath(path: string): boolean {
@@ -478,8 +472,6 @@ export function describeArtifacts(
   ]
 }
 
-=======
->>>>>>> origin/master
 // The ref of a detached checkout: the one branch or tag of origin at its commit. The server
 // would also fetch the commit itself, but an account limited to some branches (`refs`) never
 // runs for a commit, and the run would not say where its code comes from. A branch and a tag
@@ -521,7 +513,6 @@ function describeMissingRef(
   )
 }
 
-<<<<<<< origin/agent/tri-262-release-2-2-0
 // A call the server refused, said as `callServer` says it: by the server and what it answered
 function describeRefusal(url: string, e: unknown): unknown {
   if (!(e instanceof SandboxClientError) || e.status === undefined || e.status === 401) {
@@ -531,8 +522,6 @@ function describeRefusal(url: string, e: unknown): unknown {
   return new ServerError(`${showUrl(url)} answered ${e.status}${said}`, e.status)
 }
 
-=======
->>>>>>> origin/master
 export function registerWorkCommands(remote: Command, context: WorkCommandContext): void {
   const { environment, buildFile, getServer, guarded, passthrough, fail } = context
 

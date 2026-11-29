@@ -141,11 +141,9 @@ export const runRequestSchema = z
       .array(z.object({ service: name, port: z.number().int().min(1).max(65535) }).strict())
       .max(MAX_ENDPOINTS)
       .default([]),
-<<<<<<< origin/agent/tri-262-release-2-2-0
     // the services that start again with the files of their sandbox after an edit of it; the
     // others keep the files they started with (see ServiceRunSpec.restart)
     restart: z.array(name).max(20).optional(),
-=======
     // paths of those endpoints that need no sign-in of the server, such as an app's own sign-in
     // for an MCP client; the run they are written for must be the one the run gets (see
     // refusePublicPaths), and the endpoint one the run publishes
@@ -164,7 +162,6 @@ export const runRequestSchema = z
       )
       .max(MAX_ENDPOINTS)
       .default([]),
->>>>>>> origin/master
   })
   .strict()
   .refine(
