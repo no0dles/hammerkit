@@ -1,3 +1,10 @@
+# [2.2.0-next.2](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.1...v2.2.0-next.2) (2026-11-29)
+
+
+### Features
+
+* **server:** read registry caches on every run, push only from trusted runs ([#194](https://github.com/no0dles/hammerkit/issues/194)) ([b83c8e2](https://github.com/no0dles/hammerkit/commit/b83c8e2b58729fb0f5a123e6056f16267eae363e))
+
 # [2.2.0-next.1](https://github.com/no0dles/hammerkit/compare/v2.1.0...v2.2.0-next.1) (2026-11-29)
 
 
