@@ -3,7 +3,8 @@ name: docker-publish
 # native runner — building arm64 under QEMU on an x64 runner took hours — and a
 # final job joins both digests into one tag.
 on:
-  # from the release workflow (push.yaml)
+  # from the publish workflow (push.yaml), which checks the tag first. There is no
+  # dispatch of its own: a re-publish runs push.yaml from the tag.
   workflow_call:
     inputs:
       version:
@@ -15,23 +16,6 @@ on:
       next:
         required: true
         type: boolean
-  # by hand, to (re)publish the image of an existing release tag
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag to publish, e.g. v1.7.0'
-        required: true
-        type: string
-      latest:
-        description: 'Also move :latest (stable releases only)'
-        required: true
-        type: boolean
-        default: true
-      next:
-        description: 'Also move :next (the newest release only, prerelease or stable)'
-        required: true
-        type: boolean
-        default: false
 
 env:
   IMAGE: no0dles/hammerkit
@@ -50,9 +34,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
-        with:
-          # a dispatch builds the given tag; a release call builds its own ref
-          ref: ${{ inputs.tag || github.ref }}
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
       - name: Login to Docker Hub
@@ -101,11 +82,10 @@ jobs:
         working-directory: ${{ runner.temp }}/digests
         env:
           VERSION_INPUT: ${{ inputs.version }}
-          TAG_INPUT: ${{ inputs.tag }}
           LATEST: ${{ inputs.latest }}
           NEXT: ${{ inputs.next }}
         run: |
-          version="${VERSION_INPUT:-${TAG_INPUT#v}}"
+          version="$VERSION_INPUT"
           tags=(-t "$IMAGE:$version")
           if [ "$LATEST" = "true" ]; then
             tags+=(-t "$IMAGE:latest")

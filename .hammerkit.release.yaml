@@ -1,0 +1,65 @@
+# The release tasks a hammerkit server runs for .github/workflows/release.yaml. The
+# script they run is scripts/release.sh, which reads .releaserc.json.
+#
+# A standalone file, as .hammerkit.sandbox.yaml is: .hammerkit.yaml names the `ci`
+# registry cache, which a server refuses to publish. Publish it from the checkout
+# (and again after each change to it):
+#
+#   hammerkit remote publish --file .hammerkit.release.yaml
+#
+# Every task runs at the commit of its run and takes no cache, so a run always
+# gives its output. The account of a task is the one that holds its token, see
+# https://hammerkit.dev/docs/remote-compute/accounts.
+
+tasks:
+  release:version:
+    description: 'the version the next release would make, as next version: X.Y.Z or none; changes nothing'
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    mounts: [.]
+    cache: none
+    args: false
+    envs:
+      RUN_REF: ${HAMMERKIT_RUN_REF:-}
+      RUN_COMMIT: ${HAMMERKIT_RUN_COMMIT:-}
+    # semantic-release verifies that it can push with the token before it plans
+    secrets:
+      - from: 'op:op://hammerkit-release-patch/github-token/credential'
+        account: release-patch
+        env: GITHUB_TOKEN
+    network: { allow: [github.com, api.github.com, registry.npmjs.org] }
+    cmds: [sh scripts/release.sh version]
+    timeout: 15m
+
+  release:minor:
+    description: 'release a vX.Y.0 (a major or a minor), refused for any other version; waits for an approval'
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    mounts: [.]
+    cache: none
+    args: false
+    envs:
+      RUN_REF: ${HAMMERKIT_RUN_REF:-}
+      RUN_COMMIT: ${HAMMERKIT_RUN_COMMIT:-}
+    secrets:
+      - from: 'op:op://hammerkit-release/github-token/credential'
+        account: release
+        env: GITHUB_TOKEN
+    network: { allow: [github.com, api.github.com, registry.npmjs.org] }
+    cmds: [sh scripts/release.sh minor]
+    timeout: 20m
+
+  release:patch:
+    description: release a patch or a prerelease (X.Y.Z-next.N), refused for a vX.Y.0
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    mounts: [.]
+    cache: none
+    args: false
+    envs:
+      RUN_REF: ${HAMMERKIT_RUN_REF:-}
+      RUN_COMMIT: ${HAMMERKIT_RUN_COMMIT:-}
+    secrets:
+      - from: 'op:op://hammerkit-release-patch/github-token/credential'
+        account: release-patch
+        env: GITHUB_TOKEN
+    network: { allow: [github.com, api.github.com, registry.npmjs.org] }
+    cmds: [sh scripts/release.sh patch]
+    timeout: 20m
