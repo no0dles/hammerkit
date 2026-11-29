@@ -974,9 +974,15 @@ describe('EndpointGateway', () => {
         },
       })
       await until(() => registry.get(alice, run.id)?.state === 'up')
-      // anonymous requests keep nothing awake: the run sleeps on its sleepTtl all the same
+      // anonymous requests keep nothing awake: the run sleeps on its sleepTtl all the same. A
+      // request may land after the run fell asleep (a slow runner), then it gets the plain page of
+      // a sleeping run; either way it is not renewed, which is what the asleep state below shows.
       for (let i = 0; i < 100 && registry.get(alice, run.id)?.state !== 'asleep'; i++) {
-        expect((await get(sleepy, '/mcp')).status).toBe(200)
+        const answer = await get(sleepy, '/mcp')
+        expect([200, 503]).toContain(answer.status)
+        if (answer.status === 503) {
+          expect(answer.body).not.toContain('alice')
+        }
         await new Promise((resolve) => setTimeout(resolve, 20))
       }
       expect(registry.get(alice, run.id)?.state).toBe('asleep')
