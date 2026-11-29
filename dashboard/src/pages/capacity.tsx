@@ -22,7 +22,7 @@ export function CapacityMeters({ capacity }: { capacity: Capacity }) {
     const requested = runs.requested[kind]
     const usedAll = machines?.used?.[kind]
     // what the bar shows: on Kubernetes what runs requested, on a host what they use
-    const value = kubernetes ? requested ?? used : used ?? usedAll
+    const value = kubernetes ? (requested ?? used) : (used ?? usedAll)
     // the parts of it, on hover
     const lines = [
       requested !== undefined && kubernetes ? `runs requested ${format(requested)}` : '',
@@ -111,7 +111,13 @@ export function CapacitySection() {
     ) : use.kind === 'sandbox' ? (
       <>
         <div>
-          Sandbox{use.sandbox ? <> <Code>{use.sandbox}</Code></> : null}
+          Sandbox
+          {use.sandbox ? (
+            <>
+              {' '}
+              <Code>{use.sandbox}</Code>
+            </>
+          ) : null}
         </div>
         <Explain>
           It holds the files of a sandbox and runs the commands you start in it. It stays until its owner deletes the

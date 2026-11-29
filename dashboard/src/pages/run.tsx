@@ -476,7 +476,7 @@ function Tasks({ run, full, now }: { run: FullRun | ListedRun; full: boolean; no
   const ended = tasks.filter((name) => ['succeeded', 'failed', 'cached'].includes(ran.get(name)?.status ?? ''))
   const cachedCount = ended.filter((name) => ran.get(name)?.status === 'cached').length
   const executedMs = ended.reduce(
-    (sum, name) => sum + (ran.get(name)?.status === 'cached' ? 0 : ran.get(name)?.durationMs ?? 0),
+    (sum, name) => sum + (ran.get(name)?.status === 'cached' ? 0 : (ran.get(name)?.durationMs ?? 0)),
     0
   )
   const graphNote = [
@@ -744,7 +744,7 @@ function Timeline({
     }
     // a task taken from the cache says when, not since when: a marker at that moment
     const marker = row?.status === 'cached'
-    const at = marker ? row.finishedAt ?? row.startedAt : row?.startedAt
+    const at = marker ? (row.finishedAt ?? row.startedAt) : row?.startedAt
     if (!row || !at || !Number.isFinite(Date.parse(at))) {
       continue
     }
@@ -762,12 +762,10 @@ function Timeline({
           : start + (row.durationMs ?? 0)
     // the clocks of a cluster say seconds: what is outside the task is cut off
     const commands = row.commands
-      ?.map(
-        ({ startedAt, finishedAt }): Interval => [
-          Math.max(start, Date.parse(startedAt)),
-          Math.min(end, Date.parse(finishedAt)),
-        ]
-      )
+      ?.map(({ startedAt, finishedAt }): Interval => [
+        Math.max(start, Date.parse(startedAt)),
+        Math.min(end, Date.parse(finishedAt)),
+      ])
       .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b >= a)
     bars.push({
       name,
@@ -825,7 +823,7 @@ function Timeline({
     firstRan,
     Math.max(first, ...cached.filter((bar) => bar.end <= firstRan).map((bar) => bar.end))
   )
-  const checkedFrom = phases.length ? Math.max(...phases.map((phase) => phase.interval[1])) : started ?? from
+  const checkedFrom = phases.length ? Math.max(...phases.map((phase) => phase.interval[1])) : (started ?? from)
   const checking: Interval | undefined = checked > checkedFrom ? [checkedFrom, checked] : undefined
   const checkingMs = checking ? checking[1] - checking[0] : 0
   const checkingLabel = phases.length ? 'cache check' : 'prepare'
@@ -879,9 +877,12 @@ function Timeline({
     ) : null
   const took = (interval: Interval) => span(interval[1] - interval[0]) || '0s'
   return (
-    <Section title="Timeline" note={`${span(total)} since ${woken ? `woken${run.wakes && run.wakes > 1 ? ` (${run.wakes}×)` : ''}` : 'submitted'}${
+    <Section
+      title="Timeline"
+      note={`${span(total)} since ${woken ? `woken${run.wakes && run.wakes > 1 ? ` (${run.wakes}×)` : ''}` : 'submitted'}${
         run.finishedAt ? ' until finished' : ''
       }`}
+    >
       <Card>
         {/* where it went, once over the run; the legend of the lines too */}
         <ul className="mb-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-stone-600 dark:text-stone-300">
