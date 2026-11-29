@@ -1,3 +1,10 @@
+# [2.1.0-next.19](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.18...v2.1.0-next.19) (2026-11-29)
+
+
+### Features
+
+* a service run from a sandbox starts on a cluster and follows its edits ([#189](https://github.com/no0dles/hammerkit/issues/189)) ([df44a45](https://github.com/no0dles/hammerkit/commit/df44a457751f1b07f3faa8de145f7ddf50f816ba))
+
 # [2.1.0-next.18](https://github.com/no0dles/hammerkit/compare/v2.1.0-next.17...v2.1.0-next.18) (2026-11-28)
 
 
