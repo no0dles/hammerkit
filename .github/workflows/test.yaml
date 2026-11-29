@@ -275,8 +275,8 @@ jobs:
         uses: ./.github/actions/hammerkit-push
         with:
           tasks: test:${{ matrix.suite }}
-      # The coverage job below merges the reports of both suites.
-      # docker has two reports (docker-unit and docker), kubernetes one
+      # The reports are kept as artifacts: docker has two (docker-unit and docker),
+      # kubernetes one. Nothing in this workflow reads them.
       - name: Keep the coverage reports
         uses: actions/upload-artifact@v5
         with:
