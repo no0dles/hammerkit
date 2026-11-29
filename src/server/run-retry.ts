@@ -1,6 +1,14 @@
 import { isFinal, Run } from './runs'
 import { RunRequest, runRequestSchema } from './run-request'
 
+// The public paths of the endpoints of a service run, for the run started again under its name
+function publicPathsOf(up: NonNullable<Run['up']>) {
+  const { name } = up
+  return up.endpoints.flatMap(({ service, port, publicPaths }) =>
+    publicPaths ? [{ run: name, service, port, paths: publicPaths }] : []
+  )
+}
+
 /**
  * A retry (`POST /v1/runs/<id>/retry`) is the request the run was started with, sent again by
  * who retries it: the same published build file, tasks or services, settings and arguments,
@@ -40,9 +48,7 @@ export function getRetryRequest(run: Run, owner: boolean): { request: RunRequest
           ...(run.up.sleepTtl ? { sleepTtl: `${run.up.sleepTtl}ms` } : {}),
           name: run.up.name,
           endpoints: run.up.endpoints.map(({ service, port }) => ({ service, port })),
-          publicPaths: run.up.endpoints.flatMap(({ service, port, publicPaths }) =>
-            publicPaths ? [{ run: run.up?.name ?? '', service, port, paths: publicPaths }] : []
-          ),
+          publicPaths: publicPathsOf(run.up),
         }
       : {}),
   })

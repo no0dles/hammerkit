@@ -1,8 +1,24 @@
-// What a public path of an endpoint is written as: a path of plain segments, of letters, digits
-// and . _ ~ -, such as /mcp or /.well-known. Paths that need no sign-in of the server are for
-// an app's own sign-in, which a client such as an MCP client makes without the server's.
-export const PUBLIC_PATH_PATTERN = /^\/[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)*$/
-const PLAIN_SEGMENT = /^[A-Za-z0-9._~-]*$/
+// A segment of a path a public path or a request is made of: letters, digits and . _ ~ -
+const SEGMENT = /^[A-Za-z0-9._~-]+$/
+const isDotSegment = (segment: string) => segment === '.' || segment === '..'
+
+/**
+ * Why a configured public path (such as `/mcp` or `/.well-known`) can not be one, or null
+ * when it can. It is a path of plain segments with no `.` or `..`, and never the server's own.
+ */
+export function publicPathProblem(path: string): string | null {
+  const segments = path.slice(1).split('/')
+  if (!path.startsWith('/') || segments.some((segment) => !SEGMENT.test(segment))) {
+    return 'expected a path like /mcp or /.well-known, with letters, digits, . _ ~ - and /'
+  }
+  if (segments.some(isDotSegment)) {
+    return 'a public path has no . or .. segment'
+  }
+  if (segments[0] === '.hammerkit') {
+    return "the server's own paths can not be public"
+  }
+  return null
+}
 
 /**
  * Whether a request for `target` (the request target, query included) is for one of the
@@ -20,14 +36,11 @@ export function isPublicPath(publicPaths: readonly string[] | undefined, target:
     return false
   }
   const segments = path.slice(1).split('/')
+  // a trailing slash is an empty last segment, which a request may end with
   const plain = segments.every(
-    (segment, index) =>
-      (segment !== '' || index === segments.length - 1) &&
-      PLAIN_SEGMENT.test(segment) &&
-      segment !== '.' &&
-      segment !== '..'
+    (segment, index) => (segment !== '' || index === segments.length - 1) && (segment === '' || SEGMENT.test(segment))
   )
-  if (!plain) {
+  if (!plain || segments.some(isDotSegment)) {
     return false
   }
   return publicPaths.some((publicPath) => {

@@ -1,4 +1,27 @@
-import { isPublicPath } from './public-paths'
+import { isPublicPath, publicPathProblem } from './public-paths'
+
+describe('publicPathProblem', () => {
+  it('takes a plain path, which is what a public path is written as', () => {
+    expect(publicPathProblem('/mcp')).toBeNull()
+    expect(publicPathProblem('/.well-known/oauth-protected-resource/mcp')).toBeNull()
+  })
+
+  it('says what is wrong with a path that is not plain', () => {
+    expect(publicPathProblem('/')).toMatch(/expected a path like/)
+    expect(publicPathProblem('mcp')).toMatch(/expected a path like/)
+    expect(publicPathProblem('/mcp/')).toMatch(/expected a path like/)
+    expect(publicPathProblem('/mcp//x')).toMatch(/expected a path like/)
+    expect(publicPathProblem('/mcp?x')).toMatch(/expected a path like/)
+    expect(publicPathProblem('/mcp/%2e%2e')).toMatch(/expected a path like/)
+    expect(publicPathProblem('/mcp/..')).toBe('a public path has no . or .. segment')
+    expect(publicPathProblem('/mcp/./x')).toBe('a public path has no . or .. segment')
+  })
+
+  it("refuses the server's own paths", () => {
+    expect(publicPathProblem('/.hammerkit')).toBe("the server's own paths can not be public")
+    expect(publicPathProblem('/.hammerkit/status')).toBe("the server's own paths can not be public")
+  })
+})
 
 describe('isPublicPath', () => {
   const paths = ['/mcp', '/.well-known']

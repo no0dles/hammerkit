@@ -6,6 +6,7 @@ import {
   mayOpenEndpoints,
   refuseEndpoints,
   refusePublicPaths,
+  refusePublicSecrets,
   toRunEndpoints,
 } from './service-runs'
 import { refuseWake, runsTheSame } from './server'
@@ -149,6 +150,31 @@ describe('service run names and hosts', () => {
       false
     )
     expect(mayOpenEndpoints(grant, { source: { type: 'upload', snapshot: 's' } as any })).toBe(false)
+  })
+})
+
+describe('refusePublicSecrets', () => {
+  const plan = (item: Partial<TaskPlan>) => ({ kind: 'service', ports: ['8080:80'], secrets: [], ...item }) as TaskPlan
+  const publicWeb = { publicPaths: [{ run: 'pr-12', service: 'web', port: 80, paths: ['/mcp'] }] }
+
+  it('refuses public paths of a service that reads a secret, whatever runs.secretNetwork says', () => {
+    const web = plan({ secrets: [{ from: 'gcp:key', account: 'dev', target: 'env:KEY' }] as any })
+    expect(refusePublicSecrets(publicWeb, { web })).toBe(
+      'web reads the secret env:KEY: it can not have public paths on this server, a path open without a sign-in could show it'
+    )
+  })
+
+  it('refuses public paths of a service that depends on what reads a secret', () => {
+    const seed = plan({ secrets: [{ from: 'gcp:key', account: 'dev', target: 'env:KEY' }] as any })
+    const web = plan({ deps: ['seed'] })
+    expect(refusePublicSecrets(publicWeb, { web, seed })).toMatch(
+      /^web depends on seed, which reads the secret env:KEY/
+    )
+  })
+
+  it('allows public paths of a service that reads no secret, and none when there are none', () => {
+    expect(refusePublicSecrets(publicWeb, { web: plan({}) })).toBeNull()
+    expect(refusePublicSecrets({ publicPaths: [] }, { web: plan({}) })).toBeNull()
   })
 })
 
@@ -447,5 +473,25 @@ describe('runsTheSame', () => {
     expect(runsTheSame(run, { ...next, up: { ...next.up, endpoints: [] } })).toBe(false)
     expect(runsTheSame(run, { ...next, up: { ...next.up, sleepTtl: undefined } })).toBe(false)
     expect(runsTheSame({ ...run, source: { type: 'sandbox', id: 'sbx' } }, next)).toBe(false)
+  })
+
+  it('replaces a run whose endpoints have other public paths, or none', () => {
+    const open = [{ ...endpoints[0], publicPaths: ['/mcp'] }]
+    const withPaths = { ...run, up: { ...run.up, endpoints: open } }
+    expect(runsTheSame(withPaths, { ...next, up: { ...next.up, endpoints: open } })).toBe(true)
+    expect(runsTheSame(withPaths, next)).toBe(false)
+    expect(runsTheSame(run, { ...next, up: { ...next.up, endpoints: open } })).toBe(false)
+    expect(
+      runsTheSame(
+        { ...run, up: { ...run.up, endpoints: [{ ...endpoints[0], publicPaths: ['/mcp'] }] } },
+        { ...next, up: { ...next.up, endpoints: [{ ...endpoints[0], publicPaths: ['/mcp', '/.well-known'] }] } }
+      )
+    ).toBe(false)
+  })
+
+  it('keeps the public paths of a run the same whatever order they are written in', () => {
+    const one = { ...run, up: { ...run.up, endpoints: [{ ...endpoints[0], publicPaths: ['/a', '/b'] }] } }
+    const other = { ...next, up: { ...next.up, endpoints: [{ ...endpoints[0], publicPaths: ['/b', '/a'] }] } }
+    expect(runsTheSame(one, other)).toBe(true)
   })
 })

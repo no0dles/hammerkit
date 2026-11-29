@@ -3,7 +3,7 @@ import { parseDuration } from '../utils/units'
 import { HASH_PATTERN } from '../remote/bundle'
 import { normalizeRepo } from './repo'
 import { SANDBOX_ID_PATTERN } from './runs'
-import { PUBLIC_PATH_PATTERN } from './public-paths'
+import { publicPathProblem } from './public-paths'
 
 const name = z.string().min(1).max(200)
 
@@ -20,20 +20,17 @@ export const MAX_PUBLIC_PATHS = 10
 export const MAX_ARGS = 100
 export const MAX_ARGS_BYTES = 16 * 1024
 
+// a path of an endpoint that needs no sign-in of the server, see isPublicPath
+const publicPath = z.string().superRefine((path, ctx) => {
+  const problem = publicPathProblem(path)
+  if (problem) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem })
+  }
+})
+
 // What `POST /v1/runs` takes. Who is asking and which accounts they may use is
 // decided from the token, never from this body; the accounts a run uses are those
 // its secrets are read as, which the server derives from the published build file.
-// a path of an endpoint that needs no sign-in of the server, see isPublicPath; the server's own
-// paths are never public
-const publicPath = z
-  .string()
-  .regex(PUBLIC_PATH_PATTERN, 'expected a path like /mcp or /.well-known, with letters, digits, . _ ~ - and /')
-  .refine(
-    (path) => !path.split('/').some((segment) => segment === '.' || segment === '..'),
-    'a public path has no . or .. segment'
-  )
-  .refine((path) => path.split('/')[1] !== '.hammerkit', "the server's own paths can not be public")
-
 const duration = z.string().refine((value) => {
   try {
     parseDuration(value)
