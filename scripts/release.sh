@@ -93,7 +93,8 @@ case "$mode" in
     ;;
   minor | patch)
     semantic_release_log
-    if grep -q 'dry-run mode' "$log"; then
+    # semantic-release's own line when it dry-runs (index.js:44 in 25.0.9)
+    if grep -q 'running in dry-run mode' "$log"; then
       echo "semantic-release ran in dry-run mode: nothing was released" >&2
       exit 1
     fi

@@ -19,6 +19,9 @@ jobs:
         uses: actions/checkout@v5
         with:
           persist-credentials: false
+          # the tags of the history: a patch needs the minor tag of its line
+          fetch-depth: 0
+          fetch-tags: true
       - name: Resolve version from tag
         id: version
         run: |
@@ -37,10 +40,29 @@ jobs:
             echo "::error::$GITHUB_REF publishes $VERSION, but package.json at its commit says $PACKAGE_VERSION"
             exit 1
           fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           if [[ "$VERSION" == *-* ]]; then
             PREID=${VERSION#*-}   # e.g. alpha.0
             PREID=${PREID%%.*}    # e.g. alpha
+            # the npm tag of a prerelease is its preid: latest would make it the latest release
+            if [ "$PREID" = latest ]; then
+              echo "::error::$GITHUB_REF has the preid latest: npm would publish it as the latest release. Use another preid"
+              exit 1
+            fi
+          elif [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([1-9][0-9]*)$ ]]; then
+            # a patch (Z > 0) publishes only once the minor tag of its line, vX.Y.0, is in its history.
+            # A minor or a major is released with an approval (release:minor), a patch is not
+            LINE="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.0"
+            if ! git rev-parse -q --verify "refs/tags/$LINE" >/dev/null; then
+              echo "::error::$GITHUB_REF is a patch of a line whose minor tag $LINE does not exist: release $LINE first (release:minor)"
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "refs/tags/$LINE" HEAD; then
+              echo "::error::$GITHUB_REF is not made on top of $LINE: a patch has to come after its minor release"
+              exit 1
+            fi
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *-* ]]; then
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
             echo "npm_tag=$PREID" >> "$GITHUB_OUTPUT"
           else

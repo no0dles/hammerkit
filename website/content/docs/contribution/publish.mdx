@@ -64,7 +64,8 @@ Before you press **Approve** on a `release:minor` run in the dashboard, check th
   you expect: the `next version:` line of the `release:version` step of the same workflow run
   (the release job of `release.yaml`) shows the version it computed for that commit,
 - the run was requested by the GitHub Actions job of `release.yaml` on master, not by an agent or
-  by a person's shell.
+  by a person's shell,
+- its ref is `master` (or the release branch), not a feature branch or a commit.
 
 ## Setup and recovery
 
@@ -82,6 +83,9 @@ Before you press **Approve** on a `release:minor` run in the dashboard, check th
 * The repository's releases are immutable, so the release is created together with its binaries
   and cannot be edited afterwards. If publishing fails before the release exists, fix the cause and
   re-run it from the tag: *Actions → publish → Run workflow*, choosing the `vX.Y.Z` tag as the ref.
+* A patch tag (`vX.Y.Z`, Z > 0) publishes only when the minor tag of its line, `vX.Y.0`, exists and is
+  in its history. `push.yaml` refuses it otherwise, before any publish job. A prerelease whose preid
+  is `latest` is refused too, since npm would publish it as the latest release.
 * Prereleases on the release branch (`X.Y.Z-next.N`) are released by `release:patch` like a patch.
   A hand-made `alpha` prerelease (`1.12.0-alpha.0`) is still cut by hand with
   `npm version prerelease --preid alpha` and `git push origin --follow-tags`; the npm dist-tag
