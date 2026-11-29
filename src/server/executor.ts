@@ -32,6 +32,7 @@ import { toNetworkSchema } from '../planner/work-network'
 import Dockerode from 'dockerode'
 import { createDockerClient } from '../executer/execute-docker'
 import { runPlanningEnvironment, withRunSource } from './run-source-environment'
+import type { CachePushCredential } from '../cache/backends/registry/push-credentials'
 import { ARTIFACTS_MANIFEST, ArtifactsManifest, LOCAL_TASKS_REFUSAL, refuseArtifacts } from './run-artifacts'
 
 // `.git` as a file system may read it: any case, and a name Windows reads without its
@@ -74,6 +75,11 @@ export interface HostExecutorOptions {
   cache: string
   // the command that starts the process of a run, see defaultWorker
   worker?: string[]
+  // the registry a run writes its cache to, and with which credential: set for a trusted run
+  // only (cache-push.ts), null for any other, which then only reads the caches of its build file
+  cachePush?: (run: Run) => CachePushCredential | null
+  // the registry hosts a run may read its caches from, handed to its process (`cache.registries`)
+  cacheRegistries?: string[]
   // the sandboxes runs may work on, and what such a run may do
   sandboxes?: SandboxRunOptions
   // where container tasks run when not on this machine's docker daemon
@@ -146,6 +152,14 @@ export function cacheNamespace(run: Run): string {
     ? `ref\0${(run.source as { repo: string }).repo}`
     : `${kind}\0${run.owner.iss}\0${run.owner.sub}`
   return `${kind}-${createHash('sha256').update(key).digest('hex').slice(0, 24)}`
+}
+
+// The local cache of a run that pushes to a registry (ADR-0010). Only the runs that push write it,
+// and a pushing run restores from it and from the registry, never from the cache the other runs of
+// the repository share: what an untrusted run left there is no result to push.
+export function pushCacheNamespace(run: Run): string {
+  const key = `push\0${(run.source as { repo: string }).repo}`
+  return `push-${createHash('sha256').update(key).digest('hex').slice(0, 24)}`
 }
 
 // The docker volumes of a run's services are its caller's, within the cache's source trust:
@@ -501,7 +515,10 @@ export class HostExecutor implements RunExecutor {
 
       const home = join(root, 'home')
       await mkdir(home, { recursive: true })
-      const cache = join(this.options.cache, cacheNamespace(run))
+      // a run writes a registry cache only with the server's credential for it (ADR-0010); a run
+      // that does has a local cache of its own, which no other run writes
+      const push = this.options.cachePush?.(run) ?? null
+      const cache = join(this.options.cache, push ? pushCacheNamespace(run) : cacheNamespace(run))
       await mkdir(cache, { recursive: true })
       const placement = this.options.placement
       const namespaceStarted = new Date()
@@ -516,6 +533,8 @@ export class HostExecutor implements RunExecutor {
             ...input,
             tasks: run.tasks,
             options: run.options,
+            ...(push ? { cachePush: push } : {}),
+            cacheRegistries: this.options.cacheRegistries ?? [],
             accounts: run.accounts,
             volumeScope: volumeScope(run, this.options.directory),
             ...(isCheckRun(run) ? { check: true } : {}),

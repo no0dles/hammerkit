@@ -10,6 +10,7 @@ import { detectPlatform, getSandboxRuntimes, getSecretCatalog, getServerAccounts
 import { DiscoveryDocument, DISCOVERY_PATH, SERVER_PROTOCOL } from './discovery'
 import { displayName, Principal, quote, TokenError, TokenVerifier, TokenVerifierOptions } from './oauth'
 import { decideRun, endpointLevel, getGrant, mayRun, sandboxPushBranches } from './policy'
+import { cachePushOf, cacheRegistriesOf } from './cache-push'
 import { matchesAnyRepo } from './repo'
 import { FileRunStore } from './run-store'
 import {
@@ -566,6 +567,9 @@ function listRun(registry: RunRegistry, definitions: DefinitionStore, viewer: Vi
 // where in its repository the build file of a version is
 const entryOf = (definitions: DefinitionStore) => (definition: string) => definitions.find(definition)?.entry
 
+// a full commit hash, 40 or 64 hex digits: the ref of a run that names its commit
+const FULL_COMMIT = /^[0-9a-f]{40}([0-9a-f]{24})?$/i
+
 async function submitRun(
   config: ServerConfig,
   registry: RunRegistry,
@@ -883,7 +887,21 @@ async function startRun(
         send(res, 409, { error })
         return
       }
-      source = { type: 'ref', repo: request.source.repo, ref: request.source.ref, commit }
+      // a branch at that commit, or a tag or a commit: only a branch's run may write a cache. A
+      // full commit names no branch, whatever the repository says of it.
+      const branch = FULL_COMMIT.test(request.source.ref)
+        ? false
+        : await repos.resolve(request.source.repo, request.source.ref, undefined, 'branch').then(
+            (found) => found === commit,
+            () => false
+          )
+      source = {
+        type: 'ref',
+        repo: request.source.repo,
+        ref: request.source.ref,
+        commit,
+        ...(branch ? { branch: true as const } : {}),
+      }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
       log(`refuse run iss=${principal.iss} sub=${principal.sub}: ${message}`)
@@ -1295,6 +1313,8 @@ export async function startServer(
     },
     policy: {
       envs: config.runs.env.allow,
+      // the registries a build file's cache may name: the operator's, see cache-push.ts
+      cacheRegistries: cacheRegistriesOf(config),
       reserved: getServerAccounts(config),
       runtimes: config.runtimes,
       backend: config.backend.type,
@@ -1405,6 +1425,9 @@ export async function startServer(
       syncFailed: (runId: string): void => sandboxSync.failed(runId),
     },
     localTasksOnHost,
+    // the registry a trusted run writes its cache to, with the password of this server's environment
+    cachePush: (run: Run) => cachePushOf(run, config, environment.processEnvs),
+    cacheRegistries: cacheRegistriesOf(config),
     ...(config.backend.type === 'host' && config.backend.capabilities
       ? { capabilityRuntime: config.backend.capabilities.runtime }
       : {}),

@@ -28,6 +28,7 @@ import { getArgumentsTarget } from '../planner/utils/task-arguments'
 import { exceedsNetwork, formatNetwork, isLimitedNetwork, toNetworkSchema, WorkNetwork } from '../planner/work-network'
 import { RUN_SOURCE_ENVS } from '../environment/run-source-envs'
 import { requireReadableSecrets } from '../secrets/prefetch-secrets'
+import { parseRegistryReference, RegistryReference } from '../cache/backends/registry/registry-reference'
 
 export class DefinitionError extends Error {}
 
@@ -97,6 +98,9 @@ export interface InspectedBundle {
 export interface PlanPolicy {
   // the variables of the server an `env:NAME` secret may read
   envs: string[]
+  // the registry hosts a build file's cache may name (`cache.registries`, and each `cache.push`
+  // rule's); none when left out, so a build file names no registry
+  cacheRegistries?: string[]
   // where the operator lists them, for the message; `runs.env.allow` when left out
   envsFrom?: string
   // the variables of the server a build file's `$NAME` and `${NAME}` may read besides the
@@ -204,12 +208,33 @@ function checkGitSource(
 }
 
 // What a build file may not name on a server: the places it would run or store things
-// are the operator's. The docker host, a Kubernetes cluster and a remote cache are
-// credentials of the machine, not of the build file, and a project file that could carry
-// them could send runs, or the cache, anywhere.
+// are the operator's. The docker host and a Kubernetes cluster are credentials of the machine,
+// not of the build file, and a project file that could carry them could send runs anywhere. A
+// remote cache is named by the build file only as a registry, which the server reads, and writes
+// with its own credential for it (cache.push, ADR-0010).
 // A file a server leaves out (`publish: false`) is not checked, and neither is a service
 // with `publish: false`: what is left out is never run there.
-function findHostProblems(files: { [path: string]: string }): string[] {
+// What a registry cache a build file names needs to be on a server: a reference that parses, over
+// https (a localhost registry is http, so refused), on a host the operator allows. Null when it is.
+function checkRegistry(repository: string, allowed: string[]): string | null {
+  let reference: RegistryReference
+  try {
+    reference = parseRegistryReference(repository)
+  } catch (e) {
+    return getErrorMessage(e)
+  }
+  if (reference.insecure) {
+    return 'a server keeps its own cache, a build file names no path, s3 bucket or insecure registry (localhost is http)'
+  }
+  if (!allowed.includes(reference.host)) {
+    return `registry ${reference.host} is not one of the registries this server reads (cache.registries: ${
+      allowed.join(', ') || 'none'
+    })`
+  }
+  return null
+}
+
+function findHostProblems(files: { [path: string]: string }, allowed: string[]): string[] {
   const problems: string[] = []
   for (const [path, content] of Object.entries(files)) {
     let document: any
@@ -227,9 +252,22 @@ function findHostProblems(files: { [path: string]: string }): string[] {
       )
     }
     for (const [name, cache] of Object.entries<any>(document.caches ?? {})) {
-      if (cache?.backend?.type !== 'local' || cache.backend.path !== undefined) {
-        problems.push(`${path}: caches.${name}: a server keeps its own cache, a build file names no backend or path`)
+      const backend = cache?.backend
+      if (backend?.type === 'local' && backend.path === undefined) {
+        continue
       }
+      // a registry is read over https from a host the operator allows; the server writes it only
+      // as a trusted run (cache.push), so the build file names no credential
+      if (backend?.type === 'registry' && typeof backend.repository === 'string' && !backend.insecure) {
+        const problem = checkRegistry(backend.repository, allowed)
+        if (problem) {
+          problems.push(`${path}: caches.${name}: ${problem}`)
+        }
+        continue
+      }
+      problems.push(
+        `${path}: caches.${name}: a server keeps its own cache, a build file names no path, s3 bucket or insecure registry`
+      )
     }
     for (const [name, service] of Object.entries<any>(document.services ?? {})) {
       if (
@@ -619,7 +657,10 @@ export async function planBundle(
           ),
       })
       if (options.policy) {
-        const problems = findHostProblems(publishedBundleFiles(bundle, directory, scope))
+        const problems = findHostProblems(
+          publishedBundleFiles(bundle, directory, scope),
+          options.policy.cacheRegistries ?? []
+        )
         if (problems.length > 0) {
           throw new DefinitionError(problems.join('\n'))
         }
