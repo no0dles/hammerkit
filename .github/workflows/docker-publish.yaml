@@ -30,6 +30,8 @@ env:
 
 jobs:
   build:
+    # a stable release (or latest) waits for the release environment; a prerelease uses next
+    environment: ${{ (inputs.latest || !contains(inputs.version || inputs.tag, '-')) && 'release' || 'next' }}
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +77,7 @@ jobs:
   merge:
     needs: build
     runs-on: ubuntu-latest
+    environment: ${{ (inputs.latest || !contains(inputs.version || inputs.tag, '-')) && 'release' || 'next' }}
     steps:
       - name: Download digests
         uses: actions/download-artifact@v5

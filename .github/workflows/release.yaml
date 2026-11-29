@@ -4,6 +4,7 @@ name: release
 # bumps package.json, writes CHANGELOG.md and tags vX.Y.Z (config:
 # .releaserc.json), then starts push.yaml for the tag, which creates the GitHub
 # release together with its binaries.
+# A push to master waits for the release environment (approval) before it tags.
 # The release branch of #106 publishes prereleases (X.Y.Z-next.N: npm tag next,
 # no Docker latest); remove it here and in .releaserc.json before #106 merges.
 on:
@@ -19,6 +20,7 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    environment: ${{ github.ref == 'refs/heads/master' && 'release' || 'next' }}
     steps:
       - uses: actions/checkout@v5
         with:
