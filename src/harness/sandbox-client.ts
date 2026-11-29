@@ -179,6 +179,8 @@ export interface RunTaskOptions {
 export interface ServiceRunRequest {
   services: string[]
   endpoints?: { service: string; port: number }[]
+  // paths of endpoints that need no sign-in of the server, see parsePublicPath
+  publicPaths?: { run: string; service: string; port: number; paths: string[] }[]
   ttl?: string
   sleepTtl?: string
   name?: string
@@ -409,6 +411,7 @@ export class SandboxClient {
       definition: this.build.hash,
       services: request.services,
       endpoints: request.endpoints ?? [],
+      ...(request.publicPaths?.length ? { publicPaths: request.publicPaths } : {}),
       ...(request.ttl ? { ttl: request.ttl } : {}),
       ...(request.sleepTtl ? { sleepTtl: request.sleepTtl } : {}),
       ...(request.name ? { name: request.name } : {}),

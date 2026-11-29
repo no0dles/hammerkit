@@ -1,7 +1,11 @@
 {
   "name": "hammerkit",
   "description": "Containerized build tool with incremental caching that runs the same build file locally, in Docker and on Kubernetes.",
+<<<<<<< origin/agent/tri-262-release-2-2-0
   "version": "2.1.0-next.22",
+=======
+  "version": "2.1.0",
+>>>>>>> origin/master
   "keywords": [
     "build",
     "build-tool",
