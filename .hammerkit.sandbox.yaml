@@ -17,7 +17,7 @@ services:
     envs:
       HAMMERKIT_MOCK: "1"
     ports: [5173]
-    cmd: sh -c "cd dashboard && npx vite --host 0.0.0.0 --port 5173"
+    cmd: dashboard/node_modules/.bin/vite dashboard --host 0.0.0.0 --port 5173
     network: none
 
 tasks:
@@ -31,7 +31,7 @@ tasks:
     generates:
       - dashboard/node_modules
     args: false
-    cmds: [sh -c "cd dashboard && npm ci --no-audit --no-fund"]
+    cmds: [npm ci --prefix dashboard --no-audit --no-fund]
     network: { allow: [registry.npmjs.org] }
     timeout: 10m
 
