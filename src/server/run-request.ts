@@ -3,6 +3,7 @@ import { parseDuration } from '../utils/units'
 import { HASH_PATTERN } from '../remote/bundle'
 import { normalizeRepo } from './repo'
 import { SANDBOX_ID_PATTERN } from './runs'
+import { publicPathProblem } from './public-paths'
 
 const name = z.string().min(1).max(200)
 
@@ -12,10 +13,20 @@ export const SERVICE_RUN_NAME_PATTERN = /^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/
 
 // endpoints one service run may publish
 export const MAX_ENDPOINTS = 5
+// public paths one endpoint may have
+export const MAX_PUBLIC_PATHS = 10
 
 // what one run may pass after `--`
 export const MAX_ARGS = 100
 export const MAX_ARGS_BYTES = 16 * 1024
+
+// a path of an endpoint that needs no sign-in of the server, see isPublicPath
+const publicPath = z.string().superRefine((path, ctx) => {
+  const problem = publicPathProblem(path)
+  if (problem) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem })
+  }
+})
 
 // What `POST /v1/runs` takes. Who is asking and which accounts they may use is
 // decided from the token, never from this body; the accounts a run uses are those
@@ -130,6 +141,24 @@ export const runRequestSchema = z
       .array(z.object({ service: name, port: z.number().int().min(1).max(65535) }).strict())
       .max(MAX_ENDPOINTS)
       .default([]),
+    // paths of those endpoints that need no sign-in of the server, such as an app's own sign-in
+    // for an MCP client; the run they are written for must be the one the run gets (see
+    // refusePublicPaths), and the endpoint one the run publishes
+    publicPaths: z
+      .array(
+        z
+          .object({
+            run: z
+              .string()
+              .regex(SERVICE_RUN_NAME_PATTERN, 'expected lower case letters, digits and -, at most 40, as a DNS label'),
+            service: name,
+            port: z.number().int().min(1).max(65535),
+            paths: z.array(publicPath).min(1).max(MAX_PUBLIC_PATHS),
+          })
+          .strict()
+      )
+      .max(MAX_ENDPOINTS)
+      .default([]),
   })
   .strict()
   .refine(
@@ -168,6 +197,33 @@ export const runRequestSchema = z
       request.endpoints.length,
     { message: 'an endpoint is named twice', path: ['endpoints'] }
   )
+  .refine((request) => request.publicPaths.length === 0 || request.services.length > 0, {
+    message: 'public paths are for a run of services',
+    path: ['publicPaths'],
+  })
+  .superRefine((request, ctx) => {
+    const seen = new Set<string>()
+    for (const entry of request.publicPaths) {
+      const endpoint = `${entry.service}:${entry.port}`
+      if (
+        !request.endpoints.some((published) => published.service === entry.service && published.port === entry.port)
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `a public path names ${endpoint}, which the run does not publish`,
+          path: ['publicPaths'],
+        })
+      }
+      if (seen.has(endpoint)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'an endpoint has its public paths named twice',
+          path: ['publicPaths'],
+        })
+      }
+      seen.add(endpoint)
+    }
+  })
   .refine((request) => (request.options.args ?? []).length === 0 || request.tasks.length === 1, {
     message: 'arguments go to one task, name exactly one in tasks',
     path: ['options', 'args'],

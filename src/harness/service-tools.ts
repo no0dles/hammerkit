@@ -59,6 +59,27 @@ export function parseEndpoint(value: string): { service: string; port: number } 
   return { service: value.slice(0, index), port }
 }
 
+// `preview:web:8080=/mcp,/.well-known` as the server takes a public path of an endpoint: the
+// run it is for, the endpoint, and the paths that need no sign-in
+export function parsePublicPath(value: string): { run: string; service: string; port: number; paths: string[] } {
+  const equals = value.indexOf('=')
+  const [run, service, port, ...rest] = (equals < 0 ? value : value.slice(0, equals)).split(':')
+  const paths = equals < 0 ? [] : value.slice(equals + 1).split(',')
+  if (
+    equals < 0 ||
+    !run ||
+    !service ||
+    rest.length > 0 ||
+    !/^\d+$/.test(port ?? '') ||
+    paths.some((path) => path === '')
+  ) {
+    throw new Error(
+      `${value} is not a public path, write it as run:service:port=/path,/other, such as preview:web:8080=/mcp`
+    )
+  }
+  return { run, service, port: Number(port), paths }
+}
+
 // How a service run stands, for an agent: where its endpoints are and until when.
 export function describeServiceRun(run: Run): string {
   const lines = [`run ${run.id}: ${run.state}${run.up ? ` (${run.up.name})` : ''}`]
@@ -100,6 +121,13 @@ export const SERVICE_TOOLS: ServiceTool[] = [
     parameters: {
       services: { type: 'string[]', description: 'The services to start, as the build file names them' },
       endpoints: { type: 'string[]', description: 'The ports to publish, as service:port, such as web:8080' },
+      publicPaths: {
+        type: 'string[]',
+        description:
+          'Paths of an endpoint that need no sign-in of the server, for an app that signs in on its own (an MCP ' +
+          'client, for one), as run:service:port=/path,/other, such as preview:web:8080=/mcp,/.well-known; the run is ' +
+          'the name of this run',
+      },
       ttl: {
         type: 'string',
         description:
@@ -126,6 +154,7 @@ export const SERVICE_TOOLS: ServiceTool[] = [
         {
           services: args.services,
           endpoints: (args.endpoints ?? []).map(parseEndpoint),
+          publicPaths: (args.publicPaths ?? []).map(parsePublicPath),
           ttl: args.ttl || undefined,
           sleepTtl: args.sleepTtl || undefined,
           name: args.name || undefined,

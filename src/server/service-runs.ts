@@ -88,6 +88,33 @@ export function refuseEndpoints(
   return null
 }
 
+/**
+ * Why the public paths of a run can not be served, or null. A public path is open without a
+ * sign-in, so a service with one may not read a secret or a credential, directly or through
+ * what it is made from or needs, whatever `runs.secretNetwork` says: the way out refuseEndpoints
+ * allows for a signed-in page does not hold for a path anybody may request.
+ */
+export function refusePublicSecrets(
+  request: Pick<RunRequest, 'publicPaths'>,
+  plan: Record<string, TaskPlan>
+): string | null {
+  for (const { service } of request.publicPaths) {
+    for (const { name, path } of reachedFrom(service, plan)) {
+      const reads = getCredentialReads(plan[name])
+      if (reads.length === 0) {
+        continue
+      }
+      // the way from the service to what reads it: `web needs api, which needs vault`
+      const way = path.map((step, index) => `${index === 0 ? '' : ', which '}${step.relation} ${step.name}`).join('')
+      const from = path.length === 0 ? `${service} reads` : `${service} ${way}, which reads`
+      return `${from} ${reads.join(
+        ', '
+      )}: it can not have public paths on this server, a path open without a sign-in could show it`
+    }
+  }
+  return null
+}
+
 // The service and everything it is made from or talks to, on and on, the service first: its
 // init task, what it depends on and the services it needs, each with the shortest way there.
 // What the plan of the run holds: it plans what the run starts with their init tasks,
@@ -117,17 +144,29 @@ function reachedFrom(service: string, plan: Record<string, TaskPlan>): { name: s
   return reached
 }
 
+// The public paths of a run must name the run they start: a run that gets another name than the
+// one the paths were written for would publish them at endpoints the operator did not mean.
+export function refusePublicPaths(request: Pick<RunRequest, 'publicPaths'>, name: string): string | null {
+  const other = request.publicPaths.find((entry) => entry.run !== name)
+  return other ? `the public paths name the run ${other.run}, but this run is ${name}` : null
+}
+
 export function toRunEndpoints(
   endpoints: { service: string; port: number }[],
   hosts: string[],
-  url: (host: string) => string
+  url: (host: string) => string,
+  publicPaths: RunRequest['publicPaths'] = []
 ): RunEndpoint[] {
-  return endpoints.map((endpoint, index) => ({
-    service: endpoint.service,
-    port: endpoint.port,
-    host: hosts[index],
-    url: url(hosts[index]),
-  }))
+  return endpoints.map((endpoint, index) => {
+    const paths = publicPaths.find((entry) => entry.service === endpoint.service && entry.port === endpoint.port)
+    return {
+      service: endpoint.service,
+      port: endpoint.port,
+      host: hosts[index],
+      url: url(hosts[index]),
+      ...(paths ? { publicPaths: paths.paths } : {}),
+    }
+  })
 }
 
 // The repository of a run's source, which the endpoints grants are written for.

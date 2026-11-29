@@ -23,6 +23,7 @@ describe('getRetryRequest', () => {
         options: { args: ['--grep', 'flaky'], cache: 'none' },
         services: [],
         endpoints: [],
+        publicPaths: [],
       },
     })
   })
@@ -38,7 +39,15 @@ describe('getRetryRequest', () => {
         ttl: 2 * 60 * 60 * 1000,
         sleepTtl: 15 * 60 * 1000,
         name: 'pr-7',
-        endpoints: [{ service: 'web', port: 8080, host: 'pr-7-web-alice', url: 'https://pr-7-web-alice.example' }],
+        endpoints: [
+          {
+            service: 'web',
+            port: 8080,
+            host: 'pr-7-web-alice',
+            url: 'https://pr-7-web-alice.example',
+            publicPaths: ['/mcp'],
+          },
+        ],
       },
     }
     expect(getRetryRequest(service, true)).toEqual({
@@ -53,6 +62,8 @@ describe('getRetryRequest', () => {
         name: 'pr-7',
         // the hosts are those of who retries it, never the ones of the run
         endpoints: [{ service: 'web', port: 8080 }],
+        // the public paths of its endpoints go on with them
+        publicPaths: [{ run: 'pr-7', service: 'web', port: 8080, paths: ['/mcp'] }],
       },
     })
   })

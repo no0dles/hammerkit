@@ -6,6 +6,7 @@ import { dirname } from 'path'
 import { Duplex } from 'stream'
 import { displayName, Principal, TokenError, TokenVerifier } from './oauth'
 import { getGrant } from './policy'
+import { isPublicPath } from './public-paths'
 import { mayOpenEndpoints } from './service-runs'
 import type { ServerConfig } from './server-config'
 import type { EndpointTarget, Run, RunEndpoint, RunRegistry } from './runs'
@@ -215,10 +216,14 @@ export class EndpointGateway {
       return page(res, 404, 'Not found', '<p>There is no endpoint at this address.</p>')
     }
     const principal = await this.caller(label, req)
-    if (!principal) {
-      return this.signIn(label, req, res, url)
-    }
-    if (!this.mayOpen(principal, found.run)) {
+    // A public path of the endpoint is for anybody: a caller who may not open the run is
+    // treated as no caller there. Any other path needs a caller who may open the run.
+    const publicPath = isPublicPath(found.endpoint.publicPaths, req.url ?? '')
+    const visitor = principal && this.mayOpen(principal, found.run) ? principal : null
+    if (!visitor && !publicPath) {
+      if (!principal) {
+        return this.signIn(label, req, res, url)
+      }
       this.options.log(`deny endpoint ${label} iss=${principal.iss} sub=${principal.sub}`)
       return page(
         res,
@@ -229,18 +234,19 @@ export class EndpointGateway {
         )}</code>, which may not open this endpoint.</p><p><a href="${OWN_PATH}logout">Sign out</a></p>`
       )
     }
-    if (url.pathname === `${OWN_PATH}status` || url.pathname === `${OWN_PATH}extend`) {
-      return this.status(label, found.run, found.endpoint, principal, req, res, url)
+    if (visitor && (url.pathname === `${OWN_PATH}status` || url.pathname === `${OWN_PATH}extend`)) {
+      return this.status(label, found.run, found.endpoint, visitor, req, res, url)
     }
     if (url.pathname.startsWith(OWN_PATH)) {
       return page(res, 404, 'Not found', '<p>There is no such page.</p>')
     }
-    // a request keeps the services up, or wakes them
-    const refused = this.registry.visit(found.run.id, this.options.mayWake)
+    // Only a signed-in visit keeps the services up or wakes them: a request without a caller
+    // of a public path does neither, so anybody can not keep a run awake or wake it
+    const refused = visitor ? this.registry.visit(found.run.id, this.options.mayWake) : undefined
     if (!found.target) {
-      return this.notUp(res, this.registry.endpoint(label)?.run ?? found.run, refused)
+      return this.notUp(res, this.registry.endpoint(label)?.run ?? found.run, refused, !!visitor)
     }
-    this.forward(found.target, principal, req, res)
+    this.forward(found.target, visitor, req, res)
   }
 
   // A WebSocket (or any upgrade) to an endpoint, after the same checks as a request.
@@ -399,7 +405,12 @@ export class EndpointGateway {
     return site === undefined && origin !== undefined && origin !== own
   }
 
-  private forward(target: EndpointTarget, principal: Principal, req: IncomingMessage, res: ServerResponse): void {
+  private forward(
+    target: EndpointTarget,
+    principal: Principal | null,
+    req: IncomingMessage,
+    res: ServerResponse
+  ): void {
     const upstream = httpRequest(
       {
         host: target.address.host,
@@ -426,8 +437,9 @@ export class EndpointGateway {
     req.pipe(upstream)
   }
 
-  // What reaches the app: the request without the server's cookie and headers, with who asked.
-  private forwardedHeaders(req: IncomingMessage, principal: Principal): IncomingHttpHeaders {
+  // What reaches the app: the request without the server's cookie and headers, with who asked
+  // when a caller is known; a request let through without one carries no such header.
+  private forwardedHeaders(req: IncomingMessage, principal: Principal | null): IncomingHttpHeaders {
     const headers: IncomingHttpHeaders = {}
     for (const [name, value] of Object.entries(req.headers)) {
       if (name.startsWith('hammerkit-') || name.startsWith('x-hammerkit-') || name.startsWith('x-forwarded-')) {
@@ -448,50 +460,53 @@ export class EndpointGateway {
     headers['x-forwarded-proto'] = this.base.scheme
     headers['x-forwarded-host'] = req.headers.host ?? ''
     headers['x-forwarded-for'] = req.socket.remoteAddress ?? ''
-    headers['x-hammerkit-caller'] = `${principal.iss} ${principal.sub}`
+    if (principal) {
+      headers['x-hammerkit-caller'] = `${principal.iss} ${principal.sub}`
+    }
     return headers
   }
 
-  private notUp(res: ServerResponse, run: Run, refused?: string): void {
-    if (run.state === 'queued' || run.state === 'running' || run.state === 'awaiting-approval') {
-      res.setHeader('refresh', '5')
-      res.setHeader('retry-after', '5')
+  // What a request is told when the run is not up: the status and headers of its state, here
+  // once. Only a signed-in caller hears why it is not up (its owner, who stopped it, its error);
+  // anybody else hears the state alone.
+  private notUp(res: ServerResponse, run: Run, refused: string | undefined, signedIn: boolean): void {
+    const starting = run.state === 'queued' || run.state === 'running' || run.state === 'awaiting-approval'
+    const asleep = run.state === 'asleep'
+    if (!starting && !asleep) {
+      if (!signedIn) {
+        return page(res, 410, 'Ended', '<p>This endpoint ended.</p>')
+      }
+      const why =
+        run.stoppedBy === 'ttl'
+          ? 'its time ran out'
+          : run.stoppedBy === 'replaced'
+            ? 'a newer run of the same name replaced it'
+            : run.stoppedBy
+              ? `${escape(run.stoppedBy.sub)} stopped it`
+              : escape(run.error ?? run.state)
       return page(
         res,
-        503,
-        'Starting',
-        `<p>The services of this endpoint are ${
-          run.wakes ? `waking up${run.volumesKept ? ' with the volumes they kept' : ''}` : 'starting'
-        } (${escape(run.state)}), this page reloads until they are up.</p>`
+        410,
+        'Ended',
+        `<p>This endpoint ended${
+          run.finishedAt ? ` at ${escape(run.finishedAt)}` : ''
+        }: ${why}.</p><p>Ask <code>${escape(run.owner.sub)}</code> to start it again.</p>`
       )
     }
-    if (run.state === 'asleep') {
-      // it may wake on a later request, once there is a place for it
-      res.setHeader('refresh', '30')
-      res.setHeader('retry-after', '30')
-      return page(
-        res,
-        503,
-        'Asleep',
-        `<p>The services of this endpoint sleep and can not wake now: ${escape(refused ?? 'try again')}.</p>`
-      )
-    }
-    const why =
-      run.stoppedBy === 'ttl'
-        ? 'its time ran out'
-        : run.stoppedBy === 'replaced'
-          ? 'a newer run of the same name replaced it'
-          : run.stoppedBy
-            ? `${escape(run.stoppedBy.sub)} stopped it`
-            : escape(run.error ?? run.state)
-    return page(
-      res,
-      410,
-      'Ended',
-      `<p>This endpoint ended${run.finishedAt ? ` at ${escape(run.finishedAt)}` : ''}: ${why}.</p><p>Ask <code>${escape(
-        run.owner.sub
-      )}</code> to start it again.</p>`
-    )
+    // a page reloads until the services are up, and a sleeping run is asked again once there is a place for it
+    const seconds = asleep ? '30' : '5'
+    res.setHeader('refresh', seconds)
+    res.setHeader('retry-after', seconds)
+    const text = !signedIn
+      ? asleep
+        ? 'The services of this endpoint sleep, a signed-in visit wakes them.'
+        : 'The services of this endpoint are not up yet, this page reloads until they are.'
+      : asleep
+        ? `The services of this endpoint sleep and can not wake now: ${escape(refused ?? 'try again')}.`
+        : `The services of this endpoint are ${
+            run.wakes ? `waking up${run.volumesKept ? ' with the volumes they kept' : ''}` : 'starting'
+          } (${escape(run.state)}), this page reloads until they are up.`
+    return page(res, 503, asleep ? 'Asleep' : 'Starting', `<p>${text}</p>`)
   }
 
   private async status(
