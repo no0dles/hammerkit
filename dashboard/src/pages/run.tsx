@@ -450,7 +450,11 @@ function Tasks({ run, full, now }: { run: FullRun | ListedRun; full: boolean; no
   const status = (name: string) => {
     const known = ran.get(name)?.status
     if (known) {
-      return known
+      return isService(name) ? serviceState(known) : known
+    }
+    // a service of a run that is starting waits its turn
+    if (run.up?.services.includes(name) && run.state === 'running') {
+      return 'pending'
     }
     const waiting = ['awaiting-approval', 'queued'].includes(run.state)
     // the services of a service run are as the run is: up, asleep, or over
@@ -550,7 +554,6 @@ function Tasks({ run, full, now }: { run: FullRun | ListedRun; full: boolean; no
       ) : null}
       {tasks.length > 0 ? (
         <Section title="Tasks" note={toggleAll(tasks)}>
-          {full ? <Arguments args={(run as FullRun).options?.args} /> : null}
           <Table head={taskHead} right={taskHead.map((_, index) => index === 2 || index === 5)}>
             {tasks.map((task) => {
               const row = ran.get(task)
@@ -560,6 +563,12 @@ function Tasks({ run, full, now }: { run: FullRun | ListedRun; full: boolean; no
                   <tr>
                     <Td className="whitespace-nowrap">
                       {nameCell(task)}
+                      {/* the arguments of the run belong to its task */}
+                      {full && run.tasks.includes(task) ? (
+                        <div className="pl-5 text-xs">
+                          <Arguments args={(run as FullRun).options?.args} />
+                        </div>
+                      ) : null}
                       {full && row?.error ? (
                         <div className="pl-5 text-xs whitespace-pre-wrap text-red-700 dark:text-red-400">
                           {printable(cut(row.error, 500))}
@@ -600,7 +609,12 @@ function Tasks({ run, full, now }: { run: FullRun | ListedRun; full: boolean; no
 
 // the colors of the timeline: how a task ended for the time its commands ran (or all of it,
 // when it does not say when they ran); the state mark beside each says it too
+// a service is pending, starting or ready (a task that runs, or ran, is running or succeeded)
+const serviceState = (status: string) => (status === 'running' ? 'starting' : status === 'succeeded' ? 'ready' : status)
+
 const BAR_STYLES: Record<string, string> = {
+  ready: 'bg-emerald-500 dark:bg-emerald-400',
+  starting: 'bg-sky-500 dark:bg-sky-400',
   succeeded: 'bg-emerald-500 dark:bg-emerald-400',
   cached: 'bg-emerald-300 dark:bg-emerald-700',
   failed: 'bg-red-500 dark:bg-red-400',
@@ -703,10 +717,14 @@ function Timeline({
   plan: Record<string, TaskPlan> | undefined
   now: number
 }) {
-  const from = Date.parse(run.createdAt)
+  // a service run that woke shows this wake-up only: from when it went into the queue again
+  const woken = !!run.wakes && !!run.queuedAt
+  const from = Date.parse(woken ? (run.queuedAt as string) : run.createdAt)
   const to = run.finishedAt ? Date.parse(run.finishedAt) : now
-  const started = run.startedAt ? Date.parse(run.startedAt) : undefined
+  const started = run.startedAt ? Math.max(from, Date.parse(run.startedAt)) : undefined
   const bars: Bar[] = []
+  const pending: string[] = []
+  const isService = (name: string) => plan?.[name]?.kind === 'service' || !!run.up?.services.includes(name)
   // the phases of the run, those it said (a run of an older server says none)
   const phases = PHASES.flatMap((step) => {
     const phase = run.phases?.find((each) => each.phase === step.phase)
@@ -719,6 +737,11 @@ function Timeline({
   })
   for (const name of names) {
     const row = ran.get(name)
+    // a service that did not start yet in this wake-up: a line without a bar
+    if (isService(name) && (!row || (woken && Date.parse(row.finishedAt ?? row.startedAt ?? '') < from))) {
+      pending.push(name)
+      continue
+    }
     // a task taken from the cache says when, not since when: a marker at that moment
     const marker = row?.status === 'cached'
     const at = marker ? row.finishedAt ?? row.startedAt : row?.startedAt
@@ -726,11 +749,15 @@ function Timeline({
       continue
     }
     const start = Date.parse(at)
+    // what ran in an earlier wake-up is not part of this one
+    if (Date.parse(row.finishedAt ?? at) < from) {
+      continue
+    }
     const end = marker
       ? start
       : row.finishedAt
         ? Date.parse(row.finishedAt)
-        : row.status === 'running'
+        : row.status === 'running' || row.status === 'starting'
           ? now
           : start + (row.durationMs ?? 0)
     // the clocks of a cluster say seconds: what is outside the task is cut off
@@ -744,7 +771,7 @@ function Timeline({
       .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b >= a)
     bars.push({
       name,
-      status: row.status,
+      status: isService(name) ? serviceState(row.status) : row.status,
       start,
       end,
       waiting: [],
@@ -777,7 +804,7 @@ function Timeline({
     }
   }
   const total = Math.max(to - from, ...bars.map((bar) => bar.end - from), 1)
-  if (!bars.length) {
+  if (!bars.length && !pending.length) {
     return null
   }
   // the time since the run was submitted, each moment once (tasks run side by side): it
@@ -852,7 +879,9 @@ function Timeline({
     ) : null
   const took = (interval: Interval) => span(interval[1] - interval[0]) || '0s'
   return (
-    <Section title="Timeline" note={`${span(total)} since submitted${run.finishedAt ? ' until finished' : ''}`}>
+    <Section title="Timeline" note={`${span(total)} since ${woken ? `woken${run.wakes && run.wakes > 1 ? ` (${run.wakes}×)` : ''}` : 'submitted'}${
+        run.finishedAt ? ' until finished' : ''
+      }`}
       <Card>
         {/* where it went, once over the run; the legend of the lines too */}
         <ul className="mb-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-stone-600 dark:text-stone-300">
@@ -974,6 +1003,21 @@ function Timeline({
               </Fragment>
             )
           })}
+          {pending.map((name) => (
+            <Fragment key={name}>
+              <span className="flex min-w-0 items-center gap-1.5 truncate">
+                <StateIcon state="pending" />
+                <Code className="break-normal">{name}</Code>
+              </span>
+              <div
+                role="img"
+                aria-label={`${name}: pending`}
+                title={`${name}: pending, not started yet`}
+                className="h-3 rounded-sm border border-dashed border-stone-300 dark:border-stone-700"
+              />
+              <span className="text-right text-xs text-stone-500 dark:text-stone-400">pending</span>
+            </Fragment>
+          ))}
           {/* the scale: from when the run was submitted to its end */}
           <span />
           <div className="relative h-4 text-[0.7rem] text-stone-400 tabular-nums dark:text-stone-500">

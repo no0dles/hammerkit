@@ -1,7 +1,13 @@
+import type { ReactNode } from 'react'
+import { Link } from 'react-router'
 import { useApi, useSession, type Capacity } from '../api'
 import type { CapacityUse, Resources } from '../../../src/server/capacity'
 import { formatCpu, formatMemory, plural } from '../format'
 import { Bar, Card, Code, Person, Quiet, RunLink, Section, T, Table, Td, Time, useNow } from '../ui'
+
+function Explain({ children }: { children: ReactNode }) {
+  return <div className="mt-0.5 max-w-prose text-xs text-stone-500 dark:text-stone-400">{children}</div>
+}
 
 const cores = (n: number) => `${formatCpu(n)} ${n === 1 ? 'core' : 'cores'}`
 
@@ -103,9 +109,39 @@ export function CapacitySection() {
     ) : use.kind === 'run' ? (
       <Quiet>a run of somebody else</Quiet>
     ) : use.kind === 'sandbox' ? (
-      'a sandbox: its files and commands'
+      <>
+        <div>
+          Sandbox{use.sandbox ? <> <Code>{use.sandbox}</Code></> : null}
+        </div>
+        <Explain>
+          It holds the files of a sandbox and runs the commands you start in it. It stays until its owner deletes the
+          sandbox on the{' '}
+          <Link className="link" to="/sandboxes">
+            Sandboxes
+          </Link>{' '}
+          page. Nothing to do.
+        </Explain>
+      </>
     ) : (
-      <Quiet>pods of no run the server keeps</Quiet>
+      <>
+        <div className="flex items-center gap-2">
+          Leftover pods
+          <span className="rounded border border-amber-600/40 bg-amber-50 px-1.5 text-xs text-amber-700 dark:bg-amber-950 dark:text-amber-300">
+            needs a look
+          </span>
+        </div>
+        <Explain>
+          These pods belong to no run and no sandbox this server knows. A run that ended badly or was lost can leave
+          them behind. They still take CPU and memory. Remove them
+          {use.namespace ? (
+            <>
+              {' '}
+              from the namespace <Code>{use.namespace}</Code>
+            </>
+          ) : null}
+          , unless somebody started them by hand.
+        </Explain>
+      </>
     )
   const uses = capacity.data?.uses ?? []
   // a server that does not tell what its machines have shows no capacity

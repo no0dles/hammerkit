@@ -122,6 +122,8 @@ const STATE_STYLES: Record<string, string> = {
   cached: 'text-emerald-700 border-emerald-600/40 bg-emerald-50 dark:text-emerald-300 dark:bg-emerald-950',
   failed: 'text-red-700 border-red-600/40 bg-red-50 dark:text-red-300 dark:bg-red-950',
   rejected: 'text-red-700 border-red-600/40 bg-red-50 dark:text-red-300 dark:bg-red-950',
+  ready: 'text-emerald-700 border-emerald-600/40 bg-emerald-50 dark:text-emerald-300 dark:bg-emerald-950',
+  starting: 'text-sky-700 border-sky-600/40 bg-sky-50 dark:text-sky-300 dark:bg-sky-950',
   running: 'text-sky-700 border-sky-600/40 bg-sky-50 dark:text-sky-300 dark:bg-sky-950',
   queued: 'text-sky-700 border-sky-600/40 bg-sky-50 dark:text-sky-300 dark:bg-sky-950',
   asleep: 'text-amber-700 border-amber-600/40 bg-amber-50 dark:text-amber-300 dark:bg-amber-950',
@@ -146,6 +148,9 @@ const STATE_MARKS: Record<string, ReactNode> = {
   yanked: <path d="M5 8h6" />,
   skipped: <path d="M5.5 5.25L8.5 8l-3 2.75M10.5 5.25v5.5" />,
   running: <path d="M8 4a4 4 0 0 1 4 4" className="origin-center animate-spin" />,
+  starting: <path d="M8 4a4 4 0 0 1 4 4" className="origin-center animate-spin" />,
+  ready: CHECK,
+  pending: <circle cx="8" cy="8" r="3" strokeDasharray="2 2" />,
   up: <circle cx="8" cy="8" r="2.25" className="fill-current stroke-none" />,
   queued: (
     <g className="fill-current stroke-none">

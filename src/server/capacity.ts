@@ -51,6 +51,9 @@ export interface CapacityUse {
   repo?: string
   // whose the run is, or the namespace of a sandbox
   owner?: { iss: string; sub: string; name?: string }
+  // a sandbox: its id; `other`: the namespace the pods are in
+  sandbox?: string
+  namespace?: string
   pods: number
   requested: Resources
   used?: Resources
@@ -205,6 +208,7 @@ export class KubernetesCapacity implements CapacityReader {
           : {
               kind: sandbox ? 'sandbox' : 'other',
               ...(owner ? { owner } : {}),
+              ...(sandbox ? { sandbox } : { namespace }),
               pods: 0,
               requested: { cpu: 0, memory: 0 },
             }
