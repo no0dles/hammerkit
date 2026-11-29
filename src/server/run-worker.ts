@@ -1,6 +1,4 @@
 import { createInterface } from 'readline'
-import { rm } from 'fs/promises'
-import { dirname, isAbsolute, relative, resolve, sep } from 'path'
 import { Writable } from 'stream'
 import { z } from 'zod'
 import { CliExecOptions, getCli } from '../cli'
@@ -151,6 +149,8 @@ export type WorkerMessage =
   // the services of a service run are ready
   | { kind: 'up'; targets: EndpointTarget[] }
   | { kind: 'result'; ok: boolean; error?: string }
+  // a batch of changes of the sandbox was not applied: the server sends the full set again
+  | { kind: 'sync-failed' }
 
 /**
  * The ports of the services of a service run as the server publishes them: on a host the
@@ -739,83 +739,60 @@ export async function syncServices(
   }
 }
 
-// The line `sync <json>` the server writes for a batch of changes: the folder the batch is
-// staged in (`staging`), which the batch folder must be inside to be removed after it
+// The line `sync <json>` the server writes for a batch of changes: FileChanges, with its archive
+// in base64
 export const syncLine = z
   .object({
-    staging: z.string(),
-    changes: z
-      .object({
-        dir: z.string(),
-        written: z.array(z.string()),
-        deleted: z.array(z.string()),
-        restart: z.boolean(),
-      })
-      .strict(),
+    archive: z.string(),
+    written: z.array(z.string()),
+    deleted: z.array(z.string()),
+    restart: z.boolean(),
   })
   .strict()
 
-// The staging folder and the batch of a sync line, as far as they are named: what a refused line
-// still names, so its batch can be removed (see applyChanges)
-const batchOf = z.object({ staging: z.string(), changes: z.object({ dir: z.string() }) })
-
-// Whether `path` is a folder inside `root`, not `root` itself
-export function isInside(root: string, path: string): boolean {
-  const rel = relative(resolve(root), resolve(path))
-  return rel !== '' && rel.split(sep)[0] !== '..' && !isAbsolute(rel)
-}
-
-/**
- * Applies one batch of changes to the services that are up (`sync`). The batch folder goes
- * afterwards, whatever came of it, but only when it is inside the staging folder. A line that
- * does not parse is logged and nothing else is done.
- */
-export async function applyChanges(
-  request: string,
-  sync: ((changes: FileChanges) => Promise<void>) | undefined,
-  log: (text: string) => void
-): Promise<void> {
+// The changes of a sync line, or undefined when the line does not match
+export function parseChanges(request: string): FileChanges | undefined {
   let json: unknown
   try {
     json = JSON.parse(request)
   } catch {
-    json = undefined
+    return undefined
   }
   const parsed = syncLine.safeParse(json)
   if (!parsed.success) {
+    return undefined
+  }
+  return { ...parsed.data, archive: Buffer.from(parsed.data.archive, 'base64') }
+}
+
+/**
+ * Applies one batch of changes to the services that are up (`sync`). A line that does not parse
+ * is logged, and nothing else is done.
+ */
+export async function applyChanges(
+  request: string,
+  sync: ((changes: FileChanges) => Promise<void>) | undefined,
+  log: (text: string) => void,
+  // told when the batch was not applied: the server then sends the full set again
+  failed: () => void = () => undefined
+): Promise<void> {
+  const changes = parseChanges(request)
+  if (!changes) {
     log('the changed files of the sandbox could not be read')
-    // the batch is still the server's to see gone: a line that does not match names it loosely
-    const named = batchOf.safeParse(json)
-    if (named.success) {
-      await removeBatch(named.data.staging, dirname(named.data.changes.dir), log)
-    }
+    failed()
     return
   }
-  const { staging, changes } = parsed.data
-  const batch = dirname(changes.dir)
+  if (!sync) {
+    log('no service of the run is up to take the changed files of the sandbox')
+    failed()
+    return
+  }
   try {
-    if (!sync) {
-      log('no service of the run is up to take the changed files of the sandbox')
-      return
-    }
     await sync(changes)
   } catch (e) {
     log(`the changed files of the sandbox could not be synced: ${getErrorMessage(e)}`)
-  } finally {
-    await removeBatch(staging, batch, log)
+    failed()
   }
-}
-
-// Removes a batch folder once it was applied or refused, when it is inside the staging folder
-// of its run. Outside, it is left where it is: it is not the server's to remove.
-async function removeBatch(staging: string, batch: string, log: (text: string) => void): Promise<void> {
-  if (!isInside(staging, batch)) {
-    log(`${batch} is not in the staging folder of the run, it is left where it is`)
-    return
-  }
-  await rm(batch, { recursive: true, force: true }).catch((e) =>
-    log(`${batch} could not be removed: ${getErrorMessage(e)}`)
-  )
 }
 
 /**
@@ -911,7 +888,7 @@ export async function workerMain(
   const logLine = (text: string) =>
     say({ kind: 'event', event: { type: 'log', task: 'hammerkit', stream: 'stderr', text } })
   const batches = new ChangeQueue(
-    (request) => applyChanges(request, sync, logLine),
+    (request) => applyChanges(request, sync, logLine, () => say({ kind: 'sync-failed' })),
     (e) => logLine(`the changed files of the sandbox could not be synced: ${getErrorMessage(e)}`)
   )
   const reader = readInput(stdin, stop, (request) => {

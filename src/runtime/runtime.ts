@@ -33,11 +33,11 @@ export interface ArchiveWritten {
   root: string
 }
 
-// The files of a sandbox that changed while a service run that is up runs from it, as the
-// server stages them: `dir` holds each file that is there now at its path, `deleted` lists
-// the paths that are gone. `restart`: the service starts again with the files after the sync.
+// The files of a sandbox that changed while a service run that is up runs from it: `archive`
+// is a tar of each file that is there now, at its path (`written` lists them), and `deleted`
+// lists the paths that are gone. `restart`: the service starts again with the files after the sync.
 export interface FileChanges {
-  dir: string
+  archive: Buffer
   written: string[]
   deleted: string[]
   restart: boolean

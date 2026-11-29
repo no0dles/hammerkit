@@ -21,7 +21,7 @@ vi.mock('../kubernetes/kubernetes-instance', async (original) => ({
   createKubernetesInstances: () => ({ instance: true }),
 }))
 
-const changes: FileChanges = { dir: '/staged/1/files', written: ['a.ts'], deleted: [], restart: false }
+const changes: FileChanges = { archive: Buffer.alloc(0), written: ['a.ts'], deleted: [], restart: false }
 const serviceRun = { type: 'kubernetes', namespace: 'hk-run', server: { run: 'run_1', serviceRun: true } } as any
 
 // a service of the build file, watching its files or not, in a state that completed

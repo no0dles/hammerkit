@@ -10,7 +10,16 @@ import { SecretCatalog } from '../secrets/secret-catalog'
 import { DefinitionStore } from './definitions'
 import { checkoutRef, git } from './git-checkout'
 import { RepoAccess } from './repo-access'
-import { CLOSE_TIMEOUT, isDetached, Run, RunContext, RunExecutor, RunPhaseName } from './runs'
+import {
+  CLOSE_TIMEOUT,
+  EndpointTarget,
+  isDetached,
+  Run,
+  RunContext,
+  RunEventData,
+  RunExecutor,
+  RunPhaseName,
+} from './runs'
 import { PlanContext, planRun, refuseArguments } from './run-plan'
 import { PlanPolicy } from './plan'
 import { FileChanges } from '../runtime/runtime'
@@ -92,8 +101,8 @@ export interface SandboxRunOptions {
   started?: (run: Run) => Promise<void>
   // a service run on a cluster is told when its execution ended, so what was kept for it goes
   ended?: (run: Run) => Promise<void>
-  // the folder of the server the changes of the sandbox are staged in, one folder per run
-  staging?: string
+  // a service run's process says a batch of the changes of its sandbox was not applied
+  syncFailed?: (runId: string) => void
 }
 
 /**
@@ -202,6 +211,37 @@ export async function removeServiceRunVolumes(
  * nothing else. The cache is shared by the runs of the same source, a task is keyed by
  * its definition and sources and not by where they are.
  */
+/**
+ * What a line the worker of a run wrote on its standard output does: the message it carries goes
+ * to the matching handler (a `sync-failed` one is told with the run's id). A line that is not a
+ * message is not the run's, and is left alone.
+ */
+export function relayWorkerLine(
+  line: string,
+  runId: string,
+  relay: {
+    emit: (event: RunEventData) => void
+    up?: (targets: EndpointTarget[]) => void
+    syncFailed?: (runId: string) => void
+    result: (message: Extract<WorkerMessage, { kind: 'result' }>) => void
+  }
+): void {
+  try {
+    const message = JSON.parse(line) as WorkerMessage
+    if (message.kind === 'event') {
+      relay.emit(message.event)
+    } else if (message.kind === 'up') {
+      relay.up?.(message.targets)
+    } else if (message.kind === 'sync-failed') {
+      relay.syncFailed?.(runId)
+    } else if (message.kind === 'result') {
+      relay.result(message)
+    }
+  } catch {
+    // not ours: whatever else the process prints is not an event of the run
+  }
+}
+
 export class HostExecutor implements RunExecutor {
   // the directories of the executions that run now
   private readonly directories = new Set<string>()
@@ -212,16 +252,15 @@ export class HostExecutor implements RunExecutor {
 
   /**
    * Hands the changed files of a sandbox to the process of a service run that is up here, which
-   * syncs them into its services (see run-worker). False when no process of the run runs here.
+   * syncs them into its services (see run-worker). The archive goes in the line itself, so
+   * nothing is staged on this server. False when no process of the run runs here.
    */
   syncChildFiles(runId: string, changes: FileChanges): boolean {
     const child = this.children.get(runId)
-    const staging = this.options.sandboxes?.staging
-    if (!child?.stdin || !staging) {
+    if (!child?.stdin) {
       return false
     }
-    // the worker removes the batch folder only inside the staging folder of the run it is in
-    child.stdin.write(`sync ${JSON.stringify({ staging: join(staging, runId), changes })}\n`)
+    child.stdin.write(`sync ${JSON.stringify({ ...changes, archive: changes.archive.toString('base64') })}\n`)
     return true
   }
 
@@ -634,23 +673,19 @@ export class HostExecutor implements RunExecutor {
         signal.addEventListener('abort', stop, { once: true })
       }
 
-      createInterface({ input: child.stdout }).on('line', (line) => {
-        try {
-          const message = JSON.parse(line) as WorkerMessage
-          if (message.kind === 'event') {
-            context.emit(message.event)
-          } else if (message.kind === 'up') {
-            context.up?.(message.targets)
-          } else if (message.kind === 'result') {
+      createInterface({ input: child.stdout }).on('line', (line) =>
+        relayWorkerLine(line, runId, {
+          emit: (event) => context.emit(event),
+          up: (targets) => context.up?.(targets),
+          syncFailed: (id) => this.options.sandboxes?.syncFailed?.(id),
+          result: (message) => {
             result = message
             // nothing left to tell the process
             this.children.delete(runId)
             child.stdin.end()
-          }
-        } catch {
-          // not ours: whatever else the process prints is not an event of the run
-        }
-      })
+          },
+        })
+      )
       child.stderr.on('data', (chunk: Buffer) => {
         stderr = (stderr + chunk.toString('utf8')).slice(-MAX_STDERR)
       })

@@ -9,6 +9,7 @@ import {
   isLiveService,
   KubernetesPersistence,
   LIVE_FILES_DIR,
+  WRITABLE_MOUNT_DIR,
 } from './volumes'
 import { getRestoreTarget } from './restore-kubernetes-data'
 import { ENSURE_OUTPUT_FILES, packSource } from './ensure-persistent-data'
@@ -613,6 +614,8 @@ describe('the files and outputs of a service run', () => {
     // the same folder at every state, so its pod stays: its deps' outputs are by their state
     expect(subPaths(persistence)).toEqual({
       '/repo/.github': `${LIVE_FILES_DIR}/.github`,
+      // the writable twin of the app's mount, the same folder of the claim (see addSyncMounts)
+      [`${WRITABLE_MOUNT_DIR}/repo/.github`]: `${LIVE_FILES_DIR}/.github`,
       '/repo/dist': `${getStateFilesDir('build-2')}/dist`,
       '/var/data': 'data',
     })
