@@ -14,20 +14,6 @@ caches:
       type: registry
       repository: ghcr.io/no0dles/hammerkit-cache
 
-services:
-  # The dashboard's dev server with fake data (dashboard/mock-api.ts): a service run of it is
-  # a live preview of the pages, which follows the edits of a sandbox.
-  dashboard:
-    description: the dashboard dev server with fake run data, on port 5173
-    image: node:24-alpine
-    mounts:
-      - dashboard
-      - src
-    envs:
-      HAMMERKIT_MOCK: "1"
-    ports: [5173]
-    cmd: sh -c "cd dashboard && npm ci --no-audit --no-fund && npx vite --host 0.0.0.0 --port 5173"
-
 tasks:
   install:
     description: install npm dependencies
