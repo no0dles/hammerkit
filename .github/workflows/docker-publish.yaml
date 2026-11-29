@@ -47,6 +47,8 @@ jobs:
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    # a stable release (or latest) waits for the release environment; a prerelease uses next
+    environment: ${{ (inputs.latest || !contains(inputs.version || inputs.tag, '-')) && 'release' || 'next' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -83,6 +85,7 @@ jobs:
   merge:
     needs: build
     runs-on: ubuntu-latest
+    environment: ${{ (inputs.latest || !contains(inputs.version || inputs.tag, '-')) && 'release' || 'next' }}
     steps:
       - name: Download digests
         uses: actions/download-artifact@v5

@@ -1,4 +1,6 @@
 name: publish
+# Stable releases wait for the release environment (approval) before they publish;
+# prereleases publish to the next environment, which needs no approval.
 on:
   push:
     tags:
@@ -64,6 +66,7 @@ jobs:
   binaries:
     needs: version
     runs-on: ubuntu-latest
+    environment: ${{ needs.version.outputs.prerelease == 'false' && 'release' || 'next' }}
     permissions:
       contents: write
     steps:
@@ -120,6 +123,7 @@ jobs:
   npm:
     needs: version
     runs-on: ubuntu-latest
+    environment: ${{ needs.version.outputs.prerelease == 'false' && 'release' || 'next' }}
     permissions:
       contents: read
       id-token: write # required for npm trusted publishing (OIDC)
@@ -166,6 +170,7 @@ jobs:
     needs: [version, binaries]
     if: needs.version.outputs.prerelease == 'false'
     runs-on: ubuntu-latest
+    environment: ${{ needs.version.outputs.prerelease == 'false' && 'release' || 'next' }}
     env:
       TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:

@@ -7,6 +7,7 @@ name: release
 # release/2.1.0 publishes prereleases (2.1.0-next.N: npm and Docker next,
 # no latest); remove it here and in .releaserc.json before #165 merges. Every
 # release, stable too, also moves next when it is the newest (push.yaml).
+# A push to master waits for the release environment (approval) before it tags.
 on:
   push:
     branches:
@@ -20,6 +21,7 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    environment: ${{ github.ref == 'refs/heads/master' && 'release' || 'next' }}
     steps:
       - uses: actions/checkout@v5
         with:
