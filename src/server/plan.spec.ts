@@ -979,6 +979,7 @@ describe("hammerkit's own build files on a server", () => {
   // without `publish: false` have to load under the policy of a locked-down server
   it('publishes the sandbox tasks and service of the root build file', async () => {
     const content = readFileSync(join(__dirname, '..', '..', '.hammerkit.yaml'), 'utf8')
+    const dashboard = readFileSync(join(__dirname, '..', '..', 'dashboard', '.hammerkit.yaml'), 'utf8')
     const strict = {
       ...policy,
       runtimes: ['docker' as const],
@@ -989,15 +990,18 @@ describe("hammerkit's own build files on a server", () => {
     const document = parse(content)
     delete document.caches
     const plan = await planBundle(
-      { entry: '.hammerkit.yaml', files: { '.hammerkit.yaml': stringify(document) } },
+      {
+        entry: '.hammerkit.yaml',
+        files: { '.hammerkit.yaml': stringify(document), 'dashboard/.hammerkit.yaml': dashboard },
+      },
       hosted,
       { policy: strict }
     )
-    expect([...plan.tasks].sort()).toEqual(['install:dashboard', 'install:sandbox', 'sh', 'test:sandbox'])
+    // the root's tasks and the dashboard file's, which the root references as `dashboard`
+    expect([...plan.tasks].sort()).toEqual(['install', 'sh', 'test:sandbox'])
     expect(plan.plan.sh).toMatchObject({ command: 'sh -c', args: true, network: { allow: ['registry.npmjs.org'] } })
-    expect(plan.plan['install:sandbox']).toMatchObject({ args: false, network: { allow: ['registry.npmjs.org'] } })
-    expect(plan.plan['install:dashboard']).toMatchObject({ args: false, network: { allow: ['registry.npmjs.org'] } })
-    expect(plan.plan['test:sandbox']).toMatchObject({ args: true, network: 'none' })
-    expect(plan.services).toEqual(['dashboard'])
+    expect(plan.plan.install).toMatchObject({ args: false, network: { allow: ['registry.npmjs.org'] } })
+    expect(plan.plan['test:sandbox']).toMatchObject({ args: true, network: 'none', deps: ['install'] })
+    expect(plan.services).toEqual(['dashboard:dashboard'])
   })
 })

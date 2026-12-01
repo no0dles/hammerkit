@@ -7,11 +7,12 @@
 # Locally everything stays on the default machine cache; `ci` is only touched
 # by `hammerkit cache pull|push --remote ci`.
 #
-# This is the one build file of the repository, for CI, for developer machines and
-# for the coding agents working on a sandbox of it. A hammerkit server publishes
-# every task and service without `publish: false`, for those agents: the sandbox
-# tasks run in node's image on the files of the sandbox. A new CI-only task needs
-# `publish: false`. src/server/plan.spec.ts pins the published list.
+# This is the one entry build file of the repository, for CI, for developer machines
+# and for the coding agents working on a sandbox of it. The dashboard is a sub-project
+# (dashboard/.hammerkit.yaml, referenced below). A hammerkit server publishes every
+# task and service without `publish: false`, for those agents: the tasks run in node's
+# image on the files of the sandbox. A new CI-only task needs `publish: false`.
+# src/server/plan.spec.ts pins the published list.
 
 caches:
   ci:
@@ -20,20 +21,10 @@ caches:
       type: registry
       repository: ghcr.io/no0dles/hammerkit-cache
 
-services:
-  # The dashboard's dev server: a service run of it is a live preview of the pages, which
-  # follows the edits of a sandbox. The mock data (dashboard/mock-api.ts, HAMMERKIT_MOCK)
-  # comes with TRI-233.
-  dashboard:
-    description: the dashboard dev server, on port 5173
-    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
-    deps: [install:dashboard]
-    mounts: [dashboard, src]
-    envs:
-      HAMMERKIT_MOCK: "1"
-    ports: [5173]
-    cmd: dashboard/node_modules/.bin/vite dashboard --host 0.0.0.0 --port 5173
-    network: none
+# The dashboard is a sub-project with its own build file (dashboard/.hammerkit.yaml):
+# its build and its dev server. Its tasks are named `dashboard:<task>` here.
+references:
+  dashboard: dashboard
 
 tasks:
   # the shell of the agent, see https://hammerkit.dev/docs/remote-compute/agents
@@ -46,60 +37,43 @@ tasks:
     network: { allow: [registry.npmjs.org] }
     timeout: 10m
 
-  # The npm tasks of a sandbox. CI's `install` and `test` run on the runner, with its
-  # node and docker, so the sandbox has tasks of their own, named apart.
-  install:sandbox:
-    description: install the npm dependencies into the sandbox (npm ci)
-    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
-    mounts: [.]
-    args: false
-    cmds: [npm ci --no-audit --no-fund]
-    network: { allow: [registry.npmjs.org] }
-    timeout: 10m
-
   test:sandbox:
-    description: the unit suite (npm test, no docker or kubernetes), args are vitest's, such as a spec file; run install:sandbox first
+    description: the unit suite (npm test, no docker or kubernetes), args are vitest's, such as a spec file
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    deps: [install]
     mounts: [.]
     args: true
     cmds: [npm test --]
     network: none
     timeout: 15m
 
-  # The dashboard's own npm dependencies, for the `dashboard` service of a sandbox.
-  # CI's `build:dashboard` installs them on the runner, so this one is named apart.
-  install:dashboard:
-    description: install the npm dependencies of the dashboard (npm ci in dashboard/)
-    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
-    mounts: [dashboard]
-    src:
-      - dashboard/package.json
-      - dashboard/package-lock.json
-    generates:
-      - dashboard/node_modules
-    args: false
-    cmds: [npm ci --prefix dashboard --no-audit --no-fund]
-    network: { allow: [registry.npmjs.org] }
-    timeout: 10m
-
+  # The one install of the repository, for CI, developer machines and sandboxes: the root
+  # packages and the dashboard's (dashboard/package-lock.json), in one cached task. It runs
+  # in node's image, not on the runner, so the same definition works everywhere hammerkit
+  # runs (the Windows unit job does not use hammerkit and runs npm ci itself).
   install:
-    description: install npm dependencies
-    publish: false
+    description: install the npm dependencies of the repository and of its dashboard (npm ci)
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    mounts: [.]
     src:
       - package.json
       - package-lock.json
+      - dashboard/package.json
+      - dashboard/package-lock.json
     generates:
       - node_modules
-    # never shipped through the cache: node_modules is large and npm's own cache
-    # (setup-node) restores it faster. It runs only when a task that needs it misses.
-    cache: none
+      - dashboard/node_modules
+    args: false
     cmds:
-      - npm ci
+      - npm ci --no-audit --no-fund
+      - npm ci --prefix dashboard --no-audit --no-fund
+    network: { allow: [registry.npmjs.org] }
+    timeout: 10m
 
   check:
     description: what the build workflow gates on
     publish: false
-    deps: [lint, build, build:dashboard]
+    deps: [lint, build, dashboard:build]
 
   lint:
     description: check formatting and lint
@@ -127,31 +101,6 @@ tasks:
       - dist
     cmds:
       - node_modules/.bin/tsc -b tsconfig.json
-
-  # The dashboard the server serves (src/server/dashboard.ts): a React app of its own
-  # package, which uses the types of src/server.
-  build:dashboard:
-    description: type-check, lint (the rules of hooks) and build the dashboard into dist/dashboard
-    publish: false
-    # its type check reads the types of src/server, and theirs, from the root node_modules
-    deps: [install]
-    src:
-      - dashboard/src
-      - dashboard/public
-      - dashboard/index.html
-      - dashboard/package.json
-      - dashboard/package-lock.json
-      - dashboard/tsconfig.json
-      - dashboard/vite.config.ts
-      - dashboard/eslint.config.js
-      - src/server
-      - src/remote/bundle.ts
-      - src/utils/units.ts
-    generates:
-      - dist/dashboard
-    cmds:
-      - npm ci --prefix dashboard --no-audit --no-fund
-      - npm run build --prefix dashboard
 
   test:
     description: unit tests, no docker or kubernetes needed

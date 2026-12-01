@@ -22,7 +22,7 @@ jobs:
       - name: Set up hammerkit and the shared cache
         uses: ./.github/actions/hammerkit
         with:
-          tasks: check
+          tasks: install check
       # install, prettier, eslint and tsc, skipped when the tree was already
       # checked (see .hammerkit.yaml); dist is restored on a hit
       - name: Check and build
@@ -30,7 +30,7 @@ jobs:
       - name: Share the results
         uses: ./.github/actions/hammerkit-push
         with:
-          tasks: check
+          tasks: install check
       # The published package is an allowlist (`files` in package.json): install
       # the packed tarball like a user would and run it, so a missing file fails
       # here instead of after a release. --ignore-scripts: on a cache hit there is
