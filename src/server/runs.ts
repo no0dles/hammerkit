@@ -872,12 +872,17 @@ export class RunRegistry {
       }
       this.entries.set(run.id, entry)
       if (run.state === 'awaiting-approval') {
-        // without a time limit it waits until somebody decides, as it did when it was submitted
-        const expiresAt = Date.parse(run.approvals?.[0]?.expiresAt ?? '')
-        if (Number.isFinite(expiresAt) && expiresAt <= this.now()) {
-          this.finish(entry, 'rejected', 'nobody approved it in time')
-        } else if (Number.isFinite(expiresAt)) {
-          entry.timer = setLongTimeout(() => this.expire(entry), expiresAt - this.now())
+        // no expiry means no time limit: it waits until somebody decides. An expiry that can not
+        // be read rejects it, as a fail-safe; one that is past rejects it too
+        const expiresAt = run.approvals?.[0]?.expiresAt
+        if (expiresAt !== undefined) {
+          const at = Date.parse(expiresAt)
+          const now = this.now()
+          if (!Number.isFinite(at) || at <= now) {
+            this.finish(entry, 'rejected', 'nobody approved it in time')
+          } else {
+            entry.timer = setLongTimeout(() => this.expire(entry), at - now)
+          }
         }
       } else if (run.state === 'asleep') {
         if (this.maySleep(entry)) {

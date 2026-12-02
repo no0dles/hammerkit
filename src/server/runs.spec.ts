@@ -1003,6 +1003,23 @@ describe('RunRegistry store', () => {
     expect(registry.waiting()).toEqual([])
   })
 
+  it('rejects a run whose time to be approved can not be read, when the server takes it back', async () => {
+    const store = new FileRunStore(directory)
+    await store.save({ run: waiting('run_aaaaaaaaaaaaaaaa', 'soon'), events: [] })
+
+    const registry = new RunRegistry({
+      executor: unavailableExecutor,
+      store,
+      now: () => Date.parse('2026-01-01T00:00:30Z'),
+    })
+    await registry.restore()
+    expect(registry.get(alice, 'run_aaaaaaaaaaaaaaaa')).toMatchObject({
+      state: 'rejected',
+      error: 'nobody approved it in time',
+    })
+    await registry.close()
+  })
+
   it('lets a run that waited for an approval with no time limit wait on after a restart', async () => {
     const store = new FileRunStore(directory)
     const { executor, pending } = manual()

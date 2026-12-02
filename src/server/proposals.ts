@@ -1,4 +1,4 @@
-import { Annotations, Bundle } from '../remote/bundle'
+import { Annotations, Bundle, hashBundle } from '../remote/bundle'
 import { DefinitionVersion, TaskPlan } from './definitions'
 import { Principal } from './oauth'
 import type { ProposalStore } from './proposal-store'
@@ -8,6 +8,17 @@ import { formatDuration } from '../utils/units'
 type Identity = { iss: string; sub: string }
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
+const sameWho = (a: Identity, b: Identity) => a.iss === b.iss && a.sub === b.sub
+
+// what the files say of a version, as a proposal keeps it; the annotations are the
+// proposer's and not part of the hash, so a restart keeps them as they were
+const fieldsOf = (version: DefinitionVersion) => ({
+  entry: version.entry,
+  tasks: version.tasks,
+  services: version.services,
+  accounts: version.accounts ?? [],
+  plan: version.plan ?? {},
+})
 
 export type ProposalState = 'waiting' | 'approved' | 'rejected' | 'expired'
 
@@ -66,6 +77,11 @@ interface Entry {
 export interface ProposalOptions {
   // proposals that wait at the same time, more are refused
   maxWaiting?: number
+  // proposals one proposer may have waiting at the same time, more are refused
+  maxWaitingPerProposer?: number
+  // reads the files of a waiting proposal again after a restart: what whoever approves it
+  // reads is what the files say now (the server's own reading of a bundle)
+  prepare?: (bundle: Bundle) => Promise<DefinitionVersion>
   // how long one waits (ms); without it a proposal waits until somebody decides
   timeout?: number
   // decided proposals that are kept to be looked at
@@ -85,6 +101,7 @@ export interface ProposalOptions {
 export class ProposalRegistry {
   private readonly entries = new Map<string, Entry>()
   private readonly maxWaiting: number
+  private readonly maxWaitingPerProposer: number
   private readonly timeout?: number
   private readonly keep: number
   private readonly cooldown: number
@@ -95,6 +112,7 @@ export class ProposalRegistry {
 
   constructor(private readonly options: ProposalOptions = {}) {
     this.maxWaiting = options.maxWaiting ?? 100
+    this.maxWaitingPerProposer = options.maxWaitingPerProposer ?? 10
     this.timeout = options.timeout
     this.keep = options.keep ?? 100
     this.cooldown = options.cooldown ?? 0
@@ -103,7 +121,9 @@ export class ProposalRegistry {
 
   /**
    * Takes back the proposals of a previous start. What waited waits on until its expiry, the
-   * one it had; one whose time ran out while the server was down expires now.
+   * one it had, and is read again: whoever approves it publishes what the files say now. One
+   * whose time ran out while the server was down expires now, and one whose expiry can not be
+   * read expires too, as a fail-safe.
    */
   async restore(): Promise<void> {
     const store = this.options.store
@@ -111,26 +131,43 @@ export class ProposalRegistry {
       return
     }
     const { records, skipped } = await store.load()
-    skipped.forEach((name) => this.options.log?.(`skip proposal record ${name}: it can not be read`))
+    skipped.forEach((entry) => this.options.log?.(`skip proposal record ${entry}`))
+    // one reading of the clock for all of them
+    const now = this.now()
     for (const { proposal, bundle } of records) {
-      const entry: Entry = { proposal: { ...proposal }, bundle: proposal.state === 'waiting' ? bundle : undefined }
+      const entry: Entry = { proposal: { ...proposal } }
       this.entries.set(proposal.hash, entry)
       if (proposal.state !== 'waiting') {
         continue
       }
       if (!bundle) {
         // nothing to publish: it can not be approved, so it is over
-        this.settle(entry, 'expired')
+        this.settle(entry, 'expired', undefined, undefined, now)
         continue
+      }
+      if (hashBundle(bundle) !== proposal.hash) {
+        // not the version it names: nobody may approve these files as that one
+        this.entries.delete(proposal.hash)
+        this.options.log?.(`skip proposal ${proposal.hash}: its files are not that version`)
+        continue
+      }
+      entry.bundle = bundle
+      if (this.options.prepare) {
+        try {
+          entry.proposal = { ...entry.proposal, ...fieldsOf(await this.options.prepare(bundle)) }
+        } catch (e) {
+          this.settle(entry, 'expired', undefined, `the build file does not load after a restart: ${errorText(e)}`, now)
+          continue
+        }
       }
       if (proposal.expiresAt === undefined) {
         continue
       }
       const expiresAt = Date.parse(proposal.expiresAt)
-      if (expiresAt <= this.now()) {
-        this.settle(entry, 'expired', undefined, undefined, expiresAt)
+      if (!Number.isFinite(expiresAt) || expiresAt <= now) {
+        this.settle(entry, 'expired', undefined, undefined, Number.isFinite(expiresAt) ? expiresAt : now)
       } else {
-        this.arm(entry, expiresAt - this.now())
+        this.arm(entry, expiresAt - now)
       }
     }
     this.evict()
@@ -157,6 +194,12 @@ export class ProposalRegistry {
       return { proposal: { ...existing.proposal }, created: false }
     }
     this.checkCooldown(version, proposer)
+    const own = this.waiting().filter((waiting) => sameWho(waiting.proposedBy, proposer)).length
+    if (own >= this.maxWaitingPerProposer) {
+      throw new ProposalError(
+        `you already have ${own} build file versions waiting for an approval, at most ${this.maxWaitingPerProposer} at a time`
+      )
+    }
     if (this.waiting().length >= this.maxWaiting) {
       throw new ProposalError('too many build file versions are waiting for an approval')
     }

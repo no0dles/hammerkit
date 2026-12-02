@@ -1517,12 +1517,18 @@ export async function startServer(
   void sweepArtifacts()
   const proposals = new ProposalRegistry({
     maxWaiting: config.approvals.maxWaiting,
+    maxWaitingPerProposer: config.approvals.maxWaitingPerProposer,
     timeout: approvalTimeoutOf(config),
     cooldown: parseDuration(config.approvals.cooldown),
     store: new FileProposalStore(join(storage, 'proposals')),
+    // what waited reads its files again, as a proposal does (no fetch from git)
+    prepare: (bundle) =>
+      definitions
+        .prepare(bundle, { iss: 'restart', sub: 'restart' }, { noRemote: 'proposal' })
+        .then(({ version }) => version),
     log,
   })
-  // the proposals the server before stopped take back what waits, with their cooldowns
+  // take back what waited when the server last stopped, with its cooldowns
   await proposals.restore()
   const login = config.endpoints?.login
   const gateway = config.endpoints

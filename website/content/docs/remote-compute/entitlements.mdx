@@ -141,12 +141,14 @@ entitlements:
 approvals:
   timeout: 1h        # how long a run waits, default: until somebody decides
   maxWaiting: 100    # runs waiting at the same time, default 100
+  maxWaitingPerProposer: 10   # proposals one proposer has waiting, default 10
 ```
 
 | Key | What it does |
 | --- | --- |
-| `approvals.timeout` | How long a requested run, or a [proposed version](/docs/remote-compute/build-files#proposing-a-version), waits for its decision before it is rejected or expires. Not set by default: it waits until somebody decides. A duration such as `1h` or `30d` sets one. |
+| `approvals.timeout` | How long a requested run, or a [proposed version](/docs/remote-compute/build-files#proposing-a-version), waits for its decision before it is rejected or expires. Not set by default: a run or a proposal then waits until somebody decides. A duration such as `1h` or `30d` sets one. |
 | `approvals.maxWaiting` | Runs, and separately proposals, that wait at the same time; more are refused with `503`. `100` by default. |
+| `approvals.maxWaitingPerProposer` | Proposals one person (or agent) may have waiting at the same time; more are refused with `503`, and the proposal says how many are waiting. Without a time limit a proposal waits until somebody decides, so this keeps one proposer from filling `maxWaiting`. `10` by default. |
 | `approvals.cooldown` | After a proposal was rejected, how long its proposer can not propose that build file again, and nobody that version. `10m` by default. |
 
 * The accounts of a run are derived from the secrets of the published, hash-pinned

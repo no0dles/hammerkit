@@ -570,6 +570,9 @@ export const serverConfigSchema = z
         timeout: duration.optional(),
         // runs waiting at the same time, more are refused
         maxWaiting: z.number().int().min(1).default(100),
+        // proposed build file versions one proposer may have waiting at the same time, more are
+        // refused: without a time limit they wait until somebody decides
+        maxWaitingPerProposer: z.number().int().min(1).default(10),
         // after a version was rejected, who proposed it can not propose that build
         // file again, and nobody that version, for this long
         cooldown: duration.default('10m'),

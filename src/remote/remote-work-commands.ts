@@ -126,7 +126,7 @@ interface ProposalView {
   state: string
   proposedBy: { iss: string; sub: string }
   createdAt: string
-  expiresAt: string
+  expiresAt?: string
   decidedBy?: { sub: string }
   reason?: string
   tasks: string[]
@@ -329,10 +329,13 @@ export function describeApproval(run: ApprovalView): string[] {
         }`
     ),
     ...flagLines(run),
-    run.approvals?.[0]?.expiresAt
-      ? `  decide before ${printable(run.approvals[0].expiresAt)}`
-      : '  no time limit to decide, it waits until somebody does',
+    `  decide ${decideBefore(run.approvals?.[0]?.expiresAt)}`,
   ]
+}
+
+// When a decision is due, or that there is no time limit to make it in.
+export function decideBefore(expiresAt?: string): string {
+  return expiresAt ? `before ${printable(expiresAt)}` : 'with no time limit'
 }
 
 // What to look at first, one line.
@@ -592,7 +595,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
     }
     if (proposed) {
       environment.stdout.write(
-        `it can not run before somebody who may publish approves it, until ${printable(version.expiresAt)}\n`
+        `it can not run before somebody who may publish approves it, ${decideBefore(version.expiresAt)}\n`
       )
     }
     return { version, proposed }
@@ -864,7 +867,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
           onWaiting: (run) => {
             for (const approval of run.approvals ?? []) {
               environment.stdout.write(
-                `waiting until somebody who uses ${printable(approval.account)} approves it, before ${printable(
+                `waiting until somebody who uses ${printable(approval.account)} approves it, ${decideBefore(
                   approval.expiresAt
                 )}: hammerkit remote approve ${printable(run.id)}\n`
               )
@@ -1010,7 +1013,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
           onWaiting: (run) => {
             for (const approval of run.approvals ?? []) {
               environment.stdout.write(
-                `waiting until somebody who uses ${printable(approval.account)} approves it, before ${printable(
+                `waiting until somebody who uses ${printable(approval.account)} approves it, ${decideBefore(
                   approval.expiresAt
                 )}: hammerkit remote approve ${printable(run.id)}\n`
               )
@@ -1721,7 +1724,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
             environment.stdout.write(`${line}\n`)
           }
           if (proposal.state === 'waiting') {
-            environment.stdout.write(`  decide before ${printable(proposal.expiresAt)}\n`)
+            environment.stdout.write(`  decide ${decideBefore(proposal.expiresAt)}\n`)
           } else if (proposal.reason) {
             environment.stdout.write(`  ${printable(proposal.state)}: ${printable(proposal.reason)}\n`)
           }

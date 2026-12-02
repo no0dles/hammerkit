@@ -1,29 +1,15 @@
+import { mkdtempSync, readdirSync, rmSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
 import { vi } from 'vitest'
-import { Bundle } from '../remote/bundle'
+import { Bundle, hashBundle } from '../remote/bundle'
 import { DefinitionVersion } from './definitions'
-import { CooldownError, ProposalError, ProposalRegistry } from './proposals'
-import { ProposalRecord, ProposalStore } from './proposal-store'
+import { FileProposalStore, ProposalRecord, ProposalStore } from './proposal-store'
+import { CooldownError, Proposal, ProposalError, ProposalRegistry } from './proposals'
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
-
-// a store that keeps what it is given, as a disk does across a restart of the server
-const keptBy = () => {
-  const records = new Map<string, ProposalRecord>()
-  const store: ProposalStore = {
-    async save(record) {
-      records.set(record.proposal.hash, structuredClone(record))
-    },
-    async remove(hash) {
-      records.delete(hash)
-    },
-    async load() {
-      return { records: [...records.values()].map((record) => structuredClone(record)), skipped: [] }
-    },
-  }
-  return store
-}
 
 const version = (hash = 'sha256:' + 'a'.repeat(64)): DefinitionVersion => ({
   hash,
@@ -34,8 +20,42 @@ const version = (hash = 'sha256:' + 'a'.repeat(64)): DefinitionVersion => ({
   services: [],
 })
 const bundle: Bundle = { entry: '.hammerkit.yaml', files: { '.hammerkit.yaml': 'tasks: {}' } }
+// the hash the bundle really has: a restart checks the files against it
+const real = hashBundle(bundle)
+const hashOf = (c: string) => 'sha256:' + c.repeat(64)
 const person = (sub: string) => ({ iss: 'https://idp.corp', sub })
 const may = (allowed: boolean) => () => allowed
+
+// a proposal as the store keeps it
+const proposalOf = (hash: string, over: Partial<Proposal> = {}): Proposal => ({
+  hash,
+  entry: '.hammerkit.yaml',
+  tasks: ['build'],
+  services: [],
+  accounts: [],
+  missing: [],
+  plan: {},
+  proposedBy: person('agent'),
+  createdAt: '2026-01-01T00:00:00.000Z',
+  state: 'waiting',
+  ...over,
+})
+
+// a store that keeps what it is given, as a disk does across a restart of the server
+const keptBy = (): ProposalStore => {
+  const records = new Map<string, ProposalRecord>()
+  return {
+    async save(record) {
+      records.set(record.proposal.hash, structuredClone(record))
+    },
+    async remove(hash) {
+      records.delete(hash)
+    },
+    async load() {
+      return { records: [...records.values()].map((record) => structuredClone(record)), skipped: [] }
+    },
+  }
+}
 
 describe('ProposalRegistry', () => {
   it('holds a proposed version and tells what it is', () => {
@@ -143,7 +163,7 @@ describe('ProposalRegistry', () => {
 
   it('only holds so many, and forgets the oldest decided ones', async () => {
     const registry = new ProposalRegistry({ maxWaiting: 2, keep: 1 })
-    const hash = (c: string) => 'sha256:' + c.repeat(64)
+    const hash = hashOf
     registry.propose(version(hash('a')), bundle, person('agent'))
     registry.propose(version(hash('b')), bundle, person('agent'))
     expect(() => registry.propose(version(hash('c')), bundle, person('agent'))).toThrow(ProposalError)
@@ -157,25 +177,24 @@ describe('ProposalRegistry', () => {
   })
 
   describe('cooldown', () => {
-    const hash = (c: string) => 'sha256:' + c.repeat(64)
     const reject = (registry: ProposalRegistry, h: string) =>
       registry.decide(person('dev'), h, 'rejected', may(true), async () => {})
 
     it('keeps who was turned down, and nobody the same version, from proposing again at once', async () => {
       let now = Date.parse('2026-01-01T00:00:00Z')
       const registry = new ProposalRegistry({ cooldown: 600_000, now: () => now })
-      registry.propose(version(hash('a')), bundle, person('agent'))
-      await reject(registry, hash('a'))
+      registry.propose(version(hashOf('a')), bundle, person('agent'))
+      await reject(registry, hashOf('a'))
 
       now += 60_000
-      expect(() => registry.propose(version(hash('a')), bundle, person('agent'))).toThrow(CooldownError)
-      expect(() => registry.propose(version(hash('b')), bundle, person('agent'))).toThrow(/propose again in 9m/)
+      expect(() => registry.propose(version(hashOf('a')), bundle, person('agent'))).toThrow(CooldownError)
+      expect(() => registry.propose(version(hashOf('b')), bundle, person('agent'))).toThrow(/propose again in 9m/)
       // somebody else with another version is not held back
-      expect(() => registry.propose(version(hash('b')), bundle, person('other'))).not.toThrow()
-      expect(() => registry.propose(version(hash('a')), bundle, person('other'))).toThrow(CooldownError)
+      expect(() => registry.propose(version(hashOf('b')), bundle, person('other'))).not.toThrow()
+      expect(() => registry.propose(version(hashOf('a')), bundle, person('other'))).toThrow(CooldownError)
 
       now += 600_000
-      expect(() => registry.propose(version(hash('a')), bundle, person('agent'))).not.toThrow()
+      expect(() => registry.propose(version(hashOf('a')), bundle, person('agent'))).not.toThrow()
       registry.close()
     })
   })
@@ -184,6 +203,35 @@ describe('ProposalRegistry', () => {
     const registry = new ProposalRegistry()
     registry.close()
     expect(() => registry.propose(version(), bundle, person('agent'))).toThrow('shutting down')
+  })
+})
+
+describe('ProposalRegistry per proposer', () => {
+  it('holds only so many of one proposer, and lets the others propose', () => {
+    const registry = new ProposalRegistry({ maxWaitingPerProposer: 2 })
+    registry.propose(version(hashOf('a')), bundle, person('agent'))
+    registry.propose(version(hashOf('b')), bundle, person('agent'))
+    expect(() => registry.propose(version(hashOf('c')), bundle, person('agent'))).toThrow(/at most 2/)
+    expect(() => registry.propose(version(hashOf('c')), bundle, person('other'))).not.toThrow()
+    registry.close()
+  })
+
+  it('counts only the proposals that wait', async () => {
+    const registry = new ProposalRegistry({ maxWaitingPerProposer: 1 })
+    registry.propose(version(hashOf('a')), bundle, person('agent'))
+    expect(() => registry.propose(version(hashOf('b')), bundle, person('agent'))).toThrow(ProposalError)
+    await registry.decide(person('dev'), hashOf('a'), 'rejected', may(true), async () => {})
+    expect(() => registry.propose(version(hashOf('b')), bundle, person('agent'))).not.toThrow()
+    registry.close()
+  })
+
+  it('allows ten waiting by one proposer by default', () => {
+    const registry = new ProposalRegistry()
+    for (const c of 'abcdefghij') {
+      registry.propose(version(hashOf(c)), bundle, person('agent'))
+    }
+    expect(() => registry.propose(version(hashOf('k')), bundle, person('agent'))).toThrow(/at most 10/)
+    registry.close()
   })
 })
 
@@ -226,13 +274,13 @@ describe('ProposalRegistry restart', () => {
     vi.useRealTimers()
   })
 
-  const hash = version().hash
+  const hash = real
 
   it('keeps what waits with its files, so whoever decides can still approve it', async () => {
     const store = keptBy()
     const first = new ProposalRegistry({ store, timeout: HOUR })
     await first.restore()
-    first.propose(version(), bundle, person('agent'))
+    first.propose(version(hash), bundle, person('agent'))
     await first.flush()
     first.close()
 
@@ -255,7 +303,7 @@ describe('ProposalRegistry restart', () => {
     const store = keptBy()
     const first = new ProposalRegistry({ store, timeout: HOUR })
     await first.restore()
-    const { proposal } = first.propose(version(), bundle, person('agent'))
+    const { proposal } = first.propose(version(hash), bundle, person('agent'))
     await first.flush()
     first.close()
 
@@ -274,7 +322,7 @@ describe('ProposalRegistry restart', () => {
     const store = keptBy()
     const first = new ProposalRegistry({ store, timeout: HOUR })
     await first.restore()
-    const { proposal } = first.propose(version(), bundle, person('agent'))
+    const { proposal } = first.propose(version(hash), bundle, person('agent'))
     await first.flush()
     first.close()
 
@@ -291,7 +339,7 @@ describe('ProposalRegistry restart', () => {
     const store = keptBy()
     const first = new ProposalRegistry({ store, cooldown: 10 * MINUTE })
     await first.restore()
-    first.propose(version(), bundle, person('agent'))
+    first.propose(version(hash), bundle, person('agent'))
     await first.decide(person('dev'), hash, 'rejected', may(true), async () => undefined, 'no')
     await first.flush()
     first.close()
@@ -300,10 +348,189 @@ describe('ProposalRegistry restart', () => {
     const second = new ProposalRegistry({ store, cooldown: 10 * MINUTE })
     await second.restore()
     expect(second.get(hash)).toMatchObject({ state: 'rejected', reason: 'no' })
-    expect(() => second.propose(version(), bundle, person('agent'))).toThrow(/propose again in 9m/)
+    expect(() => second.propose(version(hash), bundle, person('agent'))).toThrow(/propose again in 9m/)
     vi.advanceTimersByTime(9 * MINUTE)
-    expect(() => second.propose(version(), bundle, person('agent'))).not.toThrow()
+    expect(() => second.propose(version(hash), bundle, person('agent'))).not.toThrow()
     await second.flush()
     second.close()
+  })
+
+  it('restores a proposal without a time limit, and it can still be approved', async () => {
+    const store = keptBy()
+    const first = new ProposalRegistry({ store })
+    await first.restore()
+    first.propose(version(hash), bundle, person('agent'))
+    await first.flush()
+    first.close()
+
+    vi.advanceTimersByTime(365 * DAY)
+    const second = new ProposalRegistry({ store })
+    await second.restore()
+    expect(second.get(hash)).toMatchObject({ state: 'waiting' })
+    expect(second.get(hash)?.expiresAt).toBeUndefined()
+    expect(await second.decide(person('dev'), hash, 'approved', may(true), async () => undefined)).toMatchObject({
+      status: 'ok',
+      proposal: { state: 'approved' },
+    })
+    await second.flush()
+    second.close()
+  })
+
+  it('expires a waiting proposal with an expiry it can not read, at once', async () => {
+    const store = keptBy()
+    await store.save({ proposal: proposalOf(hash, { expiresAt: 'soon' }), bundle })
+    const registry = new ProposalRegistry({ store, timeout: HOUR })
+    await registry.restore()
+    expect(registry.get(hash)).toMatchObject({ state: 'expired' })
+    expect(registry.waiting()).toEqual([])
+    await registry.flush()
+    registry.close()
+  })
+
+  it('expires a waiting proposal that has no files to publish', async () => {
+    const store = keptBy()
+    await store.save({ proposal: proposalOf(hash) })
+    const registry = new ProposalRegistry({ store, timeout: HOUR })
+    await registry.restore()
+    expect(registry.get(hash)).toMatchObject({ state: 'expired' })
+    expect(registry.waiting()).toEqual([])
+    await registry.flush()
+    registry.close()
+  })
+
+  it('drops a waiting record whose files are not the version it names, and logs it', async () => {
+    const store = keptBy()
+    await store.save({
+      proposal: proposalOf(hash),
+      bundle: { entry: '.hammerkit.yaml', files: { '.hammerkit.yaml': 'tasks: { other: {} }\n' } },
+    })
+    const log = vi.fn()
+    const registry = new ProposalRegistry({ store, log })
+    await registry.restore()
+    expect(registry.get(hash)).toBeUndefined()
+    expect(registry.waiting()).toEqual([])
+    expect(log).toHaveBeenCalledWith(expect.stringContaining(hash))
+    registry.close()
+  })
+
+  it('logs what it can not read back, and keeps going', async () => {
+    const store: ProposalStore = {
+      ...keptBy(),
+      load: async () => ({ records: [], skipped: ['sha256-bad.json: not a proposal record'] }),
+    }
+    const log = vi.fn()
+    const registry = new ProposalRegistry({ store, log })
+    await registry.restore()
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('sha256-bad.json'))
+    expect(registry.all()).toEqual([])
+    registry.close()
+  })
+
+  it('reads the files again after a restart, so what is approved is what the files say now', async () => {
+    const store = keptBy()
+    await store.save({ proposal: proposalOf(hash, { plan: { old: {} as any } }), bundle })
+    const prepare = vi.fn(async () => ({ ...version(hash), plan: { build: {} as any } }))
+    const registry = new ProposalRegistry({ store, prepare })
+    await registry.restore()
+    expect(prepare).toHaveBeenCalledWith(bundle)
+    expect(registry.get(hash)?.plan).toEqual({ build: {} })
+    await registry.flush()
+    registry.close()
+  })
+
+  it('expires a proposal whose files do not load after a restart, with the reason', async () => {
+    const store = keptBy()
+    await store.save({ proposal: proposalOf(hash), bundle })
+    const registry = new ProposalRegistry({
+      store,
+      prepare: async () => {
+        throw new Error('the build file names a source the server does not have')
+      },
+    })
+    await registry.restore()
+    expect(registry.get(hash)).toMatchObject({
+      state: 'expired',
+      reason: expect.stringContaining('does not load after a restart'),
+    })
+    await registry.flush()
+    registry.close()
+  })
+
+  it('keeps a decision in memory when it can not be written, and logs it', async () => {
+    const inner = keptBy()
+    let failing = false
+    const store: ProposalStore = {
+      ...inner,
+      save: async (record) => {
+        if (failing) {
+          throw new Error('disk full')
+        }
+        await inner.save(record)
+      },
+    }
+    const log = vi.fn()
+    const registry = new ProposalRegistry({ store, log })
+    await registry.restore()
+    registry.propose(version(hash), bundle, person('agent'))
+    await registry.flush()
+    failing = true
+    expect(await registry.decide(person('dev'), hash, 'approved', may(true), async () => undefined)).toMatchObject({
+      status: 'ok',
+      proposal: { state: 'approved' },
+    })
+    await registry.flush()
+    expect(registry.get(hash)?.state).toBe('approved')
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('was not written'))
+    registry.close()
+  })
+})
+
+describe('ProposalRegistry on disk', () => {
+  let directory: string
+  beforeEach(() => {
+    directory = mkdtempSync(join(tmpdir(), 'hammerkit-proposals-'))
+  })
+  afterEach(() => {
+    rmSync(directory, { recursive: true, force: true })
+  })
+
+  it('takes back what waits, with its files, through the store on disk', async () => {
+    const store = new FileProposalStore(join(directory, 'proposals'))
+    const first = new ProposalRegistry({ store })
+    await first.restore()
+    first.propose(version(real), bundle, person('agent'))
+    await first.flush()
+    first.close()
+
+    const second = new ProposalRegistry({ store })
+    await second.restore()
+    expect(second.waiting().map((proposal) => proposal.hash)).toEqual([real])
+    const published: Bundle[] = []
+    expect(
+      await second.decide(person('dev'), real, 'approved', may(true), async (b) => {
+        published.push(b)
+      })
+    ).toMatchObject({ status: 'ok', proposal: { state: 'approved' } })
+    expect(published).toEqual([bundle])
+    await second.flush()
+    second.close()
+  })
+
+  it('removes the records beyond keep when it takes them back', async () => {
+    const store = new FileProposalStore(join(directory, 'proposals'))
+    const decided = [
+      ['a', '2026-01-01T00:00:00.000Z'],
+      ['b', '2026-01-02T00:00:00.000Z'],
+      ['c', '2026-01-03T00:00:00.000Z'],
+    ]
+    for (const [c, createdAt] of decided) {
+      await store.save({ proposal: proposalOf(hashOf(c), { state: 'rejected', createdAt }) })
+    }
+    const registry = new ProposalRegistry({ store, keep: 1 })
+    await registry.restore()
+    await registry.flush()
+    expect(registry.all().map((proposal) => proposal.hash)).toEqual([hashOf('c')])
+    expect(readdirSync(join(directory, 'proposals'))).toEqual([`sha256-${'c'.repeat(64)}.json`])
+    registry.close()
   })
 })

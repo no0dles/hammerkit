@@ -323,7 +323,8 @@ A proposal is visible to its proposer and to everyone who may publish; what the 
 neither proposed nor may decide does not exist for them (`404`), and one that is
 decided or expired is `409`. A proposal expires after the `approvals.timeout`, when one is
 set, like a requested run does; without one it waits until somebody decides.
-`approvals.maxWaiting` limits the proposals that wait (`503`). Proposals are kept on disk, as
+`approvals.maxWaiting` limits the proposals that wait, and `approvals.maxWaitingPerProposer` (`10`) the ones one
+proposer has waiting; more are refused (`503`). Proposals are kept on disk, as
 runs are: a restart takes back what waits, with its files and its expiry, and the cooldowns
 of the rejections. Each proposal and decision is logged with who made it.
 

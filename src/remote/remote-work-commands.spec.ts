@@ -488,7 +488,8 @@ describe('remote run', () => {
       expect(waiting).toBeDefined()
       expect((await h.call('bob', 'POST', `/v1/approvals/${waiting?.id}/approve`, {})).status).toBe(200)
       const out = await running
-      expect(out).toContain(`waiting until somebody who uses op-payments-prod approves it, before `)
+      // no approvals.timeout is set on this server: the approval has no time limit
+      expect(out).toContain(`waiting until somebody who uses op-payments-prod approves it, with no time limit: `)
       expect(out).toContain(`: hammerkit remote approve ${waiting?.id}`)
       expect(out).toContain(`\ndeploy main@${COMMIT}`)
       expect(out).toMatch(/succeeded$/m)
