@@ -9,9 +9,11 @@ services:
     description: the hammerkit.dev website, next dev on port 3000
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     deps: [root:install]
-    mounts: [.]
+    # the tutorial pages include files of ../examples at build time, and the changelog
+    # pages are generated from ../CHANGELOG.md, as `npm run dev` does in its predev step
+    mounts: [., ../examples, ../CHANGELOG.md]
     shell: sh
-    cmd: node_modules/.bin/next dev -H 0.0.0.0 -p 3000
+    cmd: node scripts/changelog.mjs && node_modules/.bin/next dev -H 0.0.0.0 -p 3000
     ports: [3000]
     continuous: true
     network: none
