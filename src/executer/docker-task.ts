@@ -282,7 +282,8 @@ export async function exportGenerates(
     await environment.file.createDirectory(generate.path)
     await new Promise<void>((resolve, reject) => {
       // tar reports an entry it cannot write as a warning and goes on, which would leave the
-      // output short without a failure: a warning fails the export
+      // output short without a failure: a warning fails the export. Its info (such as
+      // stripping the / of an absolute path) does not.
       const warnings: string[] = []
       readable
         .pipe(
@@ -290,7 +291,11 @@ export async function exportGenerates(
             cwd: generate.path,
             newer: true,
             stripComponents: 1,
-            onwarn: (code, message) => warnings.push(`${code} ${message}`),
+            onwarn: (code, message) => {
+              if (code !== 'TAR_ENTRY_INFO') {
+                warnings.push(`${code} ${message}`)
+              }
+            },
           })
         )
         .on('close', () => {

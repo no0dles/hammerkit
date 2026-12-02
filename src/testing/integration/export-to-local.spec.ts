@@ -1,5 +1,6 @@
 import { getTestSuite } from '../get-test-suite'
 import { join } from 'path'
+import { statSync } from 'fs'
 import { requiresLinuxContainers } from '../requires-linux-containers'
 
 describe('export to local', () => {
@@ -26,6 +27,11 @@ describe('export to local', () => {
       expect(result.success).toBeTruthy()
       expect(await environment.file.exists(join(environment.cwd, 'node_modules/.bin/tool'))).toBeTruthy()
       expect(await environment.file.exists(join(environment.cwd, 'dashboard/node_modules/.bin/dash'))).toBeTruthy()
+      // the folders Docker would create as root under the bind mount are the user's
+      const uid = process.getuid?.()
+      if (uid !== undefined) {
+        expect(statSync(join(environment.cwd, 'node_modules')).uid).toBe(uid)
+      }
     })
   )
 
