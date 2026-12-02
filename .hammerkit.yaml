@@ -8,8 +8,9 @@
 # by `hammerkit cache pull|push --remote ci`.
 #
 # This is the one entry build file of the repository, for CI, for developer machines
-# and for the coding agents working on a sandbox of it. The dashboard is a sub-project
-# (dashboard/.hammerkit.yaml, referenced below). A hammerkit server publishes every
+# and for the coding agents working on a sandbox of it. The dashboard and the website
+# are sub-projects (dashboard/.hammerkit.yaml, website/.hammerkit.yaml, referenced
+# below). A hammerkit server publishes every
 # task and service without `publish: false`, for those agents: the tasks run in node's
 # image on the files of the sandbox. A new CI-only task needs `publish: false`.
 # src/server/plan.spec.ts pins the published list.
@@ -21,10 +22,11 @@ caches:
       type: registry
       repository: ghcr.io/no0dles/hammerkit-cache
 
-# The dashboard is a sub-project with its own build file (dashboard/.hammerkit.yaml):
-# its build and its dev server. Its tasks are named `dashboard:<task>` here.
+# The dashboard and the website are sub-projects with their own build files: their build
+# and their dev servers. Their tasks are named `dashboard:<task>` and `website:<task>` here.
 references:
   dashboard: dashboard
+  website: website
 
 tasks:
   # the shell of the agent, see https://hammerkit.dev/docs/remote-compute/agents
@@ -48,13 +50,13 @@ tasks:
     timeout: 15m
 
   # The one install of the repository, for CI, developer machines and sandboxes: the root
-  # packages and the dashboard's (dashboard/package-lock.json), in one cached task. It runs
-  # in node's image, not on the runner, so the same definition works everywhere hammerkit
-  # runs (the Windows unit job does not use hammerkit and runs npm ci itself). Its outputs
-  # are exported, so local tasks on the runner find node_modules in the working tree, also
-  # on a cache hit.
+  # packages and those of its sub-projects, the dashboard and the website, in one cached
+  # task. It runs in node's image, not on the runner, so the same definition works
+  # everywhere hammerkit runs (the Windows unit job does not use hammerkit and runs npm ci
+  # itself). Its outputs are exported, so local tasks on the runner find node_modules in
+  # the working tree, also on a cache hit.
   install:
-    description: install the npm dependencies of the repository and of its dashboard (npm ci)
+    description: install the npm dependencies of the repository and of its dashboard and website (npm ci)
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     mounts: [.]
     src:
@@ -62,15 +64,20 @@ tasks:
       - package-lock.json
       - dashboard/package.json
       - dashboard/package-lock.json
+      - website/package.json
+      - website/package-lock.json
     generates:
       - path: node_modules
         export: true
       - path: dashboard/node_modules
         export: true
+      - path: website/node_modules
+        export: true
     args: false
     cmds:
       - npm ci --no-audit --no-fund
       - npm ci --prefix dashboard --no-audit --no-fund
+      - npm ci --prefix website --no-audit --no-fund
     network: { allow: [registry.npmjs.org] }
     timeout: 10m
 
