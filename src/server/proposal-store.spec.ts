@@ -119,12 +119,17 @@ describe('FileProposalStore', () => {
     mkdirSync(directory, { recursive: true, mode: 0o755 })
     chmodSync(directory, 0o755)
     await store.save(record())
-    expect(statSync(directory).mode & 0o777).toBe(0o700)
+    // POSIX file modes do not exist on Windows
+    if (process.platform !== 'win32') {
+      expect(statSync(directory).mode & 0o777).toBe(0o700)
+    }
   })
 
   it('writes each file private', async () => {
     await store.save(record())
     const [name] = files()
-    expect(statSync(join(directory, name)).mode & 0o777).toBe(0o600)
+    if (process.platform !== 'win32') {
+      expect(statSync(join(directory, name)).mode & 0o777).toBe(0o600)
+    }
   })
 })
