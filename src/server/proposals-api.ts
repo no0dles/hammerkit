@@ -155,6 +155,9 @@ export async function handleProposals(
       case 'not-waiting':
         send(res, 409, { error: `the proposal is ${result.state}, it does not wait for an approval` })
         break
+      case 'unreadable':
+        send(res, 503, { error: 'the files of this version can not be read right now, try again later' })
+        break
       default:
         send(res, 404, { error: 'not found' })
     }

@@ -329,13 +329,18 @@ export function describeApproval(run: ApprovalView): string[] {
         }`
     ),
     ...flagLines(run),
-    `  decide ${decideBefore(run.approvals?.[0]?.expiresAt)}`,
+    `  ${decideDue(run.approvals?.[0]?.expiresAt)}`,
   ]
 }
 
 // When a decision is due, or that there is no time limit to make it in.
 export function decideBefore(expiresAt?: string): string {
   return expiresAt ? `before ${printable(expiresAt)}` : 'with no time limit'
+}
+
+// What a decision is due by, as a line of its own.
+export function decideDue(expiresAt?: string): string {
+  return expiresAt ? `decide before ${printable(expiresAt)}` : 'no time limit to decide'
 }
 
 // What to look at first, one line.
@@ -1724,7 +1729,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
             environment.stdout.write(`${line}\n`)
           }
           if (proposal.state === 'waiting') {
-            environment.stdout.write(`  decide ${decideBefore(proposal.expiresAt)}\n`)
+            environment.stdout.write(`  ${decideDue(proposal.expiresAt)}\n`)
           } else if (proposal.reason) {
             environment.stdout.write(`  ${printable(proposal.state)}: ${printable(proposal.reason)}\n`)
           }

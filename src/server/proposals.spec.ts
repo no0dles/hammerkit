@@ -5,6 +5,7 @@ import { vi } from 'vitest'
 import { Bundle, hashBundle } from '../remote/bundle'
 import { DefinitionVersion } from './definitions'
 import { FileProposalStore, ProposalRecord, ProposalStore } from './proposal-store'
+import { DefinitionError } from './plan'
 import { CooldownError, Proposal, ProposalError, ProposalRegistry } from './proposals'
 
 const MINUTE = 60_000
@@ -438,13 +439,13 @@ describe('ProposalRegistry restart', () => {
     registry.close()
   })
 
-  it('expires a proposal whose files do not load after a restart, with the reason', async () => {
+  it('expires a proposal whose files are refused after a restart, with the reason', async () => {
     const store = keptBy()
     await store.save({ proposal: proposalOf(hash), bundle })
     const registry = new ProposalRegistry({
       store,
       prepare: async () => {
-        throw new Error('the build file names a source the server does not have')
+        throw new DefinitionError('the build file names a source the server does not have')
       },
     })
     await registry.restore()
@@ -453,6 +454,88 @@ describe('ProposalRegistry restart', () => {
       reason: expect.stringContaining('does not load after a restart'),
     })
     await registry.flush()
+    registry.close()
+  })
+
+  it('keeps a proposal waiting when its files can not be read for now, and reads them again on a decision', async () => {
+    const store = keptBy()
+    await store.save({ proposal: proposalOf(hash, { plan: { old: {} as any } }), bundle })
+    let reading = false
+    const prepare = vi.fn(async () => {
+      if (!reading) {
+        throw new Error('the disk is busy')
+      }
+      return { ...version(hash), plan: { build: {} as any } }
+    })
+    const log = vi.fn()
+    const registry = new ProposalRegistry({ store, prepare, log })
+    await registry.restore()
+    expect(registry.get(hash)?.state).toBe('waiting')
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('the disk is busy'))
+
+    reading = true
+    const published = vi.fn(async () => undefined)
+    expect(await registry.decide(person('dev'), hash, 'approved', may(true), published)).toMatchObject({
+      status: 'ok',
+      proposal: { state: 'approved' },
+    })
+    expect(published).toHaveBeenCalledTimes(1)
+    await registry.flush()
+    registry.close()
+  })
+
+  it('does not publish a proposal whose files it can not read, and says so', async () => {
+    const store = keptBy()
+    await store.save({ proposal: proposalOf(hash), bundle })
+    const prepare = vi.fn(async () => {
+      throw new Error('the disk is busy')
+    })
+    const registry = new ProposalRegistry({ store, prepare, log: vi.fn() })
+    await registry.restore()
+    const published = vi.fn(async () => undefined)
+    expect(await registry.decide(person('dev'), hash, 'approved', may(true), published)).toMatchObject({
+      status: 'unreadable',
+    })
+    expect(published).not.toHaveBeenCalled()
+    expect(registry.get(hash)?.state).toBe('waiting')
+    registry.close()
+  })
+
+  it('expires a proposal whose files are refused when a decision reads them', async () => {
+    const store = keptBy()
+    await store.save({ proposal: proposalOf(hash), bundle })
+    let reading = true
+    const registry = new ProposalRegistry({
+      store,
+      prepare: async () => {
+        if (reading) {
+          throw new Error('the disk is busy')
+        }
+        throw new DefinitionError('the build file names a source the server does not have')
+      },
+      log: vi.fn(),
+    })
+    await registry.restore()
+    reading = false
+    const published = vi.fn(async () => undefined)
+    expect(await registry.decide(person('dev'), hash, 'approved', may(true), published)).toEqual({
+      status: 'not-waiting',
+      state: 'expired',
+    })
+    expect(published).not.toHaveBeenCalled()
+    await registry.flush()
+    registry.close()
+  })
+
+  it('takes the accounts the files use as missing after a restart, so the approver has to use them', async () => {
+    const store = keptBy()
+    await store.save({ proposal: proposalOf(hash, { accounts: [], missing: [] }), bundle })
+    const registry = new ProposalRegistry({
+      store,
+      prepare: async () => ({ ...version(hash), accounts: ['prod'] }),
+    })
+    await registry.restore()
+    expect(registry.get(hash)).toMatchObject({ accounts: ['prod'], missing: ['prod'] })
     registry.close()
   })
 

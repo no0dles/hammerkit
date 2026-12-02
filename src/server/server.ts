@@ -1521,7 +1521,9 @@ export async function startServer(
     timeout: approvalTimeoutOf(config),
     cooldown: parseDuration(config.approvals.cooldown),
     store: new FileProposalStore(join(storage, 'proposals')),
-    // what waited reads its files again, as a proposal does (no fetch from git)
+    // what waited reads its files again, as a proposal does (no fetch from git). The principal
+    // { iss: 'restart', sub: 'restart' } is a placeholder: prepare only reads the files, and
+    // nothing is recorded as its doing
     prepare: (bundle) =>
       definitions
         .prepare(bundle, { iss: 'restart', sub: 'restart' }, { noRemote: 'proposal' })

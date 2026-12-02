@@ -1,5 +1,6 @@
 import { Annotations, Bundle, hashBundle } from '../remote/bundle'
 import { DefinitionVersion, TaskPlan } from './definitions'
+import { DefinitionError } from './plan'
 import { Principal } from './oauth'
 import type { ProposalStore } from './proposal-store'
 import { setLongTimeout } from '../utils/long-timer'
@@ -11,12 +12,15 @@ const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const sameWho = (a: Identity, b: Identity) => a.iss === b.iss && a.sub === b.sub
 
 // what the files say of a version, as a proposal keeps it; the annotations are the
-// proposer's and not part of the hash, so a restart keeps them as they were
+// proposer's and not part of the hash, so a restart keeps them as they were. Every account
+// the files use is missing: who proposed them is not known from the files, so whoever
+// approves has to use all of them
 const fieldsOf = (version: DefinitionVersion) => ({
   entry: version.entry,
   tasks: version.tasks,
   services: version.services,
   accounts: version.accounts ?? [],
+  missing: version.accounts ?? [],
   plan: version.plan ?? {},
 })
 
@@ -55,6 +59,12 @@ export type ProposalDecision =
   | { status: 'not-found' }
   | { status: 'own-proposal' }
   | { status: 'not-waiting'; state: ProposalState }
+  // its files can not be read for now: nothing is published, and it can be decided later
+  | { status: 'unreadable' }
+
+// what reading the files of a proposal again gave: a refusal of the files will not change,
+// any other failure may
+type Reading = { state: 'ok' } | { state: 'refused'; reason: string } | { state: 'unavailable' }
 
 export class ProposalError extends Error {
   // what the caller is told
@@ -72,6 +82,8 @@ interface Entry {
   bundle?: Bundle
   // what cancels the expiry
   cancel?: () => void
+  // its plan and accounts could not be read: it is not approvable until a read succeeds
+  unread?: boolean
 }
 
 export interface ProposalOptions {
@@ -79,8 +91,8 @@ export interface ProposalOptions {
   maxWaiting?: number
   // proposals one proposer may have waiting at the same time, more are refused
   maxWaitingPerProposer?: number
-  // reads the files of a waiting proposal again after a restart: what whoever approves it
-  // reads is what the files say now (the server's own reading of a bundle)
+  // reads the files of a waiting proposal again after a restart and before it is decided:
+  // what whoever approves it reads is what the files say now (the server's own reading)
   prepare?: (bundle: Bundle) => Promise<DefinitionVersion>
   // how long one waits (ms); without it a proposal waits until somebody decides
   timeout?: number
@@ -121,9 +133,10 @@ export class ProposalRegistry {
 
   /**
    * Takes back the proposals of a previous start. What waited waits on until its expiry, the
-   * one it had, and is read again: whoever approves it publishes what the files say now. One
-   * whose time ran out while the server was down expires now, and one whose expiry can not be
-   * read expires too, as a fail-safe.
+   * one it had. Its files are read again now; if that is refused it expires, and if it fails
+   * for now it waits and is read again before it is decided. One whose time ran out while the
+   * server was down expires now, and one whose expiry can not be read expires too, as a
+   * fail-safe.
    */
   async restore(): Promise<void> {
     const store = this.options.store
@@ -152,13 +165,10 @@ export class ProposalRegistry {
         continue
       }
       entry.bundle = bundle
-      if (this.options.prepare) {
-        try {
-          entry.proposal = { ...entry.proposal, ...fieldsOf(await this.options.prepare(bundle)) }
-        } catch (e) {
-          this.settle(entry, 'expired', undefined, `the build file does not load after a restart: ${errorText(e)}`, now)
-          continue
-        }
+      const reading = await this.reread(entry)
+      if (reading.state === 'refused') {
+        this.settle(entry, 'expired', undefined, `the build file does not load after a restart: ${reading.reason}`, now)
+        continue
       }
       if (proposal.expiresAt === undefined) {
         continue
@@ -248,9 +258,9 @@ export class ProposalRegistry {
     return this.entries.get(hash)?.bundle
   }
 
-  // An approval publishes the files first (`publish`), and only then is the
-  // proposal approved, so it never claims a version that is not there. Nobody
-  // decides on their own proposal.
+  // An approval reads the files again when they could not be read before, then publishes
+  // them (`publish`), and only then is the proposal approved, so it never claims a version
+  // that is not there. Nobody decides on their own proposal.
   async decide(
     decider: Pick<Principal, 'iss' | 'sub'>,
     hash: string,
@@ -269,6 +279,24 @@ export class ProposalRegistry {
     if (entry.proposal.state !== 'waiting' || !entry.bundle) {
       return { status: 'not-waiting', state: entry.proposal.state }
     }
+    if (entry.unread) {
+      const reading = await this.reread(entry)
+      if (reading.state === 'refused') {
+        this.settle(entry, 'expired', undefined, `the build file does not load: ${reading.reason}`)
+        return { status: 'not-waiting', state: 'expired' }
+      }
+      if (reading.state === 'unavailable') {
+        return { status: 'unreadable' }
+      }
+      if (entry.proposal.state !== 'waiting') {
+        return { status: 'not-waiting', state: entry.proposal.state }
+      }
+      this.persist(entry)
+      // the accounts it needs may have changed with the files
+      if (!mayDecide(entry.proposal)) {
+        return { status: 'not-found' }
+      }
+    }
     if (outcome === 'approved') {
       await publish(entry.bundle)
       if (entry.proposal.state !== 'waiting') {
@@ -283,6 +311,27 @@ export class ProposalRegistry {
     this.closed = true
     for (const entry of this.entries.values()) {
       this.disarm(entry)
+    }
+  }
+
+  // Reads the files of an entry again. A refusal (DefinitionError) is the files' own and does
+  // not change; any other failure may, so the entry stays unread and waiting.
+  private async reread(entry: Entry): Promise<Reading> {
+    const prepare = this.options.prepare
+    if (!prepare || !entry.bundle) {
+      return { state: 'ok' }
+    }
+    try {
+      entry.proposal = { ...entry.proposal, ...fieldsOf(await prepare(entry.bundle)) }
+      entry.unread = false
+      return { state: 'ok' }
+    } catch (e) {
+      if (e instanceof DefinitionError) {
+        return { state: 'refused', reason: errorText(e) }
+      }
+      entry.unread = true
+      this.options.log?.(`the files of proposal ${entry.proposal.hash} can not be read now: ${errorText(e)}`)
+      return { state: 'unavailable' }
     }
   }
 
@@ -316,6 +365,7 @@ export class ProposalRegistry {
       entry.proposal.reason = reason
     }
     entry.bundle = undefined
+    entry.unread = false
     this.persist(entry)
   }
 
