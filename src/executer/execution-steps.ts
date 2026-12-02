@@ -1,13 +1,13 @@
 import { pull } from '../docker/pull'
 import { Environment } from './environment'
 import { ensureVolumeExists, recreateVolume, volumeLabels } from './get-docker-executor'
-import { dirname, extname, isAbsolute } from 'path'
+import { dirname, extname, isAbsolute, join, relative } from 'path'
 import { setUserPermission } from './set-user-permission'
 import Dockerode, { Container } from 'dockerode'
 import { WorkItem } from '../planner/work-item'
 import { ContainerWorkTask, isContainerWorkTask } from '../planner/work-task'
 import { ContainerWorkService, isContainerWorkService } from '../planner/work-service'
-import { getContainerBinds } from './get-container-binds'
+import { getContainerBinds, isInside } from './get-container-binds'
 import { assertItemPathsWithinRoot } from '../planner/utils/assert-item-paths'
 import { getErrorMessage } from '../log'
 
@@ -104,6 +104,20 @@ export async function prepareMounts(
           'warn',
           `can't create ${mount.localPath} (${getErrorMessage(e)}), Docker creates it on its host as root`
         )
+      }
+    }
+  }
+  if (isContainerWorkTask(item.data)) {
+    // Docker creates the folder of a volume nested under a bind mount on the host, as root and
+    // empty, when the container starts. Its outputs could not be exported into it, so the folder
+    // is created here, as the user, before the container starts.
+    for (const gen of item.data.generates) {
+      if (gen.isFile) {
+        continue
+      }
+      const mount = item.data.mounts.find((m) => isInside(gen.path, m.containerPath))
+      if (mount) {
+        await environment.file.createDirectory(join(mount.localPath, relative(mount.containerPath, gen.path)))
       }
     }
   }

@@ -24,8 +24,6 @@ import {
 } from '../docker/server-tools'
 import { printContainerOptions } from './print-container-options'
 import { extract } from 'tar'
-import { appendFileSync, existsSync, lstatSync, readdirSync } from 'fs'
-import { join } from 'path'
 import { ContainerWorkTask, WorkTaskGenerate } from '../planner/work-task'
 import { WorkItem } from '../planner/work-item'
 import { TaskState } from './scheduler/task-state'
@@ -268,7 +266,7 @@ export async function dockerTask(
 
 // Copy exported directory outputs out of the container to the host. File
 // outputs are bind mounts and inherited outputs belong to their task.
-async function exportGenerates(
+export async function exportGenerates(
   environment: Environment,
   container: Container,
   generates: WorkTaskGenerate[]
@@ -278,47 +276,31 @@ async function exportGenerates(
       continue
     }
 
-    // [DEBUG-e7c1] what the export sees and does, in a file of the task's folder
-    const debugFile = join(environment.cwd, 'debug-e7c1.log')
-    const debug = (line: string) => appendFileSync(debugFile, `${line}\n`)
-    debug(
-      `[DEBUG-e7c1] export ${generate.path}, process uid ${process.getuid?.()}, host ${describePath(generate.path)}`
-    )
-
     const readable = await container.getArchive({
       path: generate.path,
     })
     await environment.file.createDirectory(generate.path)
-    debug(`[DEBUG-e7c1] before extract ${generate.path}, host ${describePath(generate.path)}`)
     await new Promise<void>((resolve, reject) => {
-      let entries = 0
+      // tar reports an entry it cannot write as a warning and goes on, which would leave the
+      // output short without a failure: a warning fails the export
+      const warnings: string[] = []
       readable
         .pipe(
           extract({
             cwd: generate.path,
             newer: true,
             stripComponents: 1,
-            onReadEntry: (entry) => {
-              entries++
-              debug(`[DEBUG-e7c1] entry ${entry.path} ${entry.type}`)
-            },
-            onwarn: (code, message) => debug(`[DEBUG-e7c1] warn ${code} ${message}`),
+            onwarn: (code, message) => warnings.push(`${code} ${message}`),
           })
         )
         .on('close', () => {
-          debug(`[DEBUG-e7c1] closed ${generate.path} after ${entries} entries`)
-          resolve()
+          if (warnings.length > 0) {
+            reject(new Error(`export of ${generate.path} failed: ${warnings.join('; ')}`))
+          } else {
+            resolve()
+          }
         })
         .on('error', (err) => reject(err))
     })
   }
-}
-
-// [DEBUG-e7c1]
-function describePath(path: string): string {
-  if (!existsSync(path)) {
-    return 'missing'
-  }
-  const stats = lstatSync(path)
-  return `uid ${stats.uid} mode ${(stats.mode & 0o777).toString(8)} entries ${readdirSync(path).length}`
 }
