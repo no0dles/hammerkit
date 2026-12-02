@@ -1,6 +1,6 @@
 import { getTestSuite } from '../get-test-suite'
 import { join } from 'path'
-import { existsSync, lstatSync, readdirSync, readlinkSync } from 'fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync } from 'fs'
 import { requiresLinuxContainers } from '../requires-linux-containers'
 import { SchedulerResult } from '../../executer/scheduler/scheduler-result'
 
@@ -18,7 +18,9 @@ function describeHostTree(dir: string): string {
     }
     return `${name}${stats.isDirectory() ? '/' : ''}`
   })
-  return `[DEBUG-e7c1] ${dir}:\n${lines.join('\n')}`
+  const debugFile = join(dir, 'debug-e7c1.log')
+  const debug = existsSync(debugFile) ? readFileSync(debugFile, 'utf8') : '[DEBUG-e7c1] no export log'
+  return `[DEBUG-e7c1] ${dir}:\n${lines.join('\n')}\n${debug}`
 }
 
 // [DEBUG-e7c1] the state of every task of the run, with the error a failing one stopped with
