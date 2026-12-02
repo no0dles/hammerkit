@@ -565,8 +565,9 @@ export const serverConfigSchema = z
     entitlements: z.array(entitlementSchema).default([]),
     approvals: z
       .object({
-        // how long a run waits for its approval before it is rejected
-        timeout: duration.default('1h'),
+        // how long a run waits for its approval before it is rejected, and a proposed version
+        // for its decision; unset, they wait until somebody decides
+        timeout: duration.optional(),
         // runs waiting at the same time, more are refused
         maxWaiting: z.number().int().min(1).default(100),
         // after a version was rejected, who proposed it can not propose that build

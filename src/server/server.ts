@@ -46,6 +46,7 @@ import { handleDefinitions } from './definitions-api'
 import { handleApprovals } from './approvals-api'
 import { handleProposals } from './proposals-api'
 import { ProposalRegistry } from './proposals'
+import { FileProposalStore } from './proposal-store'
 import { SourceStore } from './sources'
 import { handleSources } from './sources-api'
 import { SandboxFollow } from './sandbox-follow'
@@ -175,6 +176,10 @@ const MAX_WAIT_MS = 50_000
 const CHECK_SWEEP_MS = 6 * 60 * 60 * 1000
 // how often the outputs of runs that are over their time are removed
 const ARTIFACT_SWEEP_MS = 60 * 60 * 1000
+
+// how long a run or a proposed version waits for its approval, unset: until somebody decides
+const approvalTimeoutOf = (config: ServerConfig): number | undefined =>
+  config.approvals.timeout === undefined ? undefined : parseDuration(config.approvals.timeout)
 
 // Server-sent events: `id` is the sequence number, so a client that lost the
 // connection continues with Last-Event-ID (or ?after=) and misses nothing.
@@ -1462,7 +1467,7 @@ export async function startServer(
     maxConcurrent: config.runs.maxConcurrent,
     keep: config.runs.keep,
     maxWaiting: config.approvals.maxWaiting,
-    approvalTimeout: parseDuration(config.approvals.timeout),
+    approvalTimeout: approvalTimeoutOf(config),
     limits: config.runs.limits,
     maxDuration: parseDuration(config.runs.maxDuration),
     maxLogBytes: config.runs.maxLogBytes,
@@ -1512,9 +1517,13 @@ export async function startServer(
   void sweepArtifacts()
   const proposals = new ProposalRegistry({
     maxWaiting: config.approvals.maxWaiting,
-    timeout: parseDuration(config.approvals.timeout),
+    timeout: approvalTimeoutOf(config),
     cooldown: parseDuration(config.approvals.cooldown),
+    store: new FileProposalStore(join(storage, 'proposals')),
+    log,
   })
+  // the proposals the server before stopped take back what waits, with their cooldowns
+  await proposals.restore()
   const login = config.endpoints?.login
   const gateway = config.endpoints
     ? new EndpointGateway(config, registry, {
@@ -1668,6 +1677,7 @@ export async function startServer(
       clearInterval(sweeping)
       clearInterval(sweepingArtifacts)
       proposals.close()
+      await proposals.flush()
       follower.close()
       sandboxSync.close()
       await registry.close()

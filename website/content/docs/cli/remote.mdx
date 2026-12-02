@@ -316,8 +316,8 @@ A run on an account you may only `request` waits for an approval, and says so:
 waiting until somebody who uses deploy-prod approves it, before 2026-10-24T10:41:00.000Z: hammerkit remote approve run_Qx3k9ZpL2mW7vN4a
 ```
 
-The command waits as long as the server lets the run wait (`approvals.timeout`, one hour by
-default). Ctrl-C, or the cancel of a CI job, cancels the run on the server: the command waits
+The command waits as long as the server lets the run wait (`approvals.timeout`; unset, until
+somebody decides). Ctrl-C, or the cancel of a CI job, cancels the run on the server: the command waits
 up to ten seconds for the server to take the cancel before it ends. The token is the one of
 [Signing in](#signing-in), or `HAMMERKIT_TOKEN_COMMAND` / `HAMMERKIT_TOKEN`, which is how a CI
 job signs in with its own identity, see

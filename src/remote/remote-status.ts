@@ -83,10 +83,11 @@ export function describeOverview(server: string, overview: Overview, now = Date.
     const accounts = (run.approvals ?? [])
       .filter((approval) => !approval.approvedBy)
       .map((approval) => approval.account)
+    const expiresAt = run.approvals?.[0]?.expiresAt
     lines.push(
-      `  ${printable(run.id)}  ${describeWork(run)}${ownerOf(run)}  needs ${accounts
-        .map(printable)
-        .join(', ')} until ${printable(run.approvals?.[0]?.expiresAt ?? '-')}`
+      `  ${printable(run.id)}  ${describeWork(run)}${ownerOf(run)}  needs ${accounts.map(printable).join(', ')}${
+        expiresAt ? ` until ${printable(expiresAt)}` : ' with no time limit'
+      }`
     )
   }
   lines.push(

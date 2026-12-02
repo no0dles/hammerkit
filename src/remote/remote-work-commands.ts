@@ -156,7 +156,7 @@ export interface ApprovalView {
     clean?: boolean
   }
   options: Record<string, unknown>
-  approvals?: { account: string; expiresAt: string; approvedBy?: { sub: string } }[]
+  approvals?: { account: string; expiresAt?: string; approvedBy?: { sub: string } }[]
   plan?: Record<string, PlanView>
   state: string
 }
@@ -329,7 +329,9 @@ export function describeApproval(run: ApprovalView): string[] {
         }`
     ),
     ...flagLines(run),
-    `  decide before ${printable(run.approvals?.[0]?.expiresAt ?? '-')}`,
+    run.approvals?.[0]?.expiresAt
+      ? `  decide before ${printable(run.approvals[0].expiresAt)}`
+      : '  no time limit to decide, it waits until somebody does',
   ]
 }
 
