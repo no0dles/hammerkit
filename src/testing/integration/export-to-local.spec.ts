@@ -1,0 +1,83 @@
+import { getTestSuite } from '../get-test-suite'
+import { join } from 'path'
+import { existsSync, lstatSync, readdirSync, readlinkSync } from 'fs'
+import { requiresLinuxContainers } from '../requires-linux-containers'
+
+// [DEBUG-e7c1] what is on the host under dir: every entry, and where each symlink points
+function describeHostTree(dir: string): string {
+  if (!existsSync(dir)) {
+    return `[DEBUG-e7c1] ${dir} does not exist`
+  }
+  const lines = readdirSync(dir, { recursive: true }).map((name) => {
+    const path = join(dir, name.toString())
+    const stats = lstatSync(path)
+    if (stats.isSymbolicLink()) {
+      const target = readlinkSync(path)
+      return `${name} -> ${target} (${existsSync(path) ? 'resolves' : 'dangling'})`
+    }
+    return `${name}${stats.isDirectory() ? '/' : ''}`
+  })
+  return `[DEBUG-e7c1] ${dir}:\n${lines.join('\n')}`
+}
+
+describe('export to local', () => {
+  const suite = getTestSuite('export-to-local', ['.hammerkit.yaml', 'package.json'])
+
+  afterAll(() => suite.close())
+
+  it(
+    'should export the directories of a container task to the host for a local task',
+    requiresLinuxContainers(async () => {
+      const { cli, environment } = await suite.setup({ taskName: 'use_plain' })
+      const result = await cli.runExec()
+      expect(result.success, describeHostTree(environment.cwd)).toBeTruthy()
+      expect(
+        existsSync(join(environment.cwd, 'node_modules/.bin/tool')),
+        describeHostTree(environment.cwd)
+      ).toBeTruthy()
+      expect(
+        existsSync(join(environment.cwd, 'dashboard/node_modules/.bin/dash')),
+        describeHostTree(environment.cwd)
+      ).toBeTruthy()
+    })
+  )
+
+  it(
+    'should export the directories of a container task with mounts to the host for a local task',
+    requiresLinuxContainers(async () => {
+      const { cli, environment } = await suite.setup({ taskName: 'use_mounts' })
+      const result = await cli.runExec()
+      expect(result.success, describeHostTree(environment.cwd)).toBeTruthy()
+      expect(
+        existsSync(join(environment.cwd, 'node_modules/.bin/tool')),
+        describeHostTree(environment.cwd)
+      ).toBeTruthy()
+      expect(
+        existsSync(join(environment.cwd, 'dashboard/node_modules/.bin/dash')),
+        describeHostTree(environment.cwd)
+      ).toBeTruthy()
+    })
+  )
+
+  it(
+    'should export the directories again when the container task is restored from the cache',
+    requiresLinuxContainers(async () => {
+      const { cli, environment } = await suite.setup({ taskName: 'use_mounts' })
+      expect((await cli.runExec()).success).toBeTruthy()
+
+      await environment.file.remove(join(environment.cwd, 'node_modules'))
+      await environment.file.remove(join(environment.cwd, 'dashboard/node_modules'))
+
+      const result = await cli.runExec()
+      expect(result.success, describeHostTree(environment.cwd)).toBeTruthy()
+      expect(
+        existsSync(join(environment.cwd, 'node_modules/.bin/tool')),
+        describeHostTree(environment.cwd)
+      ).toBeTruthy()
+      expect(
+        existsSync(join(environment.cwd, 'dashboard/node_modules/.bin/dash')),
+        describeHostTree(environment.cwd)
+      ).toBeTruthy()
+    })
+  )
+})
