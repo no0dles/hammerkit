@@ -6,6 +6,19 @@
 # A standalone entry for the server. .hammerkit.yaml stays CI's file (it names the
 # `ci` registry cache, which a server refuses) and is never part of this bundle.
 
+services:
+  # the website (website/) as a dev server with hot reload, for a preview of a sandbox
+  website:
+    description: the hammerkit.dev website, next dev on port 3000
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    mounts: [.]
+    shell: sh
+    cmd: cd website && npm ci --no-audit --no-fund && npx next dev -H 0.0.0.0 -p 3000
+    ports: [3000]
+    continuous: true
+    network: { allow: [registry.npmjs.org] }
+    args: false
+
 tasks:
   # the shell of the agent, see https://hammerkit.dev/docs/remote-compute/agents
   sh:
