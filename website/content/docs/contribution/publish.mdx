@@ -72,7 +72,8 @@ Before you press **Approve** on a `release:minor` run in the dashboard, check th
 * The release commit and the tag are pushed with the token of the account the run uses: `release`
   for a minor or a major, `release-patch` for a patch or a prerelease. Each account's token has to
   push to master (and to the release branch) and start `push.yaml` and `website.yaml`. The tokens
-  are 1Password items the server reads, not GitHub secrets.
+  are read from one 1Password item, `op://hammerkit-release/github-token/credential`, by both accounts,
+  each with its own service account on the server. They are not GitHub secrets.
 * The server publishes `.hammerkit.release.yaml` (not `.hammerkit.yaml`, which names the `ci` cache).
   A person who may publish runs `hammerkit remote publish --file .hammerkit.release.yaml` from the
   checkout before the release job can pass, and again after each change to that file. Until then the
