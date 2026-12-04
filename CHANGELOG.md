@@ -1,3 +1,10 @@
+# [2.2.0-next.5](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.4...v2.2.0-next.5) (2026-12-04)
+
+
+### Bug Fixes
+
+* the release tasks work in a clone, the checkout is read-only ([#202](https://github.com/no0dles/hammerkit/issues/202)) ([c46df6a](https://github.com/no0dles/hammerkit/commit/c46df6a16b7510f036ffa1c051501d74fa9830de))
+
 # [2.2.0-next.4](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.3...v2.2.0-next.4) (2026-12-04)
 
 
