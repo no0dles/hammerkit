@@ -1091,7 +1091,8 @@ export class KubernetesSandboxStorage implements SandboxStorage {
     // once the connection closed, so a stdin that did not end while it was open is an upload
     // cut short (ConnectionClosedError)
     let stdinSent = stdin === null
-    const sent = stdin && throttle(stdin, () => connection.socket)
+    const settled = new AbortController()
+    const sent = stdin && throttle(stdin, () => connection.socket, settled.signal)
     // a chunk that the connection did not take ends the stream with an error, read below
     sent?.on('error', () => undefined)
     sent?.on('end', () => (stdinSent = connection.socket?.readyState === WS_OPEN))
@@ -1142,7 +1143,9 @@ export class KubernetesSandboxStorage implements SandboxStorage {
         })
       })
     } finally {
-      // what a failed attempt left of its archive and of the throttle that reads it
+      // what a failed attempt left of its archive and of the throttle that reads it: the throttle
+      // stops waiting, and its stream is destroyed
+      settled.abort()
       sent?.destroy()
       stdin?.destroy()
     }
@@ -1190,8 +1193,8 @@ const WS_OPEN = 1
 // A command's connection to the files pod closed before all of its stdin was sent: what the
 // client sends after the close is dropped, so the command could only have read its input short
 export class ConnectionClosedError extends Error {
-  constructor(readonly cause?: unknown) {
-    super('the connection to the files pod closed during the upload')
+  constructor(cause?: unknown) {
+    super('the connection to the files pod closed during the upload', { cause })
     this.name = 'ConnectionClosedError'
   }
 }
@@ -1199,19 +1202,24 @@ export class ConnectionClosedError extends Error {
 // The client of the cluster sends what stdin has as fast as it comes: this waits while the
 // connection has more than MAX_STDIN_BUFFERED not sent yet, and hands a chunk on only while the
 // connection is open, else it fails with ConnectionClosedError (the client would drop it).
-function throttle(stdin: Readable, connection: () => WebSocket | undefined): Readable {
+// `settled` ends the wait: once the exec is over, no connection comes for the chunk, and the
+// stream returns instead of polling for one.
+function throttle(stdin: Readable, connection: () => WebSocket | undefined, settled: AbortSignal): Readable {
   return Readable.from(
     (async function* () {
       for await (const chunk of stdin) {
         let socket = connection()
-        while (socket === undefined || socket.readyState === WS_CONNECTING) {
+        while (!settled.aborted && (socket === undefined || socket.readyState === WS_CONNECTING)) {
           await sleep(10)
           socket = connection()
         }
-        while (socket.readyState === WS_OPEN && socket.bufferedAmount > MAX_STDIN_BUFFERED) {
+        while (!settled.aborted && socket?.readyState === WS_OPEN && socket.bufferedAmount > MAX_STDIN_BUFFERED) {
           await sleep(10)
         }
-        if (socket.readyState !== WS_OPEN) {
+        if (settled.aborted) {
+          return
+        }
+        if (socket?.readyState !== WS_OPEN) {
           throw new ConnectionClosedError()
         }
         yield chunk

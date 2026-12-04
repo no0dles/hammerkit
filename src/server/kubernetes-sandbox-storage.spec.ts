@@ -15,7 +15,8 @@ import { rm } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { pathToFileURL } from 'url'
-import { Readable, Writable } from 'stream'
+import { PassThrough, Readable, Writable } from 'stream'
+import { vi } from 'vitest'
 import { extract as extractTar } from 'tar'
 import { packArchive } from '../utils/tar'
 import { KubernetesInstance } from '../kubernetes/kubernetes-instance'
@@ -73,6 +74,8 @@ function fakeCluster(root: string) {
   let onAbort: (() => void) | undefined
   // whether the next download (a tar that writes out of the pod) fails
   let downloadFails = false
+  // how many of the next execs the cluster refuses before they get a connection
+  let refusals = 0
   // how often the pods of a namespace were listed
   let listed = 0
   // commands (by program) that wait before they run, until `release`
@@ -222,6 +225,14 @@ function fakeCluster(root: string) {
         _tty: boolean,
         status: (status: any) => void
       ) {
+        if (refusals > 0) {
+          // the cluster refuses the upgrade; the client has read stdin from the start, as it does
+          refusals--
+          stdin?.on('data', () => undefined)
+          // the refusal comes after the throttle has read the first bytes and waits for a connection
+          await new Promise((resolve) => setTimeout(resolve, 50))
+          throw new Error('unable to upgrade connection: pod not found')
+        }
         commands.push(command)
         const pod = read('Pod', namespace, podName)
         const claimOf = (volume: string) =>
@@ -337,6 +348,7 @@ function fakeCluster(root: string) {
     uploadFaults: (...faults: ('cut' | 'abort' | 'fail')[]) => uploadFaults.push(...faults),
     onAbort: (run: () => void) => (onAbort = run),
     failDownload: () => (downloadFails = true),
+    refuseExecs: (times: number) => (refusals = times),
     hold: (program: string) => {
       let open!: () => void
       const promise = new Promise<void>((resolve) => (open = resolve))
@@ -459,6 +471,29 @@ describe('sandboxes on a cluster', () => {
     )
     await expect(download).rejects.toThrow('tar in the pod of the sandbox failed: Error: tar: write error')
     expect(uploads()).toBe(uploadsBefore)
+  })
+
+  it('stops reading the stdin of an exec the cluster refused, and polls for nothing after', async () => {
+    const storage = storageWith()
+    const sandbox = await registryWith(storage).create(alice, REPO, 'main')
+    const pod = { namespace, name: getSandboxNames(sandbox.id).pod }
+    // a stdin with its first bytes and no end yet: the throttle reads it, and waits for a connection
+    const stdin = new PassThrough()
+    stdin.write(Buffer.from('archive'))
+    cluster.refuseExecs(1)
+    const timers = vi.spyOn(globalThis, 'setTimeout')
+    const exec = (storage as unknown as { exec: (...args: unknown[]) => Promise<void> }).exec.bind(storage)
+    await expect(exec(pod, ['sh', '-c', 'tar xf -'], stdin, null, new AbortController().signal)).rejects.toThrow(
+      'unable to upgrade connection'
+    )
+    expect(stdin.destroyed).toBe(true)
+    // the throttle waits in steps of 10 ms: none is taken once the exec settled
+    const steps = () => timers.mock.calls.filter(([, delay]) => delay === 10).length
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const after = steps()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(steps()).toBe(after)
+    timers.mockRestore()
   })
 
   it('does not retry an upload whose fetch was cancelled while it went', async () => {
