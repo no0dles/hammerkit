@@ -37,6 +37,7 @@ import { getCheckKeys } from '../optimizer/check-keys'
 import { formatSize } from '../utils/units'
 import { keepArtifacts } from './keep-artifacts'
 import { removeRunCommands } from '../kubernetes/sandbox-runner'
+import { getEnvironmentConfig } from '../utils/environment-config'
 import {
   COMMAND_ID_PATTERN,
   createRunnerCommands,
@@ -274,16 +275,32 @@ export async function removeCommandsOfRun(
   if (!kubernetes || !workspace?.runner || commands.executions.size === 0) {
     return
   }
+  const removal = removeRunCommands(
+    createKubernetesInstances(kubernetes),
+    kubernetes.namespace,
+    workspace.label,
+    kubernetes.server!.run,
+    {
+      clean: true,
+    }
+  )
+  // The cluster may not answer: the run ends its cleanup after a limit, so its result is not held
+  // up by a removal that never settles (the commands go with the runner, the run's sandbox is free)
+  const limit = getEnvironmentConfig('HAMMERKIT_CLEANUP_TIMEOUT_MS', REMOVE_COMMANDS_MS)
+  let timer: NodeJS.Timeout | undefined
+  const expired = new Promise<'expired'>((resolve) => {
+    timer = setTimeout(() => resolve('expired'), limit)
+  })
   try {
-    await removeRunCommands(
-      createKubernetesInstances(kubernetes),
-      kubernetes.namespace,
-      workspace.label,
-      kubernetes.server!.run,
-      {
-        clean: true,
-      }
-    )
+    const outcome = await Promise.race([removal.then(() => 'removed' as const), expired])
+    if (outcome === 'expired') {
+      emit({
+        type: 'log',
+        task: 'hammerkit',
+        stream: 'stderr',
+        text: `what the commands of the run left in the sandbox could not be removed: the cluster did not answer in ${limit} ms`,
+      })
+    }
   } catch (e) {
     emit({
       type: 'log',
@@ -291,8 +308,14 @@ export async function removeCommandsOfRun(
       stream: 'stderr',
       text: `what the commands of the run left in the sandbox could not be removed: ${getErrorMessage(e)}`,
     })
+  } finally {
+    clearTimeout(timer)
   }
 }
+
+// How long the cleanup of the commands of a run after a cancel may take (ms), unless the
+// environment says otherwise (HAMMERKIT_CLEANUP_TIMEOUT_MS)
+const REMOVE_COMMANDS_MS = 60_000
 
 // The secrets of a run, masked in what it logs: the password of its cache push, as a secret of a
 // task is (ADR-0010).

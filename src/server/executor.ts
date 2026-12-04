@@ -51,6 +51,12 @@ const STOP_GRACE_MS = 15_000
 // rest of what CLOSE_TIMEOUT gives it is for its execution to end (its directory, its volumes)
 const DETACH_GRACE_MS = CLOSE_TIMEOUT - 5_000
 
+// The worker's output is read until its stdio closes. After its exit that comes at once, unless a
+// process of the run keeps the stdio open: it gets this long, then the wait ends with what the
+// worker said. A worker that said its result and does not exit gets killed after RESULT_EXIT_MS.
+const STDIO_CLOSE_MS = 2_000
+const RESULT_EXIT_MS = 10_000
+
 // what is kept of the error output of a process that died without saying why
 const MAX_STDERR = 2 * 1024
 
@@ -671,6 +677,9 @@ export class HostExecutor implements RunExecutor {
       let result: Extract<WorkerMessage, { kind: 'result' }> | undefined
       let stderr = ''
       let killTimer: NodeJS.Timeout | undefined
+      let resultTimer: NodeJS.Timeout | undefined
+      let stdioTimer: NodeJS.Timeout | undefined
+      let finished = false
       const stop = () => {
         const detaching = isDetached(context)
         if (detaching && onCluster) {
@@ -702,6 +711,8 @@ export class HostExecutor implements RunExecutor {
             // nothing left to tell the process
             this.children.delete(runId)
             child.stdin.end()
+            // the worker says nothing more: it should exit now, and is killed if it does not
+            resultTimer = setTimeout(() => child.kill('SIGKILL'), RESULT_EXIT_MS)
           },
         })
       )
@@ -713,9 +724,18 @@ export class HostExecutor implements RunExecutor {
         clearTimeout(killTimer)
         reject(new Error(`the process of the run could not start: ${e.message}`))
       })
-      child.on('close', (code, killed) => {
+      // The wait ends on the worker's exit. Its stdio may stay open after it (a process of the run
+      // the cluster or the worker left holds it), so after the exit the wait ends at the close, or
+      // when STDIO_CLOSE_MS passed, with what the worker said.
+      const finish = (code: number | null, killed: NodeJS.Signals | null) => {
+        if (finished) {
+          return
+        }
+        finished = true
         signal.removeEventListener('abort', stop)
         clearTimeout(killTimer)
+        clearTimeout(resultTimer)
+        clearTimeout(stdioTimer)
         if (this.children.get(runId) === child) {
           this.children.delete(runId)
         }
@@ -735,7 +755,11 @@ export class HostExecutor implements RunExecutor {
             )
           )
         }
+      }
+      child.on('exit', (code, killed) => {
+        stdioTimer = setTimeout(() => finish(code, killed), STDIO_CLOSE_MS)
       })
+      child.on('close', (code, killed) => finish(code, killed))
     })
   }
 

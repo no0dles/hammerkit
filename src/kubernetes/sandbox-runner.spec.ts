@@ -1043,6 +1043,30 @@ describe('the runner of a sandbox', () => {
       expect(commands.get(getCommandDirectory('run_1', 'shell', 0, 0))).toMatchObject({ cancelled: true, alive: false })
     })
 
+    // An exec that never answers (its connection stalls): the cancel of the run must still end the
+    // task, as the exec it waits for is not one the cancel can close
+    it.each([
+      ['start', 'echo started'],
+      ['follow', 'size() {'],
+    ])('returns canceled when the %s exec never answers and the run is cancelled', async (_name, marker) => {
+      const { instance } = cluster(() => ({ hang: true }))
+      const original = instance.exec.exec
+      let stalled = false
+      instance.exec.exec = (...args: any[]) => {
+        if (String(args[3]).includes(marker)) {
+          stalled = true
+          return new Promise(() => undefined)
+        }
+        return original(...args)
+      }
+      const abort = new AbortController()
+      const running = run(instance, shell(), createRunnerCommands(), abort.signal)
+      await vi.waitFor(() => expect(stalled).toBe(true))
+      abort.abort()
+      const outcome = await Promise.race([running, new Promise((resolve) => setTimeout(() => resolve('hung'), 2000))])
+      expect(outcome).toEqual({ type: 'canceled' })
+    })
+
     it('starts nothing for a task stopped before its command', async () => {
       const { instance, calls } = cluster(() => ({}))
       const abort = new AbortController()

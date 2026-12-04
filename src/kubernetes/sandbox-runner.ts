@@ -162,6 +162,13 @@ export interface RunnerScripts {
 
 // How long a command waits for one of its run that still runs before it starts (s)
 const RUN_COMMAND_WAIT = 3600
+// Time limits of the execs of a runner, which a cancel or a stalled connection must not outlast:
+// an exec that does not connect in EXEC_CONNECT_MS is given up; a start may wait for the commands
+// of its run as long as RUN_COMMAND_WAIT (and a little more); a follow session is opened again
+// after FOLLOW_SESSION_MS, its command may run on (not a failure, see execInRunner)
+const EXEC_CONNECT_MS = 30 * 1000
+const START_SESSION_MS = (RUN_COMMAND_WAIT + 600) * 1000
+const FOLLOW_SESSION_MS = 10 * 60 * 1000
 
 /**
  * The scripts that start a command in the runner and follow, stop, find and remove the
@@ -986,10 +993,8 @@ async function execInRunner(
       ...(done ? { done: true as const } : {}),
       ...(cutSaid ? { cut: true as const } : {}),
     })
-  let current: { close(): void } | undefined
-  const opened = (socket: { close(): void }) => {
-    current = socket
-  }
+  // On abort every exec of this command ends with it: start and follow get the signal (runScript),
+  // so one that is still connecting, or stalled, is not waited for. The cancel is what kills it.
   const cancel = () => runScript(instance, namespace, pod, scripts.cancel, [directory], { timeout: KILL_TIMEOUT_MS })
   const kill = async () => {
     const killed = await cancel()
@@ -1000,7 +1005,6 @@ async function execInRunner(
       )
       await deletePod(instance, namespace, pod).catch(() => undefined)
     }
-    current?.close()
   }
   let killing: Promise<void> | undefined
   const aborted = () => {
@@ -1022,7 +1026,7 @@ async function execInRunner(
         pod,
         scripts.start,
         [directory, mode, resumed ? '' : nonce, root, cwd, ...command],
-        { opened }
+        { signal: abort, timeout: START_SESSION_MS }
       )
     let started = await start(resumed ? 'adopt' : 'fresh')
     for (let attempt = 0; started.exitCode === undefined && attempt < RECONNECTS && !abort.aborted; attempt++) {
@@ -1120,7 +1124,7 @@ async function execInRunner(
         pod,
         scripts.follow,
         [directory, String(offsets.stdout), String(offsets.stderr)],
-        { stdout: stdout.writable, stderr: stderr.writable, opened }
+        { stdout: stdout.writable, stderr: stderr.writable, signal: abort, timeout: FOLLOW_SESSION_MS }
       )
       if (abort.aborted) {
         return await stopped()
@@ -1130,8 +1134,9 @@ async function execInRunner(
       }
       // 0: all of it was said. Else what followed it ended before: the end of the command killed
       // it (137), its connection broke, it failed. It is followed again, a few times in a row
-      // without getting further at most: a command that keeps killing what follows it too
-      if (followed.exitCode !== 0) {
+      // without getting further at most: a command that keeps killing what follows it too. A
+      // session that ran its time limit is opened again, as a command that runs on is followed.
+      if (followed.exitCode !== 0 && !followed.timedOut) {
         failures = offsets.stdout + offsets.stderr > before ? 1 : failures + 1
         if (failures > RECONNECTS) {
           throw new Error(
@@ -1201,6 +1206,40 @@ interface ScriptResult {
   // undefined: it ended without one, its connection broke
   exitCode?: number
   message?: string
+  // the exec ran its time limit (ScriptOptions.timeout) and was closed
+  timedOut?: boolean
+}
+
+// The value of `connecting` once it connects, or undefined when `ms` passed or `signal` aborted
+// first. An exec that connects after that is closed, as nothing waits for it any more.
+function connectWithin<T extends { close(): void }>(
+  connecting: Promise<T>,
+  ms: number,
+  signal?: AbortSignal
+): Promise<T | undefined> {
+  return new Promise<T | undefined>((resolve, reject) => {
+    let over = false
+    const onAbort = () => end(() => resolve(undefined))
+    const end = (answer: () => void) => {
+      if (over) {
+        return
+      }
+      over = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      answer()
+    }
+    const timer = setTimeout(() => end(() => resolve(undefined)), ms)
+    if (signal?.aborted) {
+      onAbort()
+    } else {
+      signal?.addEventListener('abort', onAbort, { once: true })
+    }
+    connecting.then(
+      (socket) => (over ? socket.close() : end(() => resolve(socket))),
+      (e) => end(() => reject(e))
+    )
+  })
 }
 
 // Runs a script of the runner's busybox with `args` as `$1`… in the runner
@@ -1215,7 +1254,8 @@ async function runScript(
     stderr?: Writable
     // the exec is closed when it did not end by then (ms)
     timeout?: number
-    opened?: (socket: { close(): void }) => void
+    // the exec is closed when this aborts, and it is not waited for while it connects
+    signal?: AbortSignal
   } = {}
 ): Promise<ScriptResult> {
   let out = ''
@@ -1229,8 +1269,9 @@ async function runScript(
     })
   let status: V1Status | undefined
   let broken: unknown
+  let timedOut = false
   try {
-    const socket = await instance.exec.exec(
+    const connecting = instance.exec.exec(
       namespace,
       pod,
       RUNNER_CONTAINER,
@@ -1243,29 +1284,41 @@ async function runScript(
         status = received
       }
     )
-    options.opened?.(socket)
-    const closed = new Promise<void>((resolve) => {
-      socket.on('close', () => resolve())
-      socket.on('error', (e) => {
-        broken = e
-        resolve()
+    const socket = await connectWithin(connecting, EXEC_CONNECT_MS, options.signal)
+    if (socket) {
+      // the end of the exec: its close, an error, the abort or the time limit, whichever comes first
+      // (a close that never comes is not waited for)
+      let done: () => void = () => undefined
+      const closed = new Promise<void>((resolve) => {
+        done = resolve
+        socket.on('close', () => resolve())
+        socket.on('error', (e) => {
+          broken = e
+          resolve()
+        })
       })
-    })
-    if (options.timeout) {
-      let timer: NodeJS.Timeout | undefined
-      await Promise.race([
-        closed,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(() => {
-            broken ??= new Error('it did not answer')
-            socket.close()
-            resolve()
-          }, options.timeout)
-        }),
-      ])
-      clearTimeout(timer)
-    } else {
+      const onAbort = () => {
+        socket.close()
+        done()
+      }
+      if (options.signal?.aborted) {
+        onAbort()
+      } else {
+        options.signal?.addEventListener('abort', onAbort, { once: true })
+      }
+      const limit =
+        options.timeout && !options.signal?.aborted
+          ? setTimeout(() => {
+              timedOut = true
+              broken ??= new Error('it did not answer')
+              onAbort()
+            }, options.timeout)
+          : undefined
       await closed
+      clearTimeout(limit)
+      options.signal?.removeEventListener('abort', onAbort)
+    } else {
+      broken = new Error(options.signal?.aborted ? 'the run was cancelled' : 'it did not connect')
     }
   } catch (e) {
     broken = e
@@ -1277,5 +1330,6 @@ async function runScript(
     ...(exitCode === undefined
       ? { message: status?.message ?? (broken ? getErrorMessage(broken) : 'the connection closed') }
       : {}),
+    ...(timedOut ? { timedOut } : {}),
   }
 }
