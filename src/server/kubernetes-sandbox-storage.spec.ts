@@ -57,6 +57,8 @@ function fakeCluster(root: string) {
   const podDeletes: { name: string; propagationPolicy?: string }[] = []
   let uids = 0
   let quotaFull = false
+  // the next uploads (commands that take stdin) whose connection closes before their stdin ends
+  let drops = 0
   // how often the pods of a namespace were listed
   let listed = 0
   // commands (by program) that wait before they run, until `release`
@@ -249,6 +251,14 @@ function fakeCluster(root: string) {
             const whole = Buffer.concat(archive)
             stdout.write(objects.get(keyOf('Pod', namespace, podName)) === pod ? whole : whole.subarray(0, 700))
           } else {
+            if (drops > 0) {
+              // the connection closes after the first bytes of the upload: tar reads them short
+              drops--
+              // the first bytes only: the rest is never read
+              const first = await (stdin as Readable)[Symbol.asyncIterator]().next()
+              expect(first.done).toBe(false)
+              throw new Error('tar: Truncated input (needed 512 more bytes, only 0 available)')
+            }
             const target = local(command[4])
             await rm(target, { recursive: true, force: true })
             mkdirSync(target, { recursive: true })
@@ -284,6 +294,8 @@ function fakeCluster(root: string) {
     podDeletes,
     claimDirectory,
     fullQuota: () => (quotaFull = true),
+    // the next `times` uploads lose their connection in the middle
+    dropUploads: (times: number) => (drops = times),
     hold: (program: string) => {
       let open!: () => void
       const promise = new Promise<void>((resolve) => (open = resolve))
@@ -353,6 +365,21 @@ describe('sandboxes on a cluster', () => {
   })
 
   afterEach(() => rmSync(root, { recursive: true, force: true }))
+
+  it('retries an upload whose connection to the files pod closed in the middle, once', async () => {
+    cluster.dropUploads(1)
+    const sandbox = await registryWith().create(alice, REPO, 'main')
+    expect(sandbox.commit).toBe(commit)
+    const files = cluster.claimDirectory(namespace, getSandboxNames(sandbox.id).claim)
+    expect(readFileSync(join(files, 'files', 'src', 'app.ts'), 'utf8')).toContain('41')
+  })
+
+  it('says the connection closed during the upload, not that tar read it short, when the retry closes too', async () => {
+    cluster.dropUploads(2)
+    await expect(registryWith().create(alice, REPO, 'main')).rejects.toThrow(
+      'the connection to the files pod closed during the upload'
+    )
+  })
 
   it('keeps a sandbox as a claim in the caller’s namespace, which its pod fetches into', async () => {
     const registry = registryWith()

@@ -362,7 +362,12 @@ describe('the runner of a sandbox', () => {
     type Answer = { out?: string; err?: string; exitCode?: number; hang?: boolean; changed?: boolean }
     function cluster(
       answer: (command: string[]) => Answer,
-      options: { cancel?: 'fails'; breakFirstStart?: boolean } = {}
+      options: {
+        cancel?: 'fails'
+        breakFirstStart?: boolean
+        // the runner's container ended (`ended`) before anything could ask it: its exec is refused
+        gone?: { ended: { exitCode: number; reason?: string } }
+      } = {}
     ) {
       const pods = new Map<string, any>([[files.name, { metadata: { ...files }, status: { phase: 'Running' } }]])
       const calls: string[] = []
@@ -452,6 +457,29 @@ describe('the runner of a sandbox', () => {
                 done(code(exitCode))
                 socket.emit('close')
               })
+            }
+            if (options.gone && !script.includes('echo started')) {
+              // the container ended: the kubelet refuses an exec into it, and the pod says why
+              const ended = options.gone.ended
+              pods.set(pod, {
+                ...pods.get(pod),
+                status: {
+                  phase: 'Failed',
+                  containerStatuses: [
+                    {
+                      name: container,
+                      restartCount: 0,
+                      ready: false,
+                      state: { terminated: { exitCode: ended.exitCode, reason: ended.reason } },
+                    },
+                  ],
+                },
+              })
+              setImmediate(() => {
+                done({ status: 'Failure', message: 'unable to upgrade connection: container not found ("runner")' })
+                socket.emit('close')
+              })
+              return socket
             }
             if (script.includes('echo started')) {
               const [, mode, nonce, , , ...cmd] = args
@@ -1091,6 +1119,17 @@ describe('the runner of a sandbox', () => {
       // and whatever is left of it is stopped
       expect(calls).toContain(`cancel ${name}`)
     })
+
+    it('says how the container of the runner ended, when a command in it can not be asked', async () => {
+      const { instance } = cluster(() => ({ hang: true }), {
+        gone: { ended: { exitCode: 137, reason: 'OOMKilled' } },
+      })
+      const running = run(instance, shell())
+      await expect(running).rejects.toThrow(
+        'ended without an exit code: unable to upgrade connection: container not found ("runner")'
+      )
+      await expect(running).rejects.toThrow('it was killed for using more memory than its limit (OOMKilled)')
+    }, 30_000)
 
     it('kills what the commands of a run run in the runners of the sandbox, and removes them', async () => {
       const { instance, calls, commands } = cluster(() => ({ hang: true }))

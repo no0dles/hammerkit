@@ -428,6 +428,12 @@ interface SearchTarget {
   release(): Promise<void>
 }
 
+// The ripgrep a search runs: HAMMERKIT_RG_PATH of the server's environment, rg on the PATH when
+// it names none
+export function ripgrepBinary(env: { [key: string]: string | undefined }): string {
+  return env.HAMMERKIT_RG_PATH || 'rg'
+}
+
 export class HostSandboxFiles implements SandboxFiles {
   private realRoot: Promise<string> | undefined
 
@@ -972,7 +978,7 @@ export class HostSandboxFiles implements SandboxFiles {
       }
     }
     return new Promise((resolve, reject) => {
-      const child = spawn('rg', args, {
+      const child = spawn(ripgrepBinary(process.env), args, {
         cwd: target.cwd,
         env,
         stdio: ['pipe', 'pipe', 'pipe'],

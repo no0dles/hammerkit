@@ -667,15 +667,19 @@ export class KubernetesSandboxStorage implements SandboxStorage {
         op
       )
       const incoming = `${CLAIM_PATH}/${INCOMING}`
-      await this.withPod(key, (pod) =>
-        this.exec(
-          pod,
-          ['sh', '-c', 'rm -rf "$1" && mkdir -p "$1" && tar xf - -C "$1"', 'sh', incoming],
-          Readable.from(packArchive({ cwd: repository, portable: true }, ['.'])),
-          null,
-          fetch.signal
+      const upload = () =>
+        this.withPod(key, (pod) =>
+          this.exec(
+            pod,
+            ['sh', '-c', 'rm -rf "$1" && mkdir -p "$1" && tar xf - -C "$1"', 'sh', incoming],
+            Readable.from(packArchive({ cwd: repository, portable: true }, ['.'])),
+            null,
+            fetch.signal
+          )
         )
-      )
+      // a connection that closed in the middle of the upload is tried once more, with the whole
+      // archive: the pod unpacks it into a directory it empties first
+      await upload().catch((e) => (e instanceof ConnectionClosedError ? upload() : Promise.reject(e)))
       return (await this.request<string>(key, { op, id: key.id }, fetch.signal)).result
     } finally {
       await rm(repository, { recursive: true, force: true })
@@ -1080,6 +1084,11 @@ export class KubernetesSandboxStorage implements SandboxStorage {
     let status: V1Status | undefined
     // the stdin of the command waits on the connection, which is there once it started
     const connection: { socket?: WebSocket } = {}
+    // what the connection takes of stdin: the client drops what it is given once the connection
+    // closed, so a stdin that did not end before the close is an upload cut short
+    let stdinSent = stdin === null
+    const sent = stdin && throttle(stdin, () => connection.socket)
+    sent?.on('end', () => (stdinSent = true))
     const socket = await this.instance.exec.exec(
       pod.namespace,
       pod.name,
@@ -1087,7 +1096,7 @@ export class KubernetesSandboxStorage implements SandboxStorage {
       command,
       stdout ?? new Writable({ write: (_chunk, _encoding, callback) => callback() }),
       errors,
-      stdin && throttle(stdin, () => connection.socket),
+      sent ?? null,
       false,
       (received) => {
         status = received
@@ -1113,6 +1122,10 @@ export class KubernetesSandboxStorage implements SandboxStorage {
       })
       socket.on('close', () => {
         signal.removeEventListener('abort', abort)
+        if (!stdinSent) {
+          reject(new ConnectionClosedError())
+          return
+        }
         if (status?.status === 'Success') {
           resolve()
           return
@@ -1156,6 +1169,15 @@ function defined(env: { [key: string]: string | undefined }): { [key: string]: s
     }
   }
   return result
+}
+
+// A command's connection to the files pod closed before the stdin it was given ended: what the
+// client sent after the close is dropped, so the command could only have read its input short
+export class ConnectionClosedError extends Error {
+  constructor() {
+    super('the connection to the files pod closed during the upload')
+    this.name = 'ConnectionClosedError'
+  }
 }
 
 // The client of the cluster sends what stdin has as fast as it comes: this waits while the
