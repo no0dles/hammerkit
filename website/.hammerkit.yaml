@@ -1,0 +1,24 @@
+# The hammerkit.dev website: a Next.js app of its own package (website/package.json). The
+# root build file references this file as `website`, so the tasks are `website:<task>`
+# there, and they run in this directory. Its dependencies are installed by the root
+# `install` task, which also installs website/node_modules.
+
+services:
+  # The website's dev server: next dev, reached on port 3000 while a sandbox runs it.
+  website:
+    description: the hammerkit.dev website, next dev on port 3000
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    deps: [root:install]
+    # the tutorial pages include files of ../examples at build time, and the changelog
+    # pages are generated from ../CHANGELOG.md, as `npm run dev` does in its predev step
+    mounts: [., ../examples, ../CHANGELOG.md]
+    shell: sh
+    cmd: node scripts/changelog.mjs && node_modules/.bin/next dev -H 0.0.0.0 -p 3000
+    ports: [3000]
+    continuous: true
+    network: none
+    args: false
+
+references:
+  # this file's root build file, for its install
+  root: ..

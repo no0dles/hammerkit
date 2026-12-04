@@ -1,6 +1,7 @@
 import { tmpdir } from 'os'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
+import { parse, stringify } from 'yaml'
 import { environmentMock } from '../executer/environment-mock'
 import { Environment } from '../executer/environment'
 import { Bundle } from '../remote/bundle'
@@ -974,24 +975,38 @@ tasks:
 })
 
 describe("hammerkit's own build files on a server", () => {
-  // the build file a server publishes for sandboxes of this repository: a standalone entry
-  // that has to load under the policy of a locked-down server
-  it('publishes the sandbox build file under a production-like policy', async () => {
-    const content = readFileSync(join(__dirname, '..', '..', '.hammerkit.sandbox.yaml'), 'utf8')
+  // the root build file, as a server publishes it for sandboxes of this repository: its tasks
+  // without `publish: false` have to load under the policy of a locked-down server
+  it('publishes the sandbox tasks and service of the root build file', async () => {
+    const content = readFileSync(join(__dirname, '..', '..', '.hammerkit.yaml'), 'utf8')
+    const dashboard = readFileSync(join(__dirname, '..', '..', 'dashboard', '.hammerkit.yaml'), 'utf8')
+    const website = readFileSync(join(__dirname, '..', '..', 'website', '.hammerkit.yaml'), 'utf8')
     const strict = {
       ...policy,
       runtimes: ['docker' as const],
       network: { type: 'allow' as const, hosts: ['registry.npmjs.org'] },
       args: 'declared' as const,
     }
+    // master's plan check refuses registry caches; release/2.2.0 accepts them from listed hosts (TRI-258)
+    const document = parse(content)
+    delete document.caches
     const plan = await planBundle(
-      { entry: '.hammerkit.sandbox.yaml', files: { '.hammerkit.sandbox.yaml': content } },
+      {
+        entry: '.hammerkit.yaml',
+        files: {
+          '.hammerkit.yaml': stringify(document),
+          'dashboard/.hammerkit.yaml': dashboard,
+          'website/.hammerkit.yaml': website,
+        },
+      },
       hosted,
       { policy: strict }
     )
-    expect([...plan.tasks].sort()).toEqual(['install', 'sh', 'test'])
+    // the root's tasks, and the services of the dashboard and website files it references
+    expect([...plan.tasks].sort()).toEqual(['install', 'sh', 'test:sandbox'])
     expect(plan.plan.sh).toMatchObject({ command: 'sh -c', args: true, network: { allow: ['registry.npmjs.org'] } })
     expect(plan.plan.install).toMatchObject({ args: false, network: { allow: ['registry.npmjs.org'] } })
-    expect(plan.plan.test).toMatchObject({ args: true, network: 'none' })
+    expect(plan.plan['test:sandbox']).toMatchObject({ args: true, network: 'none', deps: ['install'] })
+    expect(plan.services).toEqual(['dashboard:dashboard', 'website:website'])
   })
 })

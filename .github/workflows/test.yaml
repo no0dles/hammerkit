@@ -197,7 +197,7 @@ jobs:
       - name: Set up hammerkit and the shared cache
         uses: ./.github/actions/hammerkit
         with:
-          tasks: test:${{ matrix.suite }}
+          tasks: install test:${{ matrix.suite }}
       # The suite is a hammerkit task: when this tree was already tested green, the
       # pull above restored its result, and the cluster and registry below are not
       # worth starting. Without a reachable cache this is always a miss, so the job
@@ -260,7 +260,7 @@ jobs:
       - name: Share the result
         uses: ./.github/actions/hammerkit-push
         with:
-          tasks: test:${{ matrix.suite }}
+          tasks: install test:${{ matrix.suite }}
       # The coverage job below merges the reports of both suites.
       # docker has two reports (docker-unit and docker), kubernetes one
       - name: Keep the coverage reports
