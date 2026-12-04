@@ -22,8 +22,9 @@ repo=https://github.com/no0dles/hammerkit.git
 # read by scripts/release-guard.mjs, through .releaserc.json
 export RELEASE_MODE="$mode"
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-export RELEASE_VERSION_FILE="$work/next-version"
+version_file=$(mktemp)
+trap 'rm -rf "$work" "$version_file"' EXIT
+export RELEASE_VERSION_FILE="$version_file"
 
 # the release commit has the same author as the release commits before it
 export GIT_AUTHOR_NAME='github-actions[bot]'
@@ -31,12 +32,12 @@ export GIT_AUTHOR_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
 export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
 export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 export GH_TOKEN="$GITHUB_TOKEN"
-# the checkout is the server's, made for this pod: git may read and write it here
+# git may read and write the clone made below: the checkout of the server is
+# mounted read-only, so nothing here writes into it
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
 
-# Fetches from origin with the token, for this one command only. The checkout may
-# be shallow or lack the tags the last release is read from, so the history comes
-# first. Without an origin, the repository is cloned into this folder.
+# Runs git with the token for this one command only. The clone needs it to read
+# the repository, so it is a command of its own, not a line in a config file.
 git_remote() {
   AUTH=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
   GIT_CONFIG_COUNT=2 \
@@ -45,18 +46,12 @@ git_remote() {
     git "$@"
 }
 
+# Clones the whole history with its tags into a folder of this run, outside the
+# checkout: the last release is read from the tags, and semantic-release writes
+# package.json, CHANGELOG.md, the release commit and the tag into the clone.
 fetch_history() {
-  if ! git rev-parse --git-dir >/dev/null 2>&1; then
-    git init -q .
-  fi
-  if ! git remote get-url origin >/dev/null 2>&1; then
-    git remote add origin "$repo"
-  fi
-  if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
-    git_remote fetch -q --tags --unshallow origin
-  else
-    git_remote fetch -q --tags origin
-  fi
+  git_remote clone -q --no-checkout "$repo" "$work/repo"
+  cd "$work/repo"
   # the branch the run names, at the commit it names: semantic-release pushes to the
   # branch it is on, so a detached checkout would not do
   git checkout -q -f -B "$RUN_REF" "$RUN_COMMIT"
