@@ -22,13 +22,30 @@ AI agents working in this repository ask first and never add the marker themselv
 
 ## What happens on a merge to master
 
-[semantic-release](https://semantic-release.gitbook.io) (`.github/workflows/release.yaml`,
-`.releaserc.json`) reads the commits since the last tag. When one of them releases, it:
+The release job (`.github/workflows/release.yaml`) runs on the hammerkit server, not on GitHub.
+It asks the server for the next version with the task `release:version`, then releases it with
+one of two tasks of `.hammerkit.release.yaml`:
+
+- a **patch** or a **prerelease** (`X.Y.Z-next.N`) runs `release:patch` at once, with the token of
+  the `release-patch` account,
+- a **minor** or a **major** (`vX.Y.0`) runs `release:minor` with the token of the `release`
+  account. The run waits for a person who uses `release` to press **Approve** in the hammerkit
+  dashboard, for an hour at most. Nothing is released until then.
+
+[semantic-release](https://semantic-release.gitbook.io) does the release, with `.releaserc.json`
+and the versions pinned in `scripts/release.sh`. Its `verifyReleaseCmd` runs
+`scripts/release-guard.mjs` with the version it computed, before anything is pushed. The guard
+refuses `release:minor` for any version but `vX.Y.0`, and `release:patch` for a `vX.Y.0`, so the job
+can not release the wrong kind.
+
+A release does this:
 
 1. bumps `package.json` and `package-lock.json` and adds the section to `CHANGELOG.md`, in a
    `chore(release): x.y.z [skip ci]` commit on master,
 2. tags `vX.Y.Z`,
-3. starts the publish workflow (`.github/workflows/push.yaml`) for the tag: it creates the GitHub
+3. starts the publish workflow (`.github/workflows/push.yaml`) for the tag. It first checks that the
+   tag is a version and that `package.json` at the tag's commit has the same version, and
+   stops before any publish job when not. Then it creates the GitHub
    release with the changelog section as notes and the binaries attached, publishes the Docker
    Hub image and publishes to npm. For a stable release it then regenerates the
    formula in the [Homebrew tap](https://github.com/no0dles/homebrew-hammerkit) from the
@@ -39,14 +56,40 @@ AI agents working in this repository ask first and never add the marker themselv
    work. Releases before 1.12 have hand-written entries in `website/content/changelog`, which win
    over a generated one for the same version.
 
+## Approving a minor or a major
+
+Before you press **Approve** on a `release:minor` run in the dashboard, check three things:
+
+- its commit is the commit of the push you expect to release, and the version it names is the one
+  you expect: the `next version:` line of the `release:version` step of the same workflow run
+  (the release job of `release.yaml`) shows the version it computed for that commit,
+- the run was requested by the GitHub Actions job of `release.yaml` on master, not by an agent or
+  by a person's shell,
+- its ref is `master` (or the release branch), not a feature branch or a commit.
+
 ## Setup and recovery
 
-* `master` must accept pushes from the workflow (the release commit and the tag).
+* The release commit and the tag are pushed with the token of the account the run uses: `release`
+  for a minor or a major, `release-patch` for a patch or a prerelease. Each account's token has to
+  push to master (and to the release branch) and start `push.yaml` and `website.yaml`. The tokens
+  are read from one 1Password item, `op://hammerkit-release/github-token/credential`, by both accounts,
+  each with its own service account on the server. They are not GitHub secrets.
+* The server publishes `.hammerkit.release.yaml` (not `.hammerkit.yaml`, which names the `ci` cache).
+  A person who may publish runs `hammerkit remote publish --file .hammerkit.release.yaml` from the
+  checkout before the release job can pass, and again after each change to that file. Until then the
+  job fails with `the build file here is not published on hammerkit`.
 * The Homebrew step needs the secret `HOMEBREW_TAP_TOKEN`, a fine-grained token with *Contents:
   write* on `no0dles/homebrew-hammerkit` only. Without it the step is skipped and the formula is
   updated by hand (`hammerkit.rb.tmpl` in the tap lists the placeholders).
 * The repository's releases are immutable, so the release is created together with its binaries
   and cannot be edited afterwards. If publishing fails before the release exists, fix the cause and
   re-run it from the tag: *Actions → publish → Run workflow*, choosing the `vX.Y.Z` tag as the ref.
-* A prerelease (`1.12.0-alpha.0`) is still cut by hand with `npm version prerelease --preid alpha`
-  and `git push origin --follow-tags`; the npm dist-tag follows the preid.
+  That run checks the tag and publishes the Docker image too: the image has no dispatch of its own,
+  so it can only be re-published through this one, from a tag.
+* A patch tag (`vX.Y.Z`, Z > 0) publishes only when the minor tag of its line, `vX.Y.0`, exists and is
+  in its history. `push.yaml` refuses it otherwise, before any publish job. A prerelease whose preid
+  is `latest` is refused too, since npm would publish it as the latest release.
+* Prereleases on the release branch (`X.Y.Z-next.N`) are released by `release:patch` like a patch.
+  A hand-made `alpha` prerelease (`1.12.0-alpha.0`) is still cut by hand with
+  `npm version prerelease --preid alpha` and `git push origin --follow-tags`; the npm dist-tag
+  follows the preid.
