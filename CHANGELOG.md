@@ -1,3 +1,10 @@
+# [2.2.0-next.4](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.3...v2.2.0-next.4) (2026-12-04)
+
+
+### Bug Fixes
+
+* export a container task's outputs under a bind mount to the host ([#201](https://github.com/no0dles/hammerkit/issues/201)) ([1c2f323](https://github.com/no0dles/hammerkit/commit/1c2f323ba7ac70e5700bb002409e13adadb3b1a5))
+
 # [2.2.0-next.3](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.2...v2.2.0-next.3) (2026-12-04)
 
 
