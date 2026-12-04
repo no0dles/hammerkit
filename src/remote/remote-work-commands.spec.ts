@@ -488,7 +488,8 @@ describe('remote run', () => {
       expect(waiting).toBeDefined()
       expect((await h.call('bob', 'POST', `/v1/approvals/${waiting?.id}/approve`, {})).status).toBe(200)
       const out = await running
-      expect(out).toContain(`waiting until somebody who uses op-payments-prod approves it, before `)
+      // no approvals.timeout is set on this server: the approval has no time limit
+      expect(out).toContain(`waiting until somebody who uses op-payments-prod approves it, with no time limit: `)
       expect(out).toContain(`: hammerkit remote approve ${waiting?.id}`)
       expect(out).toContain(`\ndeploy main@${COMMIT}`)
       expect(out).toMatch(/succeeded$/m)
@@ -875,7 +876,8 @@ describe('remote logs and runs', () => {
       expect(status).toContain('build: signed in as bob\n')
       expect(status).toContain('places: 0 of 4 taken (runs.maxConcurrent)\nqueue: empty\n')
       expect(status).toContain('waiting for an approval: 1 of at most 100\n')
-      expect(status).toContain(`  ${waiting.id}  deploy of alice  needs op-payments-prod until `)
+      // no approvals.timeout is set: the run has no time limit
+      expect(status).toContain(`  ${waiting.id}  deploy of alice  needs op-payments-prod with no time limit\n`)
       expect(status).toContain('service runs: 0 of 20 places taken on the server\n')
       expect(status).toMatch(/your limits:\n {2}running {3}0 of 2 {4}-\n {2}queued {4}0 of 20 {3}-\n/)
 

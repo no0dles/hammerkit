@@ -114,8 +114,14 @@ export function VersionPage() {
                 {version.reason ? <T>{version.reason}</T> : null}
                 {waiting ? (
                   <Quiet>
-                    {version.canDecide ? 'Waits for your approval' : 'Waits for somebody who may publish'}, until{' '}
-                    <Time iso={version.expiresAt} now={now} />
+                    {version.canDecide ? 'Waits for your approval' : 'Waits for somebody who may publish'}
+                    {version.expiresAt ? (
+                      <>
+                        , until <Time iso={version.expiresAt} now={now} />
+                      </>
+                    ) : (
+                      ', with no time limit'
+                    )}
                   </Quiet>
                 ) : null}
               </div>

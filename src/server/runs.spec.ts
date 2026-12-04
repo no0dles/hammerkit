@@ -297,7 +297,8 @@ describe('RunRegistry approvals', () => {
     await tick()
     expect(pending).toHaveLength(0)
     expect(run.state).toBe('awaiting-approval')
-    expect(new Date(run.approvals?.[0].expiresAt as string).getTime()).toBeGreaterThan(Date.now())
+    // no time limit unless the server sets one
+    expect(run.approvals?.[0].expiresAt).toBeUndefined()
     expect(registry.get(alice, run.id)?.state).toBe('awaiting-approval')
     expect(registry.waiting().map((r) => r.id)).toEqual([run.id])
     await registry.close()
@@ -390,6 +391,36 @@ describe('RunRegistry approvals', () => {
     expect(registry.get(alice, run.id)).toMatchObject({ state: 'rejected', error: 'nobody approved it in time' })
     expect(pending).toHaveLength(0)
     expect(registry.decide(person('ops'), run.id, 'approved', may('ops'))).toMatchObject({ status: 'not-waiting' })
+  })
+
+  describe('without a time limit, or a long one', () => {
+    const DAY = 24 * 60 * 60 * 1000
+
+    beforeEach(() => {
+      vi.useFakeTimers()
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    it('waits for an approval as long as nobody decides when no timeout is set', () => {
+      const registry = new RunRegistry({ executor: unavailableExecutor })
+      const run = registry.submit(alice, prod, ['prod'])
+      vi.advanceTimersByTime(5 * 365 * DAY)
+      expect(registry.get(alice, run.id)?.state).toBe('awaiting-approval')
+      registry.close()
+    })
+
+    it('rejects a run nobody approved at a timeout longer than a timer can wait', () => {
+      const registry = new RunRegistry({ executor: unavailableExecutor, approvalTimeout: 30 * DAY })
+      const run = registry.submit(alice, prod, ['prod'])
+      vi.advanceTimersByTime(25 * DAY)
+      expect(registry.get(alice, run.id)?.state).toBe('awaiting-approval')
+      vi.advanceTimersByTime(5 * DAY)
+      expect(registry.get(alice, run.id)).toMatchObject({ state: 'rejected', error: 'nobody approved it in time' })
+      registry.close()
+    })
   })
 
   it('does not reject a run that was approved before its time ran out', async () => {
@@ -970,6 +1001,43 @@ describe('RunRegistry store', () => {
       error: 'nobody approved it in time',
     })
     expect(registry.waiting()).toEqual([])
+  })
+
+  it('rejects a run whose time to be approved can not be read, when the server takes it back', async () => {
+    const store = new FileRunStore(directory)
+    await store.save({ run: waiting('run_aaaaaaaaaaaaaaaa', 'soon'), events: [] })
+
+    const registry = new RunRegistry({
+      executor: unavailableExecutor,
+      store,
+      now: () => Date.parse('2026-01-01T00:00:30Z'),
+    })
+    await registry.restore()
+    expect(registry.get(alice, 'run_aaaaaaaaaaaaaaaa')).toMatchObject({
+      state: 'rejected',
+      error: 'nobody approved it in time',
+    })
+    await registry.close()
+  })
+
+  it('lets a run that waited for an approval with no time limit wait on after a restart', async () => {
+    const store = new FileRunStore(directory)
+    const { executor, pending } = manual()
+    const run: Run = {
+      ...waiting('run_aaaaaaaaaaaaaaaa', '2026-01-01T00:01:00.000Z'),
+      approvals: [{ account: 'prod' }],
+    }
+    await store.save({ run, events: [] })
+
+    const registry = new RunRegistry({ executor, store, now: () => Date.parse('2030-01-01T00:00:00Z') })
+    await registry.restore()
+    expect(registry.get(alice, run.id)?.state).toBe('awaiting-approval')
+    expect(registry.decide({ iss: 'https://idp.corp', sub: 'ops' }, run.id, 'approved', () => true)).toMatchObject({
+      status: 'ok',
+    })
+    await tick()
+    expect(pending).toHaveLength(1)
+    await registry.close()
   })
 
   it('leaves the runs that wait for an approval waiting when it is closed', async () => {

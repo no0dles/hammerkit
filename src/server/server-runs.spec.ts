@@ -298,7 +298,8 @@ describe('runs api', () => {
       expect(run).toMatchObject({
         state: 'awaiting-approval',
         accounts: ['op-payments-prod'],
-        approvals: [{ account: 'op-payments-prod', expiresAt: expect.any(String) }],
+        // no approvals.timeout is set, so the approval has no time limit
+        approvals: [{ account: 'op-payments-prod' }],
       })
       expect(api.log.join('\n')).toContain('accounts=[op-payments-prod] source=ref tasks=1 approval=[op-payments-prod]')
       // bob uses prod and approves; the account is read from the files, not from the request
@@ -1639,7 +1640,7 @@ describe('retrying a run', () => {
       // the approval was for that run: alice's retry waits for one of its own
       const again = await (await api.call('POST', `/v1/runs/${deploy.id}/retry`)).json()
       expect(again).toMatchObject({ state: 'awaiting-approval', retryOf: deploy.id, accounts: ['op-payments-prod'] })
-      expect(again.approvals).toEqual([{ account: 'op-payments-prod', expiresAt: expect.any(String) }])
+      expect(again.approvals).toEqual([{ account: 'op-payments-prod' }])
 
       // bob decided about it and uses the account: his retry is his run, and needs nobody
       const bobs = (await (await api.call('GET', `/v1/runs/${deploy.id}`, { sub: 'bob' })).json()).may

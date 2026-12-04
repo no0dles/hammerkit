@@ -6,6 +6,7 @@ import { COMMAND_ID_PATTERN, CommandRecord, MAX_OUTPUT_COMMANDS } from '../execu
 import type { RunStore } from './run-store'
 import { LogIndex } from './run-logs'
 import { formatDuration } from '../utils/units'
+import { setLongTimeout } from '../utils/long-timer'
 import type { PodLogCursor } from '../kubernetes/follow-pod-logs'
 import type { FileChanges } from '../runtime/runtime'
 
@@ -38,7 +39,8 @@ type Identity = { iss: string; sub: string }
 // one person is enough when they use all of them.
 export interface RunApproval {
   account: string
-  expiresAt: string
+  // when it is rejected if nobody approved it by then; none when the server sets no timeout
+  expiresAt?: string
   approvedBy?: Identity
   approvedAt?: string
 }
@@ -489,7 +491,8 @@ interface Entry {
   tails: Map<string, string[]>
   // where the lines of the log are, made when the log is first read
   index?: LogIndex
-  timer?: NodeJS.Timeout
+  // cancels the timer of the run: when it is rejected for want of an approval, or when it ends
+  timer?: () => void
   // the run was stopped because it took too long
   timedOut?: boolean
   // writes of the record one after the other
@@ -809,7 +812,8 @@ export class RunRegistry {
   private readonly keep: number
   private readonly maxEvents: number
   private readonly maxWaiting: number
-  private readonly approvalTimeout: number
+  // without it an approval waits until somebody decides
+  private readonly approvalTimeout?: number
   private readonly now: () => number
   private readonly maxLogBytes: number
   // callers that wait for a run to finish, let go when the server stops
@@ -829,7 +833,7 @@ export class RunRegistry {
     this.keep = options.keep ?? 200
     this.maxEvents = options.maxEvents ?? 5000
     this.maxWaiting = options.maxWaiting ?? 100
-    this.approvalTimeout = options.approvalTimeout ?? 60 * 60 * 1000
+    this.approvalTimeout = options.approvalTimeout
     this.now = options.now ?? Date.now
     this.maxLogBytes = options.maxLogBytes ?? Infinity
   }
@@ -868,12 +872,17 @@ export class RunRegistry {
       }
       this.entries.set(run.id, entry)
       if (run.state === 'awaiting-approval') {
-        const left = Date.parse(run.approvals?.[0]?.expiresAt ?? '') - this.now()
-        if (Number.isFinite(left) && left > 0) {
-          entry.timer = setTimeout(() => this.expire(entry), left)
-          entry.timer.unref()
-        } else {
-          this.finish(entry, 'rejected', 'nobody approved it in time')
+        // no expiry means no time limit: it waits until somebody decides. An expiry that can not
+        // be read rejects it, as a fail-safe; one that is past rejects it too
+        const expiresAt = run.approvals?.[0]?.expiresAt
+        if (expiresAt !== undefined) {
+          const at = Date.parse(expiresAt)
+          const now = this.now()
+          if (!Number.isFinite(at) || at <= now) {
+            this.finish(entry, 'rejected', 'nobody approved it in time')
+          } else {
+            entry.timer = setLongTimeout(() => this.expire(entry), at - now)
+          }
         }
       } else if (run.state === 'asleep') {
         if (this.maySleep(entry)) {
@@ -1042,13 +1051,15 @@ export class RunRegistry {
     this.entries.set(run.id, entry)
     if (waiting) {
       // before the first event, which is written down with the run
-      const expiresAt = new Date(this.now() + this.approvalTimeout).toISOString()
-      run.approvals = approvalAccounts.map((account) => ({ account, expiresAt }))
+      const expiresAt =
+        this.approvalTimeout === undefined ? undefined : new Date(this.now() + this.approvalTimeout).toISOString()
+      run.approvals = approvalAccounts.map((account) => ({ account, ...(expiresAt ? { expiresAt } : {}) }))
     }
     this.record(entry, { type: 'state', state: run.state })
     if (waiting) {
-      entry.timer = setTimeout(() => this.expire(entry), this.approvalTimeout)
-      entry.timer.unref()
+      if (this.approvalTimeout !== undefined) {
+        entry.timer = setLongTimeout(() => this.expire(entry), this.approvalTimeout)
+      }
     } else {
       this.queue.push(entry)
     }
@@ -1606,7 +1617,7 @@ export class RunRegistry {
 
   private clearTimer(entry: Entry): void {
     if (entry.timer) {
-      clearTimeout(entry.timer)
+      entry.timer()
       entry.timer = undefined
     }
   }
@@ -2369,14 +2380,13 @@ export class RunRegistry {
     this.dispatch()
   }
 
-  // Stops a service run at its expiry, and puts one that is up to sleep at its sleepsAt. A
-  // timer can't wait longer than about 24 days, so a longer one looks again then.
+  // Stops a service run at its expiry, and puts one that is up to sleep at its sleepsAt.
   private expireLater(entry: Entry): void {
     this.clearTimer(entry)
     const expiresAt = Date.parse(entry.run.expiresAt ?? '')
     const sleepsAt = entry.run.state === 'up' ? Date.parse(entry.run.sleepsAt ?? '') : NaN
     const next = Number.isFinite(sleepsAt) ? Math.min(expiresAt, sleepsAt) : expiresAt
-    entry.timer = setTimeout(
+    entry.timer = setLongTimeout(
       () => {
         if (isFinal(entry.run.state)) {
           return
@@ -2407,9 +2417,8 @@ export class RunRegistry {
         }
         this.expireLater(entry)
       },
-      Math.max(0, Math.min(next - this.now(), 2 ** 31 - 1))
+      Math.max(0, next - this.now())
     )
-    entry.timer.unref()
   }
 
   private keepsVolumes(): boolean {
