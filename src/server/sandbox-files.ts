@@ -428,8 +428,9 @@ interface SearchTarget {
   release(): Promise<void>
 }
 
-// The ripgrep a search runs: HAMMERKIT_RG_PATH of the server's environment, rg on the PATH when
-// it names none
+// The ripgrep a search runs: HAMMERKIT_RG_PATH, rg on the PATH when it is not set. It is the
+// operator's setting, read from the server's own environment, never from a run's: a run's
+// variables reach ripgrep as its environment (this.env), not here.
 export function ripgrepBinary(env: { [key: string]: string | undefined }): string {
   return env.HAMMERKIT_RG_PATH || 'rg'
 }

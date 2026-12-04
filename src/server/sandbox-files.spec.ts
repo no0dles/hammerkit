@@ -72,9 +72,14 @@ describe('sandbox files', () => {
   // the search runs the ripgrep of the dev dependency unless the environment names one
   const rgBefore = process.env.HAMMERKIT_RG_PATH
   beforeAll(() => {
-    if (!process.env.HAMMERKIT_RG_PATH && installedRipgrep()) {
-      process.env.HAMMERKIT_RG_PATH = installedRipgrep()
+    if (process.env.HAMMERKIT_RG_PATH) {
+      return
     }
+    const bundled = installedRipgrep()
+    if (!bundled || !existsSync(bundled)) {
+      throw new Error('no ripgrep for the search: set HAMMERKIT_RG_PATH, or install @vscode/ripgrep')
+    }
+    process.env.HAMMERKIT_RG_PATH = bundled
   })
   afterAll(() => {
     if (rgBefore === undefined) {

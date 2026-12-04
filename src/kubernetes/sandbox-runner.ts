@@ -1149,16 +1149,11 @@ async function execInRunner(
         return await stopped()
       }
       const now = parseCommandState(status.out)
-      if (!now) {
+      if (!now || now.type === 'none') {
+        // what the status said: the exec's error, or that the runner went
+        const said = now ? 'its runner went' : status.message ?? followed.message ?? 'the connection closed'
         throw new Error(
-          `the command in the runner of the sandbox ended without an exit code: ${
-            status.message ?? followed.message ?? 'the connection closed'
-          }; ${await describeRunner(instance, namespace, pod)}`
-        )
-      }
-      if (now.type === 'none') {
-        throw new Error(
-          `the command in the runner of the sandbox ended without an exit code: its runner went; ${await describeRunner(
+          `the command in the runner of the sandbox ended without an exit code: ${said}; ${await describeRunner(
             instance,
             namespace,
             pod
@@ -1199,7 +1194,13 @@ async function describeRunner(instance: KubernetesInstance, namespace: string, p
   try {
     runner = await instance.coreApi.readNamespacedPod({ name: pod, namespace })
   } catch (e) {
-    return statusCodeOf(e) === 404 ? 'its pod is gone' : `its pod could not be read (${getErrorMessage(e)})`
+    if (statusCodeOf(e) === 404) {
+      return 'its pod is gone'
+    }
+    // the detail of an API error can name the service account of the server: it goes to the
+    // server's own log, not to the run
+    process.stderr.write(`hammerkit: reading the runner ${pod} failed: ${getErrorMessage(e)}\n`)
+    return 'its pod could not be read'
   }
   if (runner.metadata?.deletionTimestamp) {
     return 'its pod is being deleted'

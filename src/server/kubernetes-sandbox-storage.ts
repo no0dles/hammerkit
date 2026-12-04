@@ -678,8 +678,11 @@ export class KubernetesSandboxStorage implements SandboxStorage {
           )
         )
       // a connection that closed in the middle of the upload is tried once more, with the whole
-      // archive: the pod unpacks it into a directory it empties first
-      await upload().catch((e) => (e instanceof ConnectionClosedError ? upload() : Promise.reject(e)))
+      // archive: the pod unpacks it into a directory it empties first. Not once the fetch was
+      // cancelled: the cancel is the answer, not a retry.
+      await upload().catch((e) =>
+        e instanceof ConnectionClosedError && !fetch.signal.aborted ? upload() : Promise.reject(e)
+      )
       return (await this.request<string>(key, { op, id: key.id }, fetch.signal)).result
     } finally {
       await rm(repository, { recursive: true, force: true })
@@ -1084,56 +1087,65 @@ export class KubernetesSandboxStorage implements SandboxStorage {
     let status: V1Status | undefined
     // the stdin of the command waits on the connection, which is there once it started
     const connection: { socket?: WebSocket } = {}
-    // what the connection takes of stdin: the client drops what it is given once the connection
-    // closed, so a stdin that did not end before the close is an upload cut short
+    // whether all of stdin was handed to an open connection: the client drops what it is given
+    // once the connection closed, so a stdin that did not end while it was open is an upload
+    // cut short (ConnectionClosedError)
     let stdinSent = stdin === null
     const sent = stdin && throttle(stdin, () => connection.socket)
-    sent?.on('end', () => (stdinSent = true))
-    const socket = await this.instance.exec.exec(
-      pod.namespace,
-      pod.name,
-      'files',
-      command,
-      stdout ?? new Writable({ write: (_chunk, _encoding, callback) => callback() }),
-      errors,
-      sent ?? null,
-      false,
-      (received) => {
-        status = received
+    // a chunk that the connection did not take ends the stream with an error, read below
+    sent?.on('error', () => undefined)
+    sent?.on('end', () => (stdinSent = connection.socket?.readyState === WS_OPEN))
+    try {
+      const socket = await this.instance.exec.exec(
+        pod.namespace,
+        pod.name,
+        'files',
+        command,
+        stdout ?? new Writable({ write: (_chunk, _encoding, callback) => callback() }),
+        errors,
+        sent ?? null,
+        false,
+        (received) => {
+          status = received
+        }
+      )
+      connection.socket = socket
+      if (stdout) {
+        holdBack(socket, stdout)
       }
-    )
-    connection.socket = socket
-    if (stdout) {
-      holdBack(socket, stdout)
+      await new Promise<void>((resolve, reject) => {
+        const abort = () => {
+          socket.close()
+          reject(new Error(`${command[0]} in the pod of the sandbox was cancelled`))
+        }
+        if (signal.aborted) {
+          abort()
+          return
+        }
+        signal.addEventListener('abort', abort, { once: true })
+        socket.on('error', (e) => {
+          signal.removeEventListener('abort', abort)
+          reject(stdinSent ? e : new ConnectionClosedError(e))
+        })
+        socket.on('close', () => {
+          signal.removeEventListener('abort', abort)
+          if (!stdinSent) {
+            reject(new ConnectionClosedError())
+            return
+          }
+          if (status?.status === 'Success') {
+            resolve()
+            return
+          }
+          const reason = stderr.trim().split('\n').pop() || status?.message || 'the connection to the pod closed'
+          reject(new Error(`${command[0]} in the pod of the sandbox failed: ${reason}`))
+        })
+      })
+    } finally {
+      // what a failed attempt left of its archive and of the throttle that reads it
+      sent?.destroy()
+      stdin?.destroy()
     }
-    await new Promise<void>((resolve, reject) => {
-      const abort = () => {
-        socket.close()
-        reject(new Error(`${command[0]} in the pod of the sandbox was cancelled`))
-      }
-      if (signal.aborted) {
-        abort()
-        return
-      }
-      signal.addEventListener('abort', abort, { once: true })
-      socket.on('error', (e) => {
-        signal.removeEventListener('abort', abort)
-        reject(e)
-      })
-      socket.on('close', () => {
-        signal.removeEventListener('abort', abort)
-        if (!stdinSent) {
-          reject(new ConnectionClosedError())
-          return
-        }
-        if (status?.status === 'Success') {
-          resolve()
-          return
-        }
-        const reason = stderr.trim().split('\n').pop() || status?.message || 'the connection to the pod closed'
-        reject(new Error(`${command[0]} in the pod of the sandbox failed: ${reason}`))
-      })
-    })
   }
 }
 
@@ -1171,23 +1183,36 @@ function defined(env: { [key: string]: string | undefined }): { [key: string]: s
   return result
 }
 
-// A command's connection to the files pod closed before the stdin it was given ended: what the
-// client sent after the close is dropped, so the command could only have read its input short
+// The readyState values of a websocket (ws), which is only a type in this file
+const WS_CONNECTING = 0
+const WS_OPEN = 1
+
+// A command's connection to the files pod closed before all of its stdin was sent: what the
+// client sends after the close is dropped, so the command could only have read its input short
 export class ConnectionClosedError extends Error {
-  constructor() {
+  constructor(readonly cause?: unknown) {
     super('the connection to the files pod closed during the upload')
     this.name = 'ConnectionClosedError'
   }
 }
 
 // The client of the cluster sends what stdin has as fast as it comes: this waits while the
-// connection has more than MAX_STDIN_BUFFERED not sent yet.
+// connection has more than MAX_STDIN_BUFFERED not sent yet, and hands a chunk on only while the
+// connection is open, else it fails with ConnectionClosedError (the client would drop it).
 function throttle(stdin: Readable, connection: () => WebSocket | undefined): Readable {
   return Readable.from(
     (async function* () {
       for await (const chunk of stdin) {
-        while ((connection()?.bufferedAmount ?? 0) > MAX_STDIN_BUFFERED) {
+        let socket = connection()
+        while (socket === undefined || socket.readyState === WS_CONNECTING) {
           await sleep(10)
+          socket = connection()
+        }
+        while (socket.readyState === WS_OPEN && socket.bufferedAmount > MAX_STDIN_BUFFERED) {
+          await sleep(10)
+        }
+        if (socket.readyState !== WS_OPEN) {
+          throw new ConnectionClosedError()
         }
         yield chunk
       }

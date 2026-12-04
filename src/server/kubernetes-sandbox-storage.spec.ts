@@ -14,13 +14,19 @@ import {
 import { rm } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { pathToFileURL } from 'url'
 import { Readable, Writable } from 'stream'
 import { extract as extractTar } from 'tar'
 import { packArchive } from '../utils/tar'
 import { KubernetesInstance } from '../kubernetes/kubernetes-instance'
 import { getKubernetesPersistence, getSandboxAffinity, getWorkspacePodSpec } from '../kubernetes/volumes'
 import { getCallerNamespace } from './kubernetes-backend'
-import { AnswerReader, getSandboxNames, KubernetesSandboxStorage } from './kubernetes-sandbox-storage'
+import {
+  AnswerReader,
+  ConnectionClosedError,
+  getSandboxNames,
+  KubernetesSandboxStorage,
+} from './kubernetes-sandbox-storage'
 import { SandboxFileError } from './sandbox-files'
 import { sandboxPodMain } from './sandbox-pod'
 import { SandboxError, SandboxRegistry } from './sandboxes'
@@ -29,6 +35,9 @@ import { KubernetesBackend, ServerConfig, serverConfigSchema } from './server-co
 const alice = { iss: 'https://idp.corp', sub: 'alice' }
 const bob = { iss: 'https://idp.corp', sub: 'bob' }
 const REPO = 'git.test/corp/payments'
+// the readyState values of a websocket
+const WS_OPEN = 1
+const WS_CLOSED = 3
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync(
@@ -57,8 +66,13 @@ function fakeCluster(root: string) {
   const podDeletes: { name: string; propagationPolicy?: string }[] = []
   let uids = 0
   let quotaFull = false
-  // the next uploads (commands that take stdin) whose connection closes before their stdin ends
-  let drops = 0
+  // what goes wrong in the next uploads, one each: `cut` the connection closes while the stdin of
+  // the upload is read, `abort` the same with the fetch cancelled then, `fail` tar fails once it
+  // read all of its input
+  const uploadFaults: ('cut' | 'abort' | 'fail')[] = []
+  let onAbort: (() => void) | undefined
+  // whether the next download (a tar that writes out of the pod) fails
+  let downloadFails = false
   // how often the pods of a namespace were listed
   let listed = 0
   // commands (by program) that wait before they run, until `release`
@@ -233,13 +247,22 @@ function fakeCluster(root: string) {
         if (command[0] === 'timeout') {
           command = command.slice(2)
         }
-        const socket = new EventEmitter() as EventEmitter & { close(): void }
-        socket.close = () => undefined
+        // a websocket of the cluster: open until it is closed, which the client's own close does
+        const socket = Object.assign(new EventEmitter(), {
+          readyState: WS_OPEN,
+          close: () => {
+            socket.readyState = WS_CLOSED
+          },
+        })
         const run = async () => {
           await holds.get(command[0])?.promise
           if (command[0] === 'hammerkit') {
             await sandboxPodMain(directory, stdin as Readable, stdout)
           } else if (command[0] === 'tar') {
+            if (downloadFails) {
+              downloadFails = false
+              throw new Error('tar: write error')
+            }
             const archive: Buffer[] = []
             await new Promise<void>((resolve, reject) =>
               Readable.from(packArchive({ cwd: realpathSync(local(command[4])), portable: true }, ['.']))
@@ -251,13 +274,29 @@ function fakeCluster(root: string) {
             const whole = Buffer.concat(archive)
             stdout.write(objects.get(keyOf('Pod', namespace, podName)) === pod ? whole : whole.subarray(0, 700))
           } else {
-            if (drops > 0) {
-              // the connection closes after the first bytes of the upload: tar reads them short
-              drops--
-              // the first bytes only: the rest is never read
-              const first = await (stdin as Readable)[Symbol.asyncIterator]().next()
-              expect(first.done).toBe(false)
-              throw new Error('tar: Truncated input (needed 512 more bytes, only 0 available)')
+            const fault = command[2]?.includes('tar xf') ? uploadFaults.shift() : undefined
+            if (fault) {
+              let cut = false
+              for await (const chunk of stdin as Readable) {
+                expect((chunk as Buffer).length).toBeGreaterThan(0)
+                if (!cut && fault !== 'fail') {
+                  // the connection is closed while the upload is read: the client drops what it is
+                  // given from now on, and reports the close only after the stdin ended
+                  cut = true
+                  socket.readyState = WS_CLOSED
+                  if (fault === 'abort') {
+                    onAbort?.()
+                  }
+                }
+              }
+              if (cut) {
+                socket.emit('close')
+              }
+              throw new Error(
+                fault === 'fail'
+                  ? 'tar: Damaged archive'
+                  : 'tar: Truncated input (needed 512 more bytes, only 0 available)'
+              )
             }
             const target = local(command[4])
             await rm(target, { recursive: true, force: true })
@@ -294,8 +333,10 @@ function fakeCluster(root: string) {
     podDeletes,
     claimDirectory,
     fullQuota: () => (quotaFull = true),
-    // the next `times` uploads lose their connection in the middle
-    dropUploads: (times: number) => (drops = times),
+    // the next uploads, each with what goes wrong in it (see uploadFaults)
+    uploadFaults: (...faults: ('cut' | 'abort' | 'fail')[]) => uploadFaults.push(...faults),
+    onAbort: (run: () => void) => (onAbort = run),
+    failDownload: () => (downloadFails = true),
     hold: (program: string) => {
       let open!: () => void
       const promise = new Promise<void>((resolve) => (open = resolve))
@@ -366,19 +407,75 @@ describe('sandboxes on a cluster', () => {
 
   afterEach(() => rmSync(root, { recursive: true, force: true }))
 
-  it('retries an upload whose connection to the files pod closed in the middle, once', async () => {
-    cluster.dropUploads(1)
+  // the uploads the cluster ran: each attempt of one is a command with `tar xf`
+  const uploads = () => cluster.commands.filter((command) => command[2]?.includes('tar xf')).length
+
+  it('retries a small upload whose connection closed while its stdin was read, once', async () => {
+    cluster.uploadFaults('cut')
     const sandbox = await registryWith().create(alice, REPO, 'main')
     expect(sandbox.commit).toBe(commit)
+    expect(uploads()).toBe(2)
     const files = cluster.claimDirectory(namespace, getSandboxNames(sandbox.id).claim)
     expect(readFileSync(join(files, 'files', 'src', 'app.ts'), 'utf8')).toContain('41')
   })
 
-  it('says the connection closed during the upload, not that tar read it short, when the retry closes too', async () => {
-    cluster.dropUploads(2)
+  it('fails with ConnectionClosedError when the retry closes too, and says so', async () => {
+    cluster.uploadFaults('cut', 'cut')
+    const storage = storageWith()
+    const fetch = {
+      url: pathToFileURL(repository).href,
+      ref: 'main',
+      env: { ...(process.env as Record<string, string>) },
+    }
+    const failed = await storage
+      .create({ id: 'sbx_closed', owner: alice }, { ...fetch, signal: AbortSignal.timeout(60_000) })
+      .catch((e: unknown) => e)
+    expect(failed).toBeInstanceOf(ConnectionClosedError)
+    expect((failed as Error).message).toBe('the connection to the files pod closed during the upload')
+    expect(uploads()).toBe(2)
+  })
+
+  it('keeps tar’s error for an upload whose stdin was sent whole, and does not retry it', async () => {
+    cluster.uploadFaults('fail')
     await expect(registryWith().create(alice, REPO, 'main')).rejects.toThrow(
-      'the connection to the files pod closed during the upload'
+      'sh in the pod of the sandbox failed: Error: tar: Damaged archive'
     )
+    expect(uploads()).toBe(1)
+  })
+
+  it('keeps the error of a download, whose stdin is none, and does not retry it', async () => {
+    const storage = storageWith()
+    const sandbox = await registryWith(storage).create(alice, REPO, 'main')
+    cluster.failDownload()
+    const uploadsBefore = uploads()
+    const pod = { namespace, name: getSandboxNames(sandbox.id).pod }
+    const out = new Writable({ write: (_chunk, _encoding, callback) => callback() })
+    const download = (storage as unknown as { exec: (...args: unknown[]) => Promise<void> }).exec(
+      pod,
+      ['tar', 'cf', '-', '-C', '/claim/files', '.'],
+      null,
+      out,
+      new AbortController().signal
+    )
+    await expect(download).rejects.toThrow('tar in the pod of the sandbox failed: Error: tar: write error')
+    expect(uploads()).toBe(uploadsBefore)
+  })
+
+  it('does not retry an upload whose fetch was cancelled while it went', async () => {
+    const storage = storageWith()
+    const controller = new AbortController()
+    cluster.uploadFaults('abort')
+    cluster.onAbort(() => controller.abort())
+    const fetch = {
+      url: pathToFileURL(repository).href,
+      ref: 'main',
+      env: { ...(process.env as { [key: string]: string }) },
+      signal: controller.signal,
+    }
+    await expect(storage.create({ id: 'sbx_cancelled', owner: alice }, fetch)).rejects.toThrow(
+      'in the pod of the sandbox was cancelled'
+    )
+    expect(uploads()).toBe(1)
   })
 
   it('keeps a sandbox as a claim in the caller’s namespace, which its pod fetches into', async () => {
