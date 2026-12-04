@@ -11,7 +11,7 @@ services:
   website:
     description: the hammerkit.dev website, next dev on port 3000
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
-    deps: [install:website]
+    deps: [hoist:website]
     mounts: [.]
     cmd: npx next dev website -H 0.0.0.0 -p 3000
     ports: [3000]
@@ -30,6 +30,21 @@ tasks:
     args: false
     cmds: [npm ci --prefix website --no-audit --no-fund]
     network: { allow: [registry.npmjs.org] }
+    timeout: 10m
+
+  # A server can't mount a generated folder inside website/ into the service. The dev
+  # server finds a node_modules at the top level too, as node looks in every parent folder.
+  hoist:website:
+    description: copy the npm dependencies of website/ to a top-level node_modules
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    deps: [install:website]
+    src:
+      - website/package-lock.json
+    generates:
+      - node_modules
+    args: false
+    cmds: [cp -a website/node_modules node_modules]
+    network: none
     timeout: 10m
 
   # the shell of the agent, see https://hammerkit.dev/docs/remote-compute/agents
