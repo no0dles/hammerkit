@@ -1,3 +1,10 @@
+# [2.2.0-next.3](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.2...v2.2.0-next.3) (2026-12-04)
+
+
+### Features
+
+* **server:** proposals and run approvals wait until someone decides, and survive a restart ([#200](https://github.com/no0dles/hammerkit/issues/200)) ([8d5dc50](https://github.com/no0dles/hammerkit/commit/8d5dc500ab0caa991651a389340a85f81f6e7af9))
+
 # [2.2.0-next.2](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.1...v2.2.0-next.2) (2026-11-29)
 
 
