@@ -12,7 +12,19 @@ services:
     description: the hammerkit.dev website, next dev on port 3000
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     deps: [install:website]
-    mounts: [.]
+    # the files of website/ one by one, never website/ itself: its node_modules is the
+    # output of install:website
+    src:
+      - website/app
+      - website/components
+      - website/content
+      - website/lib
+      - website/public
+      - website/scripts
+      - website/next.config.mjs
+      - website/package.json
+      - website/postcss.config.mjs
+      - website/tsconfig.json
     cmd: npx next dev website -H 0.0.0.0 -p 3000
     ports: [3000]
     continuous: true
@@ -22,12 +34,11 @@ tasks:
   install:website:
     description: install the npm dependencies of website/ (npm ci), skipped while its package files are unchanged
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
-    # no generates: a server can't mount a generated folder inside website/, so npm
-    # writes website/node_modules straight into the files of the sandbox, as the sh task does
-    mounts: [.]
     src:
       - website/package.json
       - website/package-lock.json
+    generates:
+      - website/node_modules
     args: false
     cmds: [npm ci --prefix website --no-audit --no-fund]
     network: { allow: [registry.npmjs.org] }
