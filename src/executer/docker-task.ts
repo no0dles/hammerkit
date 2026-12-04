@@ -266,7 +266,7 @@ export async function dockerTask(
 
 // Copy exported directory outputs out of the container to the host. File
 // outputs are bind mounts and inherited outputs belong to their task.
-async function exportGenerates(
+export async function exportGenerates(
   environment: Environment,
   container: Container,
   generates: WorkTaskGenerate[]
@@ -281,15 +281,30 @@ async function exportGenerates(
     })
     await environment.file.createDirectory(generate.path)
     await new Promise<void>((resolve, reject) => {
+      // tar reports an entry it cannot write as a warning and goes on, which would leave the
+      // output short without a failure: a warning fails the export. Its info (such as
+      // stripping the / of an absolute path) does not.
+      const warnings: string[] = []
       readable
         .pipe(
           extract({
             cwd: generate.path,
             newer: true,
             stripComponents: 1,
+            onwarn: (code, message) => {
+              if (code !== 'TAR_ENTRY_INFO') {
+                warnings.push(`${code} ${message}`)
+              }
+            },
           })
         )
-        .on('close', () => resolve())
+        .on('close', () => {
+          if (warnings.length > 0) {
+            reject(new Error(`export of ${generate.path} failed: ${warnings.join('; ')}`))
+          } else {
+            resolve()
+          }
+        })
         .on('error', (err) => reject(err))
     })
   }

@@ -4,7 +4,7 @@ import { ContainerWorkTask } from '../planner/work-task'
 import { ContainerBind } from './container-bind'
 import { isDependencyOutput } from '../planner/utils/dependency-outputs'
 
-function isInside(path: string, parent: string): boolean {
+export function isInside(path: string, parent: string): boolean {
   const rel = relative(parent, path)
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
 }

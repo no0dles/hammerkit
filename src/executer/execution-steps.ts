@@ -1,13 +1,14 @@
 import { pull } from '../docker/pull'
 import { Environment } from './environment'
 import { ensureVolumeExists, recreateVolume, volumeLabels } from './get-docker-executor'
-import { dirname, extname, isAbsolute } from 'path'
+import { dirname, extname, isAbsolute, join, relative } from 'path'
 import { setUserPermission } from './set-user-permission'
 import Dockerode, { Container } from 'dockerode'
 import { WorkItem } from '../planner/work-item'
 import { ContainerWorkTask, isContainerWorkTask } from '../planner/work-task'
 import { ContainerWorkService, isContainerWorkService } from '../planner/work-service'
-import { getContainerBinds } from './get-container-binds'
+import { getContainerBinds, isInside } from './get-container-binds'
+import { WorkMount } from '../planner/work-mount'
 import { assertItemPathsWithinRoot } from '../planner/utils/assert-item-paths'
 import { getErrorMessage } from '../log'
 
@@ -108,6 +109,8 @@ export async function prepareMounts(
     }
   }
   if (isContainerWorkTask(item.data)) {
+    await createOutputFoldersUnderMounts(item.data, environment)
+
     for (const gen of item.data.generates) {
       if (!gen.isFile) {
         continue
@@ -122,6 +125,41 @@ export async function prepareMounts(
       await environment.file.createDirectory(dirname(gen.path))
       await environment.file.writeFile(gen.path, '')
     }
+  }
+}
+
+// The mount that holds a path, the innermost one when several do (`.` and `./app`
+// for `app/node_modules`: `./app`), or undefined when none does.
+export function innermostMount(mounts: WorkMount[], path: string): WorkMount | undefined {
+  let found: WorkMount | undefined
+  for (const mount of mounts) {
+    const holds = mount.containerPath === path || isInside(path, mount.containerPath)
+    if (holds && (!found || mount.containerPath.length > found.containerPath.length)) {
+      found = mount
+    }
+  }
+  return found
+}
+
+// Docker creates the folder of a volume nested under a bind mount on the host, as root and
+// empty, when the container starts. Its outputs could not be exported into it, so the folder
+// is created here, as the user, before the container starts.
+async function createOutputFoldersUnderMounts(task: ContainerWorkTask, environment: Environment): Promise<void> {
+  for (const gen of task.generates) {
+    if (gen.isFile) {
+      continue
+    }
+    const mount = innermostMount(task.mounts, gen.path)
+    // the mount is the output's folder itself: created with the mount above
+    if (!mount || mount.containerPath === gen.path) {
+      continue
+    }
+    const target = join(mount.localPath, relative(mount.containerPath, gen.path))
+    // never outside the mount on the host
+    if (target !== mount.localPath && !isInside(target, mount.localPath)) {
+      continue
+    }
+    await environment.file.createDirectory(target)
   }
 }
 
