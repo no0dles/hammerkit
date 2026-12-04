@@ -27,7 +27,7 @@ tasks:
       RUN_COMMIT: ${HAMMERKIT_RUN_COMMIT:-}
     # semantic-release verifies that it can push with the token before it plans
     secrets:
-      - from: 'op:op://hammerkit-release-patch/github-token/credential'
+      - from: 'op:op://hammerkit-release/github-token/credential'
         account: release-patch
         env: GITHUB_TOKEN
     cmds: [sh scripts/release.sh version]
@@ -59,7 +59,7 @@ tasks:
       RUN_REF: ${HAMMERKIT_RUN_REF:-}
       RUN_COMMIT: ${HAMMERKIT_RUN_COMMIT:-}
     secrets:
-      - from: 'op:op://hammerkit-release-patch/github-token/credential'
+      - from: 'op:op://hammerkit-release/github-token/credential'
         account: release-patch
         env: GITHUB_TOKEN
     cmds: [sh scripts/release.sh patch]
