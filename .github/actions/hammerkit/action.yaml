@@ -16,6 +16,8 @@ inputs:
 runs:
   using: composite
   steps:
+    # cache: 'npm' only speeds up the global install of hammerkit below: the project's
+    # node_modules come from the cached install task, not from setup-node
     - uses: actions/setup-node@v5
       with:
         node-version: '24'
