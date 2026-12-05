@@ -1,3 +1,10 @@
+# [2.2.0-next.9](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.8...v2.2.0-next.9) (2026-12-05)
+
+
+### Bug Fixes
+
+* **server:** a sandbox may push to the branch it was created from ([#211](https://github.com/no0dles/hammerkit/issues/211)) ([b03f992](https://github.com/no0dles/hammerkit/commit/b03f9923394a591f20394323682bb02c84ee8580))
+
 # [2.2.0-next.8](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.7...v2.2.0-next.8) (2026-12-05)
 
 
