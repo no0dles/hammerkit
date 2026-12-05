@@ -227,7 +227,13 @@ async function readArchive(archive: Buffer): Promise<TarFile[]> {
   await new Promise<void>((resolve, reject) => {
     const parser = new Parser({
       onReadEntry: (entry: ReadEntry) => {
-        const file: TarFile = { path: entry.path, mode: entry.mode ?? 0o644, content: Buffer.alloc(0) }
+        // the mtime is kept, so the files are packed again with the times the sandbox gave them
+        const file: TarFile = {
+          path: entry.path,
+          mode: entry.mode ?? 0o644,
+          content: Buffer.alloc(0),
+          mtime: entry.mtime,
+        }
         files.push(file)
         const chunks: Buffer[] = []
         entry.on('data', (chunk: Buffer) => chunks.push(chunk))
