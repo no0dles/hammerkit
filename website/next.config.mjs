@@ -11,6 +11,10 @@ const config = {
   reactStrictMode: true,
   // dev only: the preview of a hammerkit server serves the dev server from its own host
   allowedDevOrigins: ['*.run.home.bertschi.io'],
+  // The docs embed files of the repository (<include>../catalog/…</include>). Turbopack
+  // reads only below its root, which it takes from the nearest lockfile: the one of the
+  // repository, or website/'s own where the root lockfile isn't there (a preview).
+  turbopack: { root: fileURLToPath(new URL('..', import.meta.url)) },
   images: { unoptimized: true },
 };
 

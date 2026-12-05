@@ -23,7 +23,7 @@ export default function HomePage() {
             href="/docs/remote-compute/sandboxes"
             className="mb-4 inline-flex rounded-full border border-fd-border bg-fd-card px-3 py-1 text-xs font-medium text-fd-muted-foreground hover:text-fd-foreground"
           >
-            {release ? `hammerkit ${release}: ` : ''}sandboxes for coding agents on your server →
+            {release ? `hammerkit ${release}: sandboxes` : 'Sandboxes'} for coding agents on your server →
           </Link>
           <h1 className="text-5xl font-extrabold tracking-tight sm:text-6xl">
             Wait less.
