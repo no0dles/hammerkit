@@ -14,7 +14,7 @@ tasks:
 
 This example runs `npm install` inside a container with the image `node:24-alpine`. However, the container has no access to your local files, so nothing gets installed. To give it access to your project files, use sources, generates and mounts.
 
-### Adding source files/folders
+## Adding source files/folders
 
 All source files and folders are mounted when the container starts and can be accessed inside it.
 
@@ -29,7 +29,7 @@ tasks:
       - npm install
 ```
 
-### Adding output files/folders
+## Adding output files/folders
 
 The installed node\_modules are written to the container's file system. If those files and folders are needed after the task has finished, declare them under `generates`.
 
@@ -46,7 +46,7 @@ tasks:
       - npm install
 ```
 
-### Adding mounts
+## Adding mounts
 
 For other files and folders that are neither sources nor generates, use mounts. They can be relative, absolute or relative to your home directory.
 
@@ -99,7 +99,7 @@ can't create a directory, for example because it runs in a container of its own 
 file system is not the Docker host's, Docker creates it on its host instead. A missing
 file it can't create is an error, since Docker would put a directory there.
 
-### Working directory
+## Working directory
 
 A container task runs with its working directory set to the build file's directory
 (mirrored inside the container), and your sources are mounted there. So relative
@@ -112,7 +112,7 @@ The sources and generates of all dependencies are mounted into the container aut
 
 </Callout>
 
-### Execution shell
+## Execution shell
 
 By default, each command runs in a `sh` shell. Override it with a `shell` property on the task.
 
@@ -128,7 +128,7 @@ tasks:
 
 <Callout type="info">
 
-### File permission
+## File permission
 
 On Linux hosts a container task runs as your `uid:gid`, so files it generates on
 mounted paths come back owned by you rather than by `root`. That user has no home
@@ -148,7 +148,7 @@ Docker Desktop VM handles the uid mapping, so this step is skipped entirely.
 
 </Callout>
 
-### Capabilities
+## Capabilities
 
 `capAdd` adds Linux capabilities to the task's container, on top of the runtime's default set.
 A tool that mounts file systems, for example, needs `SYS_ADMIN`:

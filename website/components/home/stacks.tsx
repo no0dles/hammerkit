@@ -25,7 +25,7 @@ export function Stacks() {
           <Link
             key={s.name}
             href={s.href}
-            className="group relative flex flex-col rounded-xl border border-fd-border bg-fd-card p-5 transition hover:-translate-y-0.5 hover:border-fd-primary/60 hover:shadow-lg"
+            className="group relative flex flex-col rounded-xl border border-fd-border bg-fd-card p-5 transition hover:border-fd-primary/60 hover:shadow-lg motion-safe:hover:-translate-y-0.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-fd-ring"
           >
             <span
               className="flex size-11 items-center justify-center rounded-lg font-mono text-sm font-bold"
@@ -33,7 +33,7 @@ export function Stacks() {
             >
               {s.badge}
             </span>
-            <ArrowRight className="absolute right-4 top-5 size-4 text-fd-primary opacity-0 transition group-hover:translate-x-0.5 group-hover:opacity-100" />
+            <ArrowRight className="absolute right-4 top-5 size-4 text-fd-primary opacity-0 transition motion-safe:group-hover:translate-x-0.5 group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden />
             <span className="mt-4 font-semibold">{s.name}</span>
             <span className="mt-1 text-sm text-fd-muted-foreground">{s.tools}</span>
           </Link>

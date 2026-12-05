@@ -1088,9 +1088,24 @@ describe("hammerkit's own build files on a server", () => {
       hosted,
       { policy: strict }
     )
-    expect([...plan.tasks].sort()).toEqual(['install', 'sh', 'test'])
+    expect([...plan.tasks].sort()).toEqual(['install', 'install:website', 'sh', 'test'])
+    expect(plan.services).toEqual(['website'])
     expect(plan.plan.sh).toMatchObject({ command: 'sh -c', args: true, network: { allow: ['registry.npmjs.org'] } })
     expect(plan.plan.install).toMatchObject({ args: false, network: { allow: ['registry.npmjs.org'] } })
+    expect(plan.plan['install:website']).toMatchObject({
+      kind: 'task',
+      args: false,
+      network: { allow: ['registry.npmjs.org'] },
+      mounts: [],
+    })
+    // the preview of a sandbox: a dev server that waits for its install, takes its files by src
+    expect(plan.plan.website).toMatchObject({
+      kind: 'service',
+      args: false,
+      network: 'none',
+      deps: ['install:website'],
+      mounts: [],
+    })
     expect(plan.plan.test).toMatchObject({ args: true, network: 'none' })
   })
 })

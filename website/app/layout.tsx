@@ -9,6 +9,8 @@ export const metadata: Metadata = {
   metadataBase: new URL(siteUrl),
   title: { default: 'hammerkit — containerized builds with incremental caching', template: '%s | hammerkit' },
   description: 'One build definition that runs the same way on your dev machine, in CI and in a coding agent’s sandbox.',
+  // the docs pages bring an image of their own (app/og/docs)
+  openGraph: { images: '/og/home/image.png' },
 };
 
 const inter = Inter({
