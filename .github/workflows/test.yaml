@@ -197,7 +197,7 @@ jobs:
       - name: Set up hammerkit and the shared cache
         uses: ./.github/actions/hammerkit
         with:
-          tasks: install test:${{ matrix.suite }}
+          tasks: install test:docker:unit test:${{ matrix.suite }}
       # The suite is a hammerkit task: when this tree was already tested green, the
       # pull above restored its result, and the cluster and registry below are not
       # worth starting. Without a reachable cache this is always a miss, so the job
@@ -249,6 +249,11 @@ jobs:
       - name: Install ripgrep
         if: matrix.suite == 'docker' && steps.plan.outputs.hit != 'true'
         run: sudo apt-get update && sudo apt-get install -y ripgrep
+      # The two local suites (test:docker:containers, test:kubernetes) run on this runner,
+      # so they need its node_modules: a plain npm ci here, not a hammerkit task (a task
+      # in an image leaves its node_modules in its own volume, see .hammerkit.yaml).
+      - name: Install npm packages on the runner
+        run: npm ci --no-audit --no-fund
       # Inside the task, the docker suite runs its unit specs (two files at a time)
       # next to the specs that use Docker (one file at a time, they share one
       # daemon); the kubernetes suite runs two spec files at a time on the
@@ -260,7 +265,16 @@ jobs:
       - name: Share the result
         uses: ./.github/actions/hammerkit-push
         with:
-          tasks: install test:${{ matrix.suite }}
+          tasks: install test:docker:unit test:${{ matrix.suite }}
+      # The unit specs run in an image, so their report is in a volume of the task: `store`
+      # writes the outputs of the tasks labelled report=unit as archives, which keep their
+      # paths (coverage/docker-unit/lcov.info), so extracting them here puts the report back
+      # on the runner.
+      - name: Get the unit coverage report
+        if: matrix.suite == 'docker'
+        run: |
+          hammerkit store "$RUNNER_TEMP/store" -f report=unit
+          find "$RUNNER_TEMP/store" -name '*.tgz' -exec tar -xzf {} \;
       # The coverage job below merges the reports of both suites.
       # docker has two reports (docker-unit and docker), kubernetes one
       - name: Keep the coverage reports

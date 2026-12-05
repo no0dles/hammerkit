@@ -7,12 +7,18 @@
 # Locally everything stays on the default machine cache; `ci` is only touched
 # by `hammerkit cache pull|push --remote ci`.
 #
-# This is the one entry build file of the repository, for CI, for developer machines
-# and for the coding agents working on a sandbox of it. The dashboard and the website
-# are sub-projects (dashboard/.hammerkit.yaml, website/.hammerkit.yaml, referenced
-# below). A hammerkit server publishes every task and service without `publish: false`,
-# for those agents: the tasks run in node's image on the files of the sandbox. A new
-# CI-only task needs `publish: false`. src/server/plan.spec.ts pins the published list.
+# This is the one build file of the repository, for CI, for developer machines and
+# for the coding agents working on a sandbox of it. A hammerkit server publishes every
+# task and service without `publish: false`, for those agents. A new CI-only task
+# needs `publish: false`. src/server/plan.spec.ts pins the published list.
+#
+# Rules: a task runs in an image (pinned by digest) unless it needs the host; it has
+# no mounts, except the shell of the agent; each install is one task per package; a
+# task lists only its own sources; outputs are not exported, so a workflow step that
+# needs a file of a task gets it with `hammerkit store`. Tasks that need the host:
+# test:docker:containers (the Docker daemon of the runner and its registry),
+# test:kubernetes (a kind cluster of the runner). Their node_modules come from a plain
+# `npm ci` of the workflow, on the runner.
 
 caches:
   ci:
@@ -21,14 +27,55 @@ caches:
       type: registry
       repository: ghcr.io/no0dles/hammerkit-cache
 
-# The dashboard and the website are sub-projects with their own build files: their build
-# and their dev servers. Their tasks are named `dashboard:<task>` and `website:<task>` here.
-references:
-  dashboard: dashboard
-  website: website
+services:
+  # The dashboard's dev server: a service run of it is a live preview of the pages, which
+  # follows the edits of a sandbox. The mock data (dashboard/mock-api.ts, HAMMERKIT_MOCK)
+  # comes with TRI-233.
+  dashboard:
+    description: the dashboard dev server, on port 5173
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    deps: [install, dashboard:install]
+    src:
+      - dashboard/index.html
+      - dashboard/public
+      - dashboard/src
+      - dashboard/tsconfig.json
+      - dashboard/vite.config.ts
+      - dashboard/eslint.config.js
+      - src/server
+      - src/remote/bundle.ts
+      - src/utils/units.ts
+    envs:
+      HAMMERKIT_MOCK: '1'
+    ports: [5173]
+    cmd: dashboard/node_modules/.bin/vite dashboard --host 0.0.0.0 --port 5173
+    network: none
+
+  # The hammerkit.dev website: next dev on port 3000. The changelog pages come from
+  # website:changelog, and the tutorial pages include files of examples.
+  website:
+    description: the hammerkit.dev website, next dev on port 3000
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    deps: [website:install, website:changelog]
+    src:
+      - website/app
+      - website/components
+      - website/content
+      - website/lib
+      - website/public
+      - website/next.config.mjs
+      - website/postcss.config.mjs
+      - website/tsconfig.json
+      - examples
+    ports: [3000]
+    cmd: website/node_modules/.bin/next dev website -H 0.0.0.0 -p 3000
+    continuous: true
+    network: none
+    args: false
 
 tasks:
-  # the shell of the agent, see https://hammerkit.dev/docs/remote-compute/agents
+  # the shell of the agent, see https://hammerkit.dev/docs/remote-compute/agents. The one
+  # task with mounts: it is a shell on the files of the sandbox, not a build step.
   sh:
     description: a shell on the files of the sandbox, node and npm are installed
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
@@ -38,75 +85,109 @@ tasks:
     network: { allow: [registry.npmjs.org] }
     timeout: 10m
 
-  test:sandbox:
-    description: the unit suite (npm test, no docker or kubernetes), args are vitest's, such as a spec file
-    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
-    deps: [install]
-    mounts: [.]
-    args: true
-    cmds: [npm test --]
-    network: none
-    timeout: 15m
-
-  # The one install of the repository, for CI, developer machines and sandboxes: the root
-  # packages and those of its sub-projects, the dashboard and the website, in one cached
-  # task. It runs in node's image, not on the runner. Its outputs are exported, so local
-  # tasks on the runner find node_modules in the working tree, also on a cache hit.
-  # The cached install is a Linux build (the node image): native packages such as esbuild,
-  # rollup and next's swc do not fit a macOS or Windows host. There, run npm ci yourself
-  # (the Windows unit job of CI does so too, and does not use hammerkit).
+  # One install per package. Each is a cached task: its lock files are its sources, and
+  # its node_modules are what the tasks that need them depend on.
   install:
-    description: install the npm dependencies of the repository and of its dashboard and website (npm ci)
+    description: install the npm dependencies of the repository (npm ci)
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
-    mounts: [.]
     src:
       - .npmrc
       - package.json
       - package-lock.json
+    generates:
+      - node_modules
+    args: false
+    cmds:
+      - npm ci --no-audit --no-fund
+    network: { allow: [registry.npmjs.org] }
+    timeout: 10m
+
+  dashboard:install:
+    description: install the npm dependencies of the dashboard (npm ci in dashboard/)
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    src:
       - dashboard/.npmrc
       - dashboard/package.json
       - dashboard/package-lock.json
+    generates:
+      - dashboard/node_modules
+    args: false
+    cmds:
+      - npm ci --prefix dashboard --no-audit --no-fund
+    network: { allow: [registry.npmjs.org] }
+    timeout: 10m
+
+  website:install:
+    description: install the npm dependencies of the website (npm ci in website/)
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    src:
       - website/.npmrc
       - website/package.json
       - website/package-lock.json
     generates:
-      - path: node_modules
-        export: true
-      - path: dashboard/node_modules
-        export: true
-      - path: website/node_modules
-        export: true
+      - website/node_modules
     args: false
     cmds:
-      - npm ci --no-audit --no-fund
-      - npm ci --prefix dashboard --no-audit --no-fund
       - npm ci --prefix website --no-audit --no-fund
     network: { allow: [registry.npmjs.org] }
     timeout: 10m
 
-  check:
-    description: what the build workflow gates on
-    publish: false
-    deps: [lint, build, dashboard:build]
+  # the changelog pages of the website, generated from ../CHANGELOG.md (see the script)
+  website:changelog:
+    description: write the changelog pages of the website from CHANGELOG.md
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    src:
+      - website/scripts/changelog.mjs
+      - CHANGELOG.md
+      - website/content/changelog/*.mdx
+      - '!website/content/changelog/auto-*.mdx'
+    generates:
+      # kept on a re-run: the hand-written versions of the changelog are not generated
+      - path: website/content/changelog
+        resetOnChange: false
+    cmds:
+      - node website/scripts/changelog.mjs
+    network: none
+
+  test:sandbox:
+    description: the unit suite (no docker or kubernetes), args are vitest's, such as a spec file
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    deps: [install]
+    src:
+      - src
+      - catalog
+      - examples
+      - tsconfig.json
+      - vitest.config.ts
+      - .hammerkit.yaml
+    args: true
+    cmds:
+      - node_modules/.bin/vitest run
+    network: none
+    timeout: 15m
 
   lint:
     description: check formatting and lint
     publish: false
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     deps: [install]
     src:
       - src
       - dashboard/src
-      - dashboard/vite.config.ts
+      - dashboard/*.ts
+      - dashboard/*.js
       - .eslintrc
       - .eslintignore
       - .prettierrc
     cmds:
       - node_modules/.bin/prettier --check "src/**" "dashboard/src/**" "dashboard/*.ts" "dashboard/*.js"
       - node_modules/.bin/eslint . --ext .ts
+    network: none
 
   build:
     description: compile typescript to dist
     publish: false
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     deps: [install]
     src:
       - src
@@ -115,10 +196,62 @@ tasks:
       - dist
     cmds:
       - node_modules/.bin/tsc -b tsconfig.json
+    network: none
+
+  # The dashboard the server serves (src/server/dashboard.ts): type-check, lint (the rules
+  # of hooks) and build into dist/dashboard. Its type check reads the types of src/server,
+  # and theirs, from the root node_modules, so it depends on both installs.
+  dashboard:build:
+    description: type-check, lint (the rules of hooks) and build the dashboard into dist/dashboard
+    publish: false
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    deps: [install, dashboard:install]
+    src:
+      - dashboard/src
+      - dashboard/public
+      - dashboard/index.html
+      - dashboard/tsconfig.json
+      - dashboard/vite.config.ts
+      - dashboard/eslint.config.js
+      - src/server
+      - src/remote/bundle.ts
+      - src/utils/units.ts
+    generates:
+      - dist/dashboard
+    cmds:
+      - { cmd: node_modules/.bin/tsc --noEmit -p ., path: dashboard }
+      - { cmd: node_modules/.bin/eslint --max-warnings 0 ., path: dashboard }
+      - { cmd: node_modules/.bin/vite build, path: dashboard }
+    network: none
+
+  check:
+    description: what the build workflow gates on
+    publish: false
+    deps: [lint, build, dashboard:build]
+
+  # The published package, packed (its prepack is not run: build and dashboard:build did
+  # that). The workflow gets the tarball with `hammerkit store`.
+  pack:
+    description: pack the npm package (dist, harness, build.schema.json) into pack/
+    publish: false
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    deps: [build, dashboard:build]
+    src:
+      - package.json
+      - build.schema.json
+      - harness
+    generates:
+      - pack
+    labels:
+      release: pack
+    cmds:
+      - npm pack --ignore-scripts --pack-destination pack
+    network: none
 
   test:
     description: unit tests, no docker or kubernetes needed
     publish: false
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     deps: [install]
     src:
       - src
@@ -126,6 +259,7 @@ tasks:
       - examples
       - tsconfig.json
       - vitest.config.ts
+      - .hammerkit.yaml
     envs:
       # the flags the specs and vitest read; part of the cache key, so a run
       # with other flags never reuses this result
@@ -136,6 +270,7 @@ tasks:
       APPDATA: ${APPDATA:-}
     cmds:
       - node_modules/.bin/vitest run
+    network: none
 
   test:integration:
     description: the whole suite, including docker and kubernetes specs
@@ -145,20 +280,18 @@ tasks:
   # The suite is split in two so CI runs the halves side by side and starts a
   # cluster only for the second. The split is by file name: the specs that need a
   # cluster are the ones named below (requiresKubernetes), everything else needs at
-  # most Docker. A cluster spec missing from the list runs in `test:docker`, where
-  # HAMMERKIT_FULL_INTEGRATION makes its missing CLUSTER_NAME fail instead of pass.
+  # most Docker. A cluster spec missing from the list runs in `test:docker:containers`,
+  # where HAMMERKIT_FULL_INTEGRATION makes its missing CLUSTER_NAME fail instead of pass.
   test:docker:
     description: the integration suite without the specs that need a Kubernetes cluster
     publish: false
-    # side by side: the unit specs mostly use the CPU, the others mostly wait for
-    # the daemon
     deps: [test:docker:unit, test:docker:containers]
 
-  # The unit specs touch no daemon, so they run side by side, in unit mode as on
-  # Windows. Two at a time, to leave the runner's other cores to the containers.
+  # The unit specs touch no daemon, so they run in an image, side by side with the others.
   test:docker:unit:
     description: the unit specs, with a coverage report of their own
     publish: false
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     deps: [install]
     src:
       - src
@@ -166,9 +299,12 @@ tasks:
       - examples
       - tsconfig.json
       - vitest.config.ts
+      - .hammerkit.yaml
     generates:
-      # restored on a cache hit, so the coverage upload still has its report
+      # CI gets the report with `hammerkit store`, see the workflow
       - coverage/docker-unit
+    labels:
+      report: unit
     envs:
       CI: ${CI:-}
       GITHUB_ACTIONS: ${GITHUB_ACTIONS:-}
@@ -179,12 +315,13 @@ tasks:
       - >-
         node_modules/.bin/vitest run --maxWorkers=2 --minWorkers=1
         --coverage.reportsDirectory=coverage/docker-unit --coverage.reporter=lcovonly
+    network: none
 
-  # The specs that use Docker run one file at a time, since they share one daemon.
+  # Needs the Docker daemon of the runner and its registry, so it runs on the host, with
+  # the node_modules of a plain `npm ci` in the workflow (not an install task).
   test:docker:containers:
-    description: the specs that need at most Docker
+    description: the specs that need at most Docker (runs on the host, with its Docker daemon)
     publish: false
-    deps: [install]
     src:
       - src
       - catalog
@@ -193,7 +330,6 @@ tasks:
       - tsconfig.json
       - vitest.config.ts
     generates:
-      # restored on a cache hit, so the coverage upload still has its report
       - coverage/docker
     envs:
       CI: ${CI:-}
@@ -220,10 +356,10 @@ tasks:
         --exclude 'src/testing/integration/k8s-*'
         --exclude src/testing/integration/environment.spec.ts
 
+  # Needs a kind cluster of the runner, so it runs on the host (see test:docker:containers).
   test:kubernetes:
-    description: the integration specs that need a Kubernetes cluster
+    description: the integration specs that need a Kubernetes cluster (runs on the host, with its cluster)
     publish: false
-    deps: [install]
     src:
       - src
       - examples
@@ -246,8 +382,6 @@ tasks:
       # kubernetes-sandboxes.spec.ts: the image of this tree the cluster has loaded
       HAMMERKIT_SANDBOX_IMAGE: ${HAMMERKIT_SANDBOX_IMAGE:-}
     cmds:
-      # Two spec files at a time (the forks limit of vitest.config.ts): they mostly
-      # wait for pods, and each works in namespaces of its own.
       - >-
         node_modules/.bin/vitest run --mode integration
         --coverage.reportsDirectory=coverage/kubernetes

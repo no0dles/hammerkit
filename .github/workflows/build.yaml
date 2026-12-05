@@ -22,24 +22,28 @@ jobs:
       - name: Set up hammerkit and the shared cache
         uses: ./.github/actions/hammerkit
         with:
-          tasks: install check
+          tasks: install dashboard:install check
       # install, prettier, eslint and tsc, skipped when the tree was already
-      # checked (see .hammerkit.yaml); dist is restored on a hit
+      # checked (see .hammerkit.yaml); the outputs stay in the task's volumes
       - name: Check and build
         run: hammerkit run check --no-summary
       - name: Share the results
         uses: ./.github/actions/hammerkit-push
         with:
-          tasks: install check
+          tasks: install dashboard:install check
       # The published package is an allowlist (`files` in package.json): install
       # the packed tarball like a user would and run it, so a missing file fails
-      # here instead of after a release. --ignore-scripts: prepack would build dist
-      # and the dashboard again, which `hammerkit run check` already did (a cache
-      # hit restores dist), and its npm ci needs the network.
-      - name: Smoke test the packed package
+      # here instead of after a release. The pack task packs with --ignore-scripts
+      # (its dependencies built dist already); `store` puts its tarball back on the
+      # runner, with the path it has in the task (pack/hammerkit-*.tgz).
+      - name: Pack the package
+        run: hammerkit run pack --no-summary
+      - name: Get the packed tarball
         run: |
-          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
-          npm install -g "$RUNNER_TEMP"/hammerkit-*.tgz
+          hammerkit store "$RUNNER_TEMP/store" -f release=pack
+          find "$RUNNER_TEMP/store" -name '*.tgz' -exec tar -xzf {} \;
+      - name: Smoke test the packed package
+        run: npm install -g pack/hammerkit-*.tgz
           cd "$RUNNER_TEMP"
           printf 'tasks:\n  hello:\n    src: [in.txt]\n    cmds: [cat in.txt]\n' > .hammerkit.yaml
           echo hello > in.txt
