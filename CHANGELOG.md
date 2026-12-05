@@ -1,3 +1,10 @@
+## [2.1.1](https://github.com/no0dles/hammerkit/compare/v2.1.0...v2.1.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* the release tasks work in a clone, the checkout is read-only ([#203](https://github.com/no0dles/hammerkit/issues/203)) ([ce6e990](https://github.com/no0dles/hammerkit/commit/ce6e990d433d1ca534f0e6c7a5d76db2d0ea1664))
+
 # [2.1.0](https://github.com/no0dles/hammerkit/compare/v2.0.0...v2.1.0) (2026-11-29)
 
 
