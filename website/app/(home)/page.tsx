@@ -8,9 +8,8 @@ import { CiShowcase } from '@/components/home/ci-showcase';
 export default function HomePage() {
   return (
     <main className="flex flex-1 flex-col">
-      <section className="relative overflow-hidden">
-        <div className="pointer-events-none absolute inset-x-0 -top-40 mx-auto h-96 max-w-3xl rounded-full bg-emerald-500/25 blur-3xl" />
-        <div className="relative mx-auto flex max-w-3xl flex-col items-center px-6 pb-20 pt-24 text-center">
+      <section>
+        <div className="mx-auto flex max-w-3xl flex-col items-center px-6 pb-20 pt-24 text-center">
           <Link
             href="/docs/remote-compute/sandboxes"
             className="mb-4 inline-flex rounded-full border border-fd-border bg-fd-card px-3 py-1 text-xs font-medium text-fd-muted-foreground hover:text-fd-foreground"
@@ -20,9 +19,7 @@ export default function HomePage() {
           <h1 className="text-5xl font-extrabold tracking-tight sm:text-6xl">
             Wait less.
             <br />
-            <span className="bg-gradient-to-r from-emerald-500 to-teal-400 bg-clip-text text-transparent">
-              Build more.
-            </span>
+            <span className="text-fd-primary">Build more.</span>
           </h1>
           <p className="mt-6 max-w-xl text-lg text-fd-muted-foreground">
             Agentic development needs new tools to scale. hammerkit keeps your secrets safe and your agents in check,

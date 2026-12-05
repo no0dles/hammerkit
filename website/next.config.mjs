@@ -9,6 +9,8 @@ const withMDX = createMDX({ outDir: fileURLToPath(new URL('.source', import.meta
 const config = {
   output: 'export',
   reactStrictMode: true,
+  // dev only: the preview of a hammerkit server serves the dev server from its own host
+  allowedDevOrigins: ['*.run.home.bertschi.io'],
   images: { unoptimized: true },
 };
 
