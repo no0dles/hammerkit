@@ -14,11 +14,12 @@
 #
 # Rules: a task runs in an image (pinned by digest) unless it needs the host; it has
 # no mounts, except the shell of the agent; each install is one task per package; a
-# task lists only its own sources; outputs are not exported, so a workflow step that
-# needs a file of a task gets it with `hammerkit store`. Tasks that need the host:
-# test:docker:containers (the Docker daemon of the runner and its registry),
-# test:kubernetes (a kind cluster of the runner). Their node_modules come from a plain
-# `npm ci` of the workflow, on the runner.
+# task lists what its command reads, and not the sources of a task it depends on;
+# outputs are not exported. Tasks that run on the host: test and test:docker:unit (the
+# unit specs need ripgrep and git, which the node image lacks), test:docker:containers
+# (the Docker daemon of the runner and its registry) and test:kubernetes (a kind cluster
+# of the runner). Their node_modules come from a plain `npm ci` of the workflow, on the
+# runner, and their coverage is on the runner too.
 
 caches:
   ci:
@@ -42,9 +43,7 @@ services:
       - dashboard/tsconfig.json
       - dashboard/vite.config.ts
       - dashboard/eslint.config.js
-      - src/server
-      - src/remote/bundle.ts
-      - src/utils/units.ts
+      - src
     envs:
       HAMMERKIT_MOCK: '1'
     ports: [5173]
@@ -147,7 +146,7 @@ tasks:
     network: none
 
   test:sandbox:
-    description: the unit suite (no docker or kubernetes), args are vitest's, such as a spec file
+    description: the unit suite (no docker or kubernetes), args are vitest's, such as a spec file; the specs that search need rg, which this image lacks
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     deps: [install]
     src:
@@ -185,9 +184,9 @@ tasks:
     deps: [install]
     src:
       - src
-      - dashboard/src
-      - dashboard/*.ts
-      - dashboard/*.js
+      - scripts
+      - harness
+      - vitest.config.ts
       - .eslintrc
       - .eslintignore
     cmds:
@@ -208,20 +207,18 @@ tasks:
       - node_modules/.bin/tsc -b tsconfig.json
     network: none
 
-  # The dashboard the server serves (src/server/dashboard.ts). Its type check reads the
-  # types of src/server, and theirs, from the root node_modules, so the tasks that check
-  # or build it depend on both installs. Each task does one thing.
+  # The dashboard the server serves (src/server/dashboard.ts). Each task reads what its
+  # command reads: the server's sources are imported by the dashboard, so it lists src
+  # whole. Each task does one thing.
   dashboard:typecheck:
     description: type-check the dashboard
     publish: false
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     deps: [install, dashboard:install]
     src:
+      - src
       - dashboard/src
       - dashboard/tsconfig.json
-      - src/server
-      - src/remote/bundle.ts
-      - src/utils/units.ts
     cmds:
       - { cmd: node_modules/.bin/tsc --noEmit -p ., path: dashboard }
     network: none
@@ -233,6 +230,7 @@ tasks:
     deps: [install, dashboard:install]
     src:
       - dashboard/src
+      - dashboard/vite.config.ts
       - dashboard/eslint.config.js
     cmds:
       - { cmd: node_modules/.bin/eslint --max-warnings 0 ., path: dashboard }
@@ -244,13 +242,12 @@ tasks:
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     deps: [install, dashboard:install]
     src:
+      - src
       - dashboard/src
       - dashboard/public
       - dashboard/index.html
       - dashboard/vite.config.ts
-      - src/server
-      - src/remote/bundle.ts
-      - src/utils/units.ts
+      - dashboard/tsconfig.json
     generates:
       - dist/dashboard
     cmds:
@@ -281,18 +278,20 @@ tasks:
       - npm pack --ignore-scripts --pack-destination pack
     network: none
 
+  # the unit suite on the host: its specs need ripgrep and git, which the node image lacks
   test:
-    description: unit tests, no docker or kubernetes needed
+    description: unit tests, no docker or kubernetes needed (on the host, with ripgrep and git)
     publish: false
-    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
-    deps: [install]
     src:
       - src
       - catalog
       - examples
+      - scripts
       - tsconfig.json
       - vitest.config.ts
       - .hammerkit.yaml
+      - package.json
+      - README.md
     envs:
       # the flags the specs and vitest read; part of the cache key, so a run
       # with other flags never reuses this result
@@ -303,7 +302,6 @@ tasks:
       APPDATA: ${APPDATA:-}
     cmds:
       - node_modules/.bin/vitest run
-    network: none
 
   test:integration:
     description: the whole suite, including docker and kubernetes specs
@@ -320,24 +318,22 @@ tasks:
     publish: false
     deps: [test:docker:unit, test:docker:containers]
 
-  # The unit specs touch no daemon, so they run in an image, side by side with the others.
+  # The unit specs of the docker suite, on the host: they need ripgrep and git (see test)
   test:docker:unit:
-    description: the unit specs, with a coverage report of their own
+    description: the unit specs, with a coverage report of their own (on the host, with ripgrep and git)
     publish: false
-    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
-    deps: [install]
     src:
       - src
       - catalog
       - examples
+      - scripts
       - tsconfig.json
       - vitest.config.ts
       - .hammerkit.yaml
+      - package.json
+      - README.md
     generates:
-      # CI gets the report with `hammerkit store`, see the workflow
       - coverage/docker-unit
-    labels:
-      report: unit
     envs:
       CI: ${CI:-}
       GITHUB_ACTIONS: ${GITHUB_ACTIONS:-}
@@ -347,9 +343,9 @@ tasks:
     cmds:
       - >-
         node_modules/.bin/vitest run --maxWorkers=2 --minWorkers=1
-        --coverage.reportsDirectory=coverage/docker-unit --coverage.reporter=lcovonly --coverage.clean=false
-    network: none
+        --coverage.reportsDirectory=coverage/docker-unit --coverage.reporter=lcovonly
 
+  # The specs that use Docker run one file at a time, since they share one daemon.
   # Needs the Docker daemon of the runner and its registry, so it runs on the host, with
   # the node_modules of a plain `npm ci` in the workflow (not an install task).
   test:docker:containers:
@@ -362,6 +358,8 @@ tasks:
       - scripts
       - tsconfig.json
       - vitest.config.ts
+      - package.json
+      - README.md
     generates:
       - coverage/docker
     envs:
@@ -399,6 +397,8 @@ tasks:
       - scripts
       - tsconfig.json
       - vitest.config.ts
+      - package.json
+      - README.md
       # the image of the pod of a sandbox's files is built from it
       - Dockerfile
     generates:
