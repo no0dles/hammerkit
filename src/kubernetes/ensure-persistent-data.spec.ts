@@ -531,6 +531,66 @@ describe('the pod that reads the outputs of a task', () => {
     expect(pod.spec.volumes.map((volume: any) => volume.name)).toEqual(['hammerkit-job', 'hammerkit-transfer-tools'])
   })
 
+  it('takes the nodes of its pool and the priority class of its run, and none without a class', async () => {
+    const podOf = async (priorityClass?: string) => {
+      const created: any[] = []
+      const task = {
+        id: () => 'job',
+        name: 'job',
+        data: { type: 'container-task' },
+        status: { write: () => undefined },
+      } as any
+      const instance = {
+        objectApi: {
+          read: async () => Promise.reject(Object.assign(new Error('not found'), { code: 404 })),
+          create: async (spec: any) => {
+            created.push(spec)
+            return spec.kind === 'Pod' ? { ...spec, status: { phase: 'Running' } } : spec
+          },
+        },
+        coreApi: {
+          deleteNamespacedPod: async () => ({}),
+          readNamespacedPod: async () => Promise.reject(Object.assign(new Error('not found'), { code: 404 })),
+        },
+      } as any
+      const server = {
+        run: 'run_1',
+        pools: [{ name: 'default', platform: { os: 'linux', arch: 'amd64' }, nodeSelector: {}, tolerations: [] }],
+        ...(priorityClass ? { priorityClass } : {}),
+      }
+      const env = {
+        type: 'kubernetes',
+        namespace: 'hk-run',
+        httpRoutes: [],
+        server,
+      } as unknown as WorkKubernetesEnvironment
+      const persistence = {
+        volumes: [{ name: 'hammerkit-job', persistentVolumeClaim: { claimName: 'hammerkit-job' } }],
+        sizes: { 'hammerkit-job': null },
+        kept: [],
+        workspace: [],
+        mounts: [
+          {
+            mount: { name: 'hammerkit-job', mountPath: '/repo/pkg', subPath: 'pkg', readOnly: true },
+            cwd: '/repo/pkg',
+            uploadPath: '/dev/hammerkit/job',
+          },
+        ],
+        sources: [],
+        initCommands: [],
+        files: [],
+      } as any
+      await getPodForPersistence(instance, env, task, persistence, 'read', undefined, async () => undefined)
+      return created.find((spec) => spec.kind === 'Pod').spec
+    }
+    expect(await podOf('hk-high')).toMatchObject({
+      automountServiceAccountToken: false,
+      nodeSelector: { 'kubernetes.io/os': 'linux', 'kubernetes.io/arch': 'amd64' },
+      priorityClassName: 'hk-high',
+    })
+    expect(await podOf()).not.toHaveProperty('priorityClassName')
+  })
+
   // an output may be anywhere, /bin included: what the pod runs comes from the folder of its tools
   it('runs the pinned busybox from a folder no output is mounted at, on its tools only', async () => {
     const created: any[] = []

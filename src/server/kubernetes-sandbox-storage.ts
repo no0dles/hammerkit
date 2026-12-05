@@ -944,67 +944,9 @@ export class KubernetesSandboxStorage implements SandboxStorage {
     if (existing) {
       await this.deletePod(namespace, names.pod)
     }
-    // where the pods of runs go: the first pool, which container tasks run on, so that a
-    // claim a zonal class provisions for this pod is where the tasks can mount it
-    const pool = this.backend.pools[0]
-    const resources = this.backend.sandboxes.resources
     // the class of the caller's entitlements, which the sandbox is theirs by
     const priorityClass = sandboxPriorityClass(this.backend.priorityClasses, this.entitlements, key.owner)
-    const pod: V1Pod & KubernetesObjectHeader = {
-      apiVersion: 'v1',
-      kind: 'Pod',
-      metadata: {
-        name: names.pod,
-        namespace,
-        // the NetworkPolicy of the caller's namespace for pods with an open network leaves
-        // it out: its own policy, no network at all, is all it gets
-        labels: { ...MANAGED, [SANDBOX_LABEL]: names.label, [FILES_LABEL]: 'true', [NETWORK_LABEL]: 'limited' },
-        annotations: { 'hammerkit.dev/version': getVersion() },
-      },
-      spec: {
-        automountServiceAccountToken: false,
-        enableServiceLinks: false,
-        restartPolicy: 'Never',
-        activeDeadlineSeconds: POD_DEADLINE_SECONDS,
-        terminationGracePeriodSeconds: 0,
-        nodeSelector: {
-          'kubernetes.io/os': pool.platform.os,
-          'kubernetes.io/arch': pool.platform.arch,
-          ...pool.nodeSelector,
-        },
-        ...(pool.tolerations.length > 0 ? { tolerations: pool.tolerations } : {}),
-        ...(priorityClass ? { priorityClassName: priorityClass } : {}),
-        affinity: getSandboxAffinity(names.label),
-        securityContext: { seccompProfile: { type: 'RuntimeDefault' } },
-        containers: [
-          {
-            name: 'files',
-            image: this.backend.sandboxes.image,
-            command: ['sleep', String(POD_DEADLINE_SECONDS)],
-            workingDir: CLAIM_PATH,
-            env: [{ name: 'HOME', value: '/tmp' }],
-            ...(resources.requests || resources.limits ? { resources } : {}),
-            // root, as tasks may run as root and write files only root may change, but
-            // with no more than the capabilities to own and change any file of the claims
-            securityContext: {
-              allowPrivilegeEscalation: false,
-              readOnlyRootFilesystem: true,
-              capabilities: { drop: ['ALL'], add: ['CHOWN', 'DAC_OVERRIDE', 'FOWNER'] },
-            },
-            volumeMounts: [
-              { name: 'git', mountPath: CLAIM_PATH },
-              { name: 'files', mountPath: `${CLAIM_PATH}/${key.id}/files`, subPath: FILES_DIRECTORY },
-              { name: 'tmp', mountPath: '/tmp' },
-            ],
-          },
-        ],
-        volumes: [
-          { name: 'git', persistentVolumeClaim: { claimName: names.git } },
-          { name: 'files', persistentVolumeClaim: { claimName: names.claim } },
-          { name: 'tmp', emptyDir: {} },
-        ],
-      },
-    }
+    const pod = getFilesPod(this.backend, key, namespace, priorityClass)
     await this.instance.objectApi.create(pod)
     const deadline = Date.now() + POD_START_MS
     for (;;) {
@@ -1426,3 +1368,74 @@ class KubernetesSandboxFiles implements SandboxFiles {
 }
 
 type DistributiveOmit<T, K extends keyof any> = T extends any ? Omit<T, K> : never
+
+// The pod of a sandbox's files: the files of the sandbox and its git data, in claims, on the nodes
+// of the first pool, with the priority class its owner's entitlements give (see sandboxPriorityClass).
+export function getFilesPod(
+  backend: KubernetesBackend,
+  key: SandboxKey,
+  namespace: string,
+  priorityClass: string | undefined
+): V1Pod & KubernetesObjectHeader {
+  const names = getSandboxNames(key.id)
+  // where the pods of runs go: the first pool, which container tasks run on, so that a
+  // claim a zonal class provisions for this pod is where the tasks can mount it
+  const pool = backend.pools[0]
+  const resources = backend.sandboxes.resources
+  const pod: V1Pod & KubernetesObjectHeader = {
+    apiVersion: 'v1',
+    kind: 'Pod',
+    metadata: {
+      name: names.pod,
+      namespace,
+      // the NetworkPolicy of the caller's namespace for pods with an open network leaves
+      // it out: its own policy, no network at all, is all it gets
+      labels: { ...MANAGED, [SANDBOX_LABEL]: names.label, [FILES_LABEL]: 'true', [NETWORK_LABEL]: 'limited' },
+      annotations: { 'hammerkit.dev/version': getVersion() },
+    },
+    spec: {
+      automountServiceAccountToken: false,
+      enableServiceLinks: false,
+      restartPolicy: 'Never',
+      activeDeadlineSeconds: POD_DEADLINE_SECONDS,
+      terminationGracePeriodSeconds: 0,
+      nodeSelector: {
+        'kubernetes.io/os': pool.platform.os,
+        'kubernetes.io/arch': pool.platform.arch,
+        ...pool.nodeSelector,
+      },
+      ...(pool.tolerations.length > 0 ? { tolerations: pool.tolerations } : {}),
+      ...(priorityClass ? { priorityClassName: priorityClass } : {}),
+      affinity: getSandboxAffinity(names.label),
+      securityContext: { seccompProfile: { type: 'RuntimeDefault' } },
+      containers: [
+        {
+          name: 'files',
+          image: backend.sandboxes.image,
+          command: ['sleep', String(POD_DEADLINE_SECONDS)],
+          workingDir: CLAIM_PATH,
+          env: [{ name: 'HOME', value: '/tmp' }],
+          ...(resources.requests || resources.limits ? { resources } : {}),
+          // root, as tasks may run as root and write files only root may change, but
+          // with no more than the capabilities to own and change any file of the claims
+          securityContext: {
+            allowPrivilegeEscalation: false,
+            readOnlyRootFilesystem: true,
+            capabilities: { drop: ['ALL'], add: ['CHOWN', 'DAC_OVERRIDE', 'FOWNER'] },
+          },
+          volumeMounts: [
+            { name: 'git', mountPath: CLAIM_PATH },
+            { name: 'files', mountPath: `${CLAIM_PATH}/${key.id}/files`, subPath: FILES_DIRECTORY },
+            { name: 'tmp', mountPath: '/tmp' },
+          ],
+        },
+      ],
+      volumes: [
+        { name: 'git', persistentVolumeClaim: { claimName: names.git } },
+        { name: 'files', persistentVolumeClaim: { claimName: names.claim } },
+        { name: 'tmp', emptyDir: {} },
+      ],
+    },
+  }
+  return pod
+}

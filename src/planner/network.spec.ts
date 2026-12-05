@@ -897,6 +897,41 @@ describe('network', () => {
       return { instance, objects, made, files, of }
     }
 
+    it('gives the egress proxy of a run the priority class of the run, and none without one', async () => {
+      await withCli(
+        'network-k8s-proxy-priority',
+        { tasks: { install: { image: 'node:22', cmds: ['true'], network: { allow: ['a.com'] } } } },
+        async (cli) => {
+          const pool = { name: 'build', platform: { os: 'linux', arch: 'amd64' }, nodeSelector: {}, tolerations: [] }
+          const sandbox = { label: 'sbx', pod: { name: 'files', uid: 'pod-1' } }
+          const install = cli.task('install') as WorkItem<ContainerWorkTask>
+          // the proxy of the run, as a server makes it, with the class the run has
+          const proxyOf = async (priorityClass?: string) => {
+            const cluster = memoryCluster()
+            const server = {
+              run: 'run_1',
+              namespace: 'hammerkit',
+              pools: [pool],
+              providers: {},
+              accounts: {},
+              ...(priorityClass ? { priorityClass } : {}),
+            }
+            const network = await ensureKubernetesItemNetwork(
+              cluster.instance,
+              { ...env, networkPolicyEnforced: true, server } as WorkKubernetesEnvironment,
+              install,
+              { followLog: false, run: getRunLabelValue('run_1'), sandbox }
+            )
+            network.close()
+            const [deployment] = cluster.of('Deployment')
+            return deployment.spec.template.spec
+          }
+          expect(await proxyOf('hk-high')).toMatchObject({ priorityClassName: 'hk-high' })
+          expect(await proxyOf()).not.toHaveProperty('priorityClassName')
+        }
+      )
+    })
+
     it('keeps the proxy of a task on a sandbox for its next runs, as long as the pod of its files', async () => {
       await withCli(
         'network-k8s-sandbox-proxy',
