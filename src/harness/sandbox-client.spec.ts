@@ -422,6 +422,7 @@ describe('reconnecting to a server that restarts', () => {
         await expect(getRun(quick(url, { signal: stopped.signal }), 'run_1')).rejects.toThrow(
           `stopped while asking ${url}`
         )
+        // the stop at 100 ms ends the call; the bound only shows it did not wait for the whole window, loose enough for a slow runner
         expect(Date.now() - started).toBeLessThan(QUICK.windowMs)
       }
     )
