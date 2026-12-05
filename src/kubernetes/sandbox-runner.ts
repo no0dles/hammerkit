@@ -11,6 +11,7 @@ import { getErrorMessage } from '../log'
 import { sleep } from '../utils/sleep'
 import { getVersion } from '../version'
 import { KubernetesObjectHeader, statusCodeOf } from './apply'
+import { describeLastExit } from './cluster-state'
 import { getKubernetesResources } from './container-resources'
 import { getContainerSecurity, getPodPlacement } from './job-placement'
 import { KubernetesInstance } from './kubernetes-instance'
@@ -1153,15 +1154,16 @@ async function execInRunner(
         return await stopped()
       }
       const now = parseCommandState(status.out)
-      if (!now) {
+      if (!now || now.type === 'none') {
+        // what the status said: the exec's error, or that the runner went
+        const said = now ? 'its runner went' : status.message ?? followed.message ?? 'the connection closed'
         throw new Error(
-          `the command in the runner of the sandbox ended without an exit code: ${
-            status.message ?? followed.message ?? 'the connection closed'
-          }`
+          `the command in the runner of the sandbox ended without an exit code: ${said}; ${await describeRunner(
+            instance,
+            namespace,
+            pod
+          )}`
         )
-      }
-      if (now.type === 'none') {
-        throw new Error('the command in the runner of the sandbox ended without an exit code: its runner went')
       }
       if (followed.exitCode === 0) {
         if (now.type === 'cancelled') {
@@ -1188,6 +1190,39 @@ async function execInRunner(
   } finally {
     abort.removeEventListener('abort', aborted)
   }
+}
+
+// What the cluster says of the runner's pod and container, for a command whose exit code can not
+// be had: the pod is gone, or its container ended (how, as describeLastExit says) or waits
+async function describeRunner(instance: KubernetesInstance, namespace: string, pod: string): Promise<string> {
+  let runner: V1Pod
+  try {
+    runner = await instance.coreApi.readNamespacedPod({ name: pod, namespace })
+  } catch (e) {
+    if (statusCodeOf(e) === 404) {
+      return 'its pod is gone'
+    }
+    // the detail of an API error can name the service account of the server: it goes to the
+    // server's own log, not to the run
+    process.stderr.write(`hammerkit: reading the runner ${pod} failed: ${getErrorMessage(e)}\n`)
+    return 'its pod could not be read'
+  }
+  if (runner.metadata?.deletionTimestamp) {
+    return 'its pod is being deleted'
+  }
+  const container = runner.status?.containerStatuses?.find((status) => status.name === RUNNER_CONTAINER)
+  if (!container) {
+    return `its pod is ${runner.status?.phase ?? 'unknown'} and has no status of its runner container`
+  }
+  if (container.state?.waiting) {
+    return `the runner's container waits: ${container.state.waiting.reason ?? 'for no reason it names'}`
+  }
+  if (container.state?.terminated || container.lastState?.terminated) {
+    return `the runner's container ended: ${describeLastExit(container, runner)}`
+  }
+  return `the runner's container is ${container.state?.running ? 'running' : 'not running'}, its pod is ${
+    runner.status?.phase ?? 'unknown'
+  }`
 }
 
 // Runs `fn` again while it answers no exit code (its connection broke), RECONNECTS times at most

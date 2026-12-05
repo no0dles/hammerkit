@@ -306,7 +306,8 @@ run made since the read is not overwritten unseen.
 
 `POST /v1/sandboxes/<id>/search` runs [ripgrep](https://github.com/BurntSushi/ripgrep) on the
 files, with `.gitignore` honoured and hidden files searched. The server needs `rg` on its
-`PATH`; without it, search is `501`.
+`PATH`, or the binary `HAMMERKIT_RG_PATH` names in its environment; without either, search is
+`501`.
 
 ```json
 { "pattern": "createUser\\(", "glob": "*.ts", "output_mode": "content", "C": 2 }
