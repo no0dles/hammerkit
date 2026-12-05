@@ -560,6 +560,13 @@ in the provider's image, which runs the provider's command with the provider's a
 `env` and writes the value into a volume in memory. The task's container mounts only that
 volume: a `path:` secret is the file, an `env:` secret is set before the command runs.
 
+The entries an account may be read as ([`secrets`](/docs/remote-compute/accounts#limiting-the-entries))
+hold here too, for the same reason: the server builds an init container only for an entry the run was
+admitted for, and refuses the others before any credential is copied. The task's pod has no token of the
+namespace (`automountServiceAccountToken: false`), so its command can not reach the credentials Secret,
+and only the init containers mount the account's volume. `runRole` binds the server's own ServiceAccount
+only, so nothing else in a caller's namespace reads them either.
+
 The credential of an account is set under `accounts.<name>.kubernetes` and is put at
 `/var/run/hammerkit/account/` in the init containers of that account only:
 

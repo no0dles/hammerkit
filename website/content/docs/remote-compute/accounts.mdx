@@ -29,6 +29,7 @@ accounts:
 | --- | --- |
 | `description` | Shown to callers in `GET /v1/accounts` and `remote accounts`, up to 200 characters. |
 | `providers` | Per secret provider, the `env` its command runs with when it reads a secret as this account. The provider has to be declared under `secretProviders`. |
+| `secrets` | The entries (`<provider>:<pattern>`, such as `op:op://payments/stripe-*`) the account may be read as. Left out, every entry of its `providers`. See [Limiting the entries](#limiting-the-entries). |
 | `kubernetes` | On a [Kubernetes backend](/docs/remote-compute/backend#secrets-in-the-job), the credential the Job of a task gets to read the account's secrets: a token of a ServiceAccount, the files of a Secret, or both. |
 | `source` | Where the code of a run using the account may come from, see [Restricting the code](#restricting-the-code). |
 | `refs` | The branches or tags such a run may start from. |
@@ -131,6 +132,46 @@ accounts:
     refs: [main, 'v*']
     commitOn: [main]
 ```
+
+## Limiting the entries
+
+`secrets` lists the entries of secrets an account may be read as. An entry is the `from:` of a
+secret, `<provider>:<ref>`. A pattern is written the same way, and its provider has to be one of the
+account's `providers`:
+
+```yaml
+accounts:
+  payments:
+    providers:
+      op: { env: { OP_SERVICE_ACCOUNT_TOKEN: ${PAYMENTS_OP_TOKEN} } }
+    secrets:
+      - op:op://payments/stripe-*
+      - op:op://payments/shared/**
+```
+
+A pattern matches a ref as `refs` of an account do: `*` takes one level, and a last `**` takes every
+level below. Matching is case-sensitive. The list is a ceiling for every caller of the account. An
+[entitlement](/docs/remote-compute/entitlements) can narrow it further for its callers, and the entries
+they may read are the ones both lists allow.
+
+The list is checked in three places:
+
+- **Publish.** A build file that reads an entry outside the list is refused, and so is a proposal
+  of one. The caller is not known then, so only this list counts.
+- **Submit, approval and wake.** A run that reads an entry its caller may not read as the account is
+  refused with `403`, naming the entry and the account. A run waiting for an approval is checked again
+  when it is approved, and a sleeping service when it wakes: one that no longer fits fails or does not
+  wake. The server reads the list at a restart for this account's own list, and at a reload for an
+  entitlement's.
+- **Read time.** The server reads a secret only when its entry was admitted for the run, and a Kubernetes
+  Job builds its init container only for one. Nothing else is read, and no credential is copied.
+
+A reference with an empty level (`op://payments//stripe`), a `.` or `..` level, or one that starts with
+`-` is refused for an account with a list, whatever the patterns say. Such a reference could leave the
+entries of the account when a command puts it in a path.
+
+Callers see their list in `GET /v1/accounts` and `GET /v1/me` as `secrets`, only when it limits them, and
+`remote accounts` prints it as `entries:`.
 
 ## Secrets on a server
 

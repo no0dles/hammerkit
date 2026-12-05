@@ -62,6 +62,31 @@ When several entitlements give a level for the same account, `use` wins. The acc
 reads the repositories of [`sources`](/docs/remote-compute/sources) is the server's own: no
 entitlement may name it.
 
+### Entries of an account
+
+An account may list the entries of its secrets it is read as (see [Limiting the entries](/docs/remote-compute/accounts#limiting-the-entries)).
+An entitlement can narrow that for its callers with the object form of the level and `secrets`, the
+patterns of the same syntax:
+
+```yaml
+entitlements:
+  - subject: { iss: https://login.example.com, sub: 4f1c2b }
+    accounts:
+      op-payments-prod: { level: use, secrets: ['op:op://payments/stripe-*'] }
+  - group: { iss: https://login.example.com, name: payments }
+    accounts:
+      op-payments-prod: { level: request, secrets: ['op:op://payments/cards-*'] }
+  - group: { iss: https://login.example.com, name: ops }
+    accounts:
+      op-payments-dev: use
+```
+
+The short form (`op-payments-dev: use`) stays valid and names no list. The entries a caller may read an
+account as are the union of the `secrets` of their matching entitlements that name it, and every entry
+when one of them names none. The account's own list applies on top: an entry has to pass both. A
+caller who matches the first two entitlements above may read `op://payments/stripe-*` and
+`op://payments/cards-*` as `op-payments-prod`, and no other entry.
+
 ## Build file levels
 
 `builds` is what the caller may do with [build files](/docs/remote-compute/build-files), one
@@ -97,7 +122,7 @@ server, they are not even shown which build files exist.
   "sub": "4f1c2b",
   "accounts": [
     { "name": "op-payments-dev", "level": "use" },
-    { "name": "op-payments-prod", "level": "request" }
+    { "name": "op-payments-prod", "level": "request", "secrets": ["op:op://payments/cards-*"] }
   ],
   "repos": ["github.com/corp/payments"],
   "builds": "run",
@@ -116,10 +141,13 @@ and `ref` when the config does not say):
 {
   "accounts": [
     { "name": "op-payments-dev", "description": "dev cluster", "level": "use", "sources": ["upload", "ref"] },
-    { "name": "op-payments-prod", "level": "request", "sources": ["ref"] }
+    { "name": "op-payments-prod", "level": "request", "sources": ["ref"], "secrets": ["op:op://payments/cards-*"] }
   ]
 }
 ```
+
+`secrets` is there only when a list limits the entries the caller may read the account as, the caller's
+own or the account's. Without it every entry is allowed. `remote accounts` prints it as `entries:`.
 
 ## Approvals
 
@@ -191,6 +219,14 @@ What a caller may not approve does not exist for them (`404`), and a run that is
 longer waiting is `409`. Each call is logged with who decided and the result, and the
 decision is an event of the run, so the one who asked sees who approved it.
 `hammerkit remote accounts` shows the caller's levels. The command line has [`remote approvals`, `approve` and `reject`](/docs/cli/remote#approving-runs).
+
+### Approvals and entries
+
+An approver covers an account only when their own entries of it hold every entry the run reads as that
+account. A request nobody covers is refused with `409` when it is submitted. A run that waits for an
+approval is checked again against its submitter's lists when it is approved, and fails when it no
+longer fits. A sleeping service is checked the same way when it wakes, and does not wake when it no
+longer fits.
 
 ## Changing entitlements
 
