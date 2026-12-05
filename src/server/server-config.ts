@@ -143,6 +143,8 @@ export const accountSchema = z
       .refine((value) => value.serviceAccount || value.secret, 'name a serviceAccount, a secret or both')
       .refine((value) => !value.audience || value.serviceAccount, 'audience is the one of the serviceAccount token')
       .optional(),
+    // the PriorityClass of the runs that use this account, one of the backend's `priorityClasses`
+    priorityClass: kubernetesNameSchema.optional(),
   })
   .strict()
   .superRefine((account, ctx) => {
@@ -377,6 +379,10 @@ const kubernetesBackendSchema = z
     // `runtimeClass` is a RuntimeClass of a sandbox, such as gvisor; the pods of tasks that
     // add capabilities run in it
     capabilities: z.object({ allow: capabilitiesAllowSchema, runtimeClass: kubernetesNameSchema }).strict().optional(),
+    // the PriorityClasses of the cluster, highest first, which the operator creates (hammerkit
+    // reads none of them). An entitlement or an account names one: the pods of the runs and
+    // sandboxes it covers take the highest of theirs, so they preempt lower ones under load
+    priorityClasses: z.array(kubernetesNameSchema).min(1).optional(),
   })
   .strict()
 
@@ -470,6 +476,9 @@ export const entitlementSchema = z
     // `remote status`, `remote runs --all` and the dashboard: for operators, it stops,
     // extends and approves nothing
     observe: z.literal(true).optional(),
+    // the PriorityClass of the runs and sandboxes this entitlement covers, one of the
+    // backend's `priorityClasses`; the highest of an entitlement and an account wins
+    priorityClass: kubernetesNameSchema.optional(),
   })
   .strict()
   .superRefine((entitlement, ctx) => {
@@ -989,7 +998,31 @@ export const serverConfigSchema = z
       }
     })
     const backend = config.backend
+    // a priority class is one of the cluster's, which only a kubernetes backend has
+    const classes = backend.type === 'kubernetes' ? backend.priorityClasses ?? [] : []
+    const checkClass = (priorityClass: string | undefined, path: (string | number)[]) => {
+      if (priorityClass === undefined) {
+        return
+      }
+      if (backend.type !== 'kubernetes') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path,
+          message: 'priority classes are for backend.type: kubernetes',
+        })
+      } else if (!classes.includes(priorityClass)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path,
+          message: `the priority class ${priorityClass} is not in backend.priorityClasses`,
+        })
+      }
+    }
+    config.entitlements.forEach((entitlement, index) =>
+      checkClass(entitlement.priorityClass, ['entitlements', index, 'priorityClass'])
+    )
     for (const [name, account] of Object.entries(config.accounts)) {
+      checkClass(account.priorityClass, ['accounts', name, 'priorityClass'])
       if (account.kubernetes && backend.type !== 'kubernetes') {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -999,6 +1032,15 @@ export const serverConfigSchema = z
       }
     }
     if (backend.type === 'kubernetes') {
+      classes.forEach((name, index) => {
+        if (classes.indexOf(name) !== index) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['backend', 'priorityClasses', index],
+            message: `the priority class ${name} is listed twice`,
+          })
+        }
+      })
       const pools = new Set<string>()
       backend.pools.forEach((pool, index) => {
         if (pools.has(pool.name)) {

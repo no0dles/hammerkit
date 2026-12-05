@@ -90,6 +90,15 @@ describe('job placement', () => {
     })
   })
 
+  it('gives the pods of a run its priority class, and none when it has none', () => {
+    expect(getPodPlacement({ ...server, priorityClass: 'hk-high' }, undefined)).toEqual({
+      nodeSelector: { 'kubernetes.io/os': 'linux', 'kubernetes.io/arch': 'amd64' },
+      tolerations: [],
+      priorityClassName: 'hk-high',
+    })
+    expect(getPodPlacement(server, undefined)).not.toHaveProperty('priorityClassName')
+  })
+
   it('labels what a run makes on a server only', () => {
     expect(getRunLabels({ server })).toEqual({ 'hammerkit.dev/run': getRunLabelValue('run_1') })
     expect(getRunLabels({})).toEqual({})

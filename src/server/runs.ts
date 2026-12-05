@@ -193,6 +193,9 @@ export interface Run extends RunSpec {
   // how often a restart of the server resumed it since it last got anywhere (a task that ended,
   // its services up): one that takes the server down with it is not resumed for ever
   resumes?: number
+  // the PriorityClass its pods take (see RunRegistryOptions.priorityClassOf): undefined until it
+  // starts, null when none applies
+  priorityClass?: string | null
   // a server that was killed wrote the run down for the last time at this event: what the run
   // said after it went with that server, and the events from the next one on were said again
   // since (LogPage.lost)
@@ -456,6 +459,12 @@ export interface RunRegistryOptions {
   // keeps the runs over a restart: the runs in flight when the server stops resume when it
   // starts again
   store?: RunStore
+  // the priority class a run's pods take, decided once when the run first starts (after its
+  // approval, if any) and kept on the run: a resumed or woken run keeps the class it started with
+  priorityClassOf?: (run: Run) => string | undefined
+  // whether a class a run stored is still one of the backend's: one the operator removed is
+  // dropped from the run, so its pods take none
+  priorityClassListed?: (priorityClass: string) => boolean
   // how often the record of a run that executes is written while it says something (ms): a
   // server that is killed loses no more of its log
   persistEvery?: number
@@ -1835,6 +1844,20 @@ export class RunRegistry {
     const resumed = !!entry.resumed
     const continues = resumed && !!entry.run.startedAt && !entry.run.upAt
     entry.resumed = false
+    // the class its pods take: decided once, when a run without a class field first starts (or a
+    // record written before classes resumes), and kept after that. null means no class applies and
+    // stays null. A stored class the operator removed from the list becomes null and stays null.
+    if (entry.run.priorityClass === undefined) {
+      if (this.options.priorityClassOf) {
+        entry.run.priorityClass = this.options.priorityClassOf(entry.run) ?? null
+      }
+    } else if (
+      typeof entry.run.priorityClass === 'string' &&
+      this.options.priorityClassListed &&
+      !this.options.priorityClassListed(entry.run.priorityClass)
+    ) {
+      entry.run.priorityClass = null
+    }
     entry.run.state = 'running'
     if (!continues) {
       entry.run.startedAt = this.timestamp()

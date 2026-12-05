@@ -141,6 +141,7 @@ export async function ensureKubernetesDeploymentExists(
                 automountServiceAccountToken: false,
                 nodeSelector: placement.nodeSelector,
                 tolerations: placement.tolerations,
+                ...(placement.priorityClassName ? { priorityClassName: placement.priorityClassName } : {}),
               }
             : {}),
           containers: [

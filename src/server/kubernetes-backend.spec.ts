@@ -797,6 +797,21 @@ describe('kubernetes backend', () => {
       expect(prepared.kubernetes.server.openGate).toEqual({ host: '169.254.169.254', port: 80 })
     })
 
+    it('gives the pods of a run the priority class the run has, none when it has none', async () => {
+      const { instance } = cluster(null)
+      const placement = executor({ priorityClasses: ['hk-high', 'hk-low'] }, instance)
+      const classed = await placement.prepare(
+        { id: 'run_AAAAAAAAAAAAAAA-', owner, source, priorityClass: 'hk-high' } as Run,
+        context
+      )
+      expect(classed.kubernetes.server.priorityClass).toBe('hk-high')
+      const plain = await placement.prepare(
+        { id: 'run_BBBBBBBBBBBBBBB-', owner, source, priorityClass: null } as Run,
+        context
+      )
+      expect(plain.kubernetes.server).not.toHaveProperty('priorityClass')
+    })
+
     it('is set up again only after a while, or when it was made anew', async () => {
       let uid = 'ns-1'
       const { calls, instance } = cluster({ 'hammerkit.dev/managed': 'true' })
