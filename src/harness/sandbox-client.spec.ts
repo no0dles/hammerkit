@@ -1152,7 +1152,7 @@ describe('sandbox client', () => {
     })
   })
 
-  it('sends the hash of each file a patch changes, and applies it after a fresh read', async () => {
+  it('sends the hash of each file a patch reads, and applies it after a fresh read', async () => {
     await withSandboxServer('harness-client-if-match-patch-fresh', async ({ connection, client }) => {
       const other = new SandboxClient(connection, client.sandbox, client.build)
       const patch = '*** Begin Patch\n*** Update File: input.txt\n@@\n-theirs\n+patched\n*** End Patch\n'
