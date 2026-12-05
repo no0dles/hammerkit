@@ -207,7 +207,12 @@ entitlements:
 
 A run takes the highest class of the entitlements that match its owner and of the accounts it uses,
 and its pods take it. The highest is the first of the list, so the order of `priorityClasses`
-decides it. The files pod of a sandbox takes the highest class of the entitlements that name its
+decides it.
+
+Every entitlement that matches the caller gives its class, even one whose `repos`, `sandboxes` or
+`accounts` do not cover the run. An entitlement with a higher class therefore raises the class of
+any run its owner starts, not only the runs it grants. Give a class only to entitlements whose
+owner may run at that class anywhere on the server. The files pod of a sandbox takes the highest class of the entitlements that name its
 owner as a `subject`. See [priority classes](/docs/remote-compute/backend#priority-classes).
 
 ## Changing entitlements

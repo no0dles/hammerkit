@@ -1516,6 +1516,9 @@ export async function startServer(
     limits: config.runs.limits,
     maxDuration: parseDuration(config.runs.maxDuration),
     maxLogBytes: config.runs.maxLogBytes,
+    // a class a run stored is kept while the backend still lists it
+    priorityClassListed: (name) =>
+      config.backend.type === 'kubernetes' && (config.backend.priorityClasses ?? []).includes(name),
     // the pods of a run take the highest class of its owner's entitlements and of its accounts
     priorityClassOf: (run) =>
       runPriorityClass(

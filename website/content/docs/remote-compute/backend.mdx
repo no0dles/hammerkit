@@ -545,8 +545,10 @@ removes them as they expire. Services keep no claim; theirs go with the run.
 
 ### Priority classes
 
-`backend.priorityClasses` lists the PriorityClasses of the cluster, highest first. The operator
-creates them; hammerkit never creates or reads them, so the server needs no right to read
+`backend.priorityClasses` lists the PriorityClasses of the cluster, highest first. List only the
+PriorityClasses the operator created for hammerkit. Do not list `system-cluster-critical` or
+`system-node-critical`, which the cluster has for its own pods. The operator creates the listed
+classes; hammerkit never creates or reads them, so the server needs no right to read
 PriorityClasses. An [entitlement](/docs/remote-compute/entitlements) or an
 [account](/docs/remote-compute/accounts) names one with `priorityClass`:
 
@@ -566,7 +568,10 @@ entitlements:
 - The highest class wins: a run takes the highest (by the order of the list) of the classes of the
   caller's entitlements and of the accounts it uses. Here alice's run on `prod` takes `hk-deploy`.
 - A run takes its class when it first starts, after its approval if it needs one. A run that
-  resumes after a restart, or whose services wake, keeps that class.
+  resumes after a restart, or whose services wake, keeps that class while the list still has it.
+  If the operator removed the class from `priorityClasses`, the run takes none, so its pods are not
+  left waiting for a class that is gone.
+- A run started before the server had classes gets its class when it next starts or resumes.
 - Every pod of the run takes the class: the Jobs of tasks, the Deployments of services, the pods
   that copy files into claims, and the egress proxies. The pods of a sandbox take the highest class
   of the entitlements of its owner. A run on a sandbox, its runner pod included, takes the run's

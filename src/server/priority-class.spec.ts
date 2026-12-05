@@ -59,7 +59,9 @@ describe('priority classes of a server', () => {
       })
     ).toEqual(['entitlements.0.priorityClass: priority classes are for backend.type: kubernetes'])
     // the host backend takes no list of them: its schema is strict
-    expect(issues({ backend: { type: 'host', priorityClasses: ['hk-high'] } }).length).toBeGreaterThan(0)
+    expect(issues({ backend: { type: 'host', priorityClasses: ['hk-high'] } })).toEqual([
+      "backend: Unrecognized key(s) in object: 'priorityClasses'",
+    ])
   })
 
   it('refuses a class named twice', () => {

@@ -67,7 +67,7 @@ describe('the priority class of a run', () => {
     await second.close()
   })
 
-  it('is none, and kept as none, for a run whose owner has no class', async () => {
+  it('is none for a run whose owner has no class, and gets the class of its owner once it resumes', async () => {
     const store = new FileRunStore(directory)
     const before = recording()
     const first = new RunRegistry({ executor: before.executor, store, priorityClassOf: () => undefined })
@@ -76,8 +76,35 @@ describe('the priority class of a run', () => {
     expect(before.classes).toEqual([null])
     await first.close()
 
+    // started before the server had classes: the next start or resume gives it one
     const after = recording()
     const second = new RunRegistry({ executor: after.executor, store, priorityClassOf: () => 'hk-high' })
+    await second.restore()
+    await tick()
+    expect(after.classes).toEqual(['hk-high'])
+    expect(second.get(alice, run.id)?.priorityClass).toBe('hk-high')
+    second.cancel(alice, run.id)
+    await tick()
+    await second.close()
+  })
+
+  it('drops a stored class the operator removed from the list, so its pods take none on resume', async () => {
+    const store = new FileRunStore(directory)
+    const before = recording()
+    const first = new RunRegistry({ executor: before.executor, store, priorityClassOf: () => 'hk-high' })
+    const run = first.submit(alice, spec)
+    await tick()
+    expect(before.classes).toEqual(['hk-high'])
+    await first.close()
+
+    // hk-high is no longer listed: the run takes none, and is not given another class on this resume
+    const after = recording()
+    const second = new RunRegistry({
+      executor: after.executor,
+      store,
+      priorityClassOf: () => 'hk-low',
+      priorityClassListed: (name) => name === 'hk-low',
+    })
     await second.restore()
     await tick()
     expect(after.classes).toEqual([null])

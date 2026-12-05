@@ -1023,8 +1023,6 @@ export const serverConfigSchema = z
     )
     for (const [name, account] of Object.entries(config.accounts)) {
       checkClass(account.priorityClass, ['accounts', name, 'priorityClass'])
-    }
-    for (const [name, account] of Object.entries(config.accounts)) {
       if (account.kubernetes && backend.type !== 'kubernetes') {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,

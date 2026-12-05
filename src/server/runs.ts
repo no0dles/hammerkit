@@ -462,6 +462,9 @@ export interface RunRegistryOptions {
   // the priority class a run's pods take, decided once when the run first starts (after its
   // approval, if any) and kept on the run: a resumed or woken run keeps the class it started with
   priorityClassOf?: (run: Run) => string | undefined
+  // whether a class a run stored is still one of the backend's: one the operator removed is
+  // dropped from the run, so its pods take none
+  priorityClassListed?: (priorityClass: string) => boolean
   // how often the record of a run that executes is written while it says something (ms): a
   // server that is killed loses no more of its log
   persistEvery?: number
@@ -1842,8 +1845,14 @@ export class RunRegistry {
     const continues = resumed && !!entry.run.startedAt && !entry.run.upAt
     entry.resumed = false
     // the class its pods take is decided once, when it first starts, and kept from then on
-    if (entry.run.priorityClass === undefined && this.options.priorityClassOf) {
-      entry.run.priorityClass = this.options.priorityClassOf(entry.run) ?? null
+    // a run with none (null, or started before the server had classes) gets its class now; a stored
+    // class the operator removed from the list is dropped, not recomputed, until the run starts again
+    if (entry.run.priorityClass === undefined || entry.run.priorityClass === null) {
+      if (this.options.priorityClassOf) {
+        entry.run.priorityClass = this.options.priorityClassOf(entry.run) ?? null
+      }
+    } else if (this.options.priorityClassListed && !this.options.priorityClassListed(entry.run.priorityClass)) {
+      entry.run.priorityClass = null
     }
     entry.run.state = 'running'
     if (!continues) {
