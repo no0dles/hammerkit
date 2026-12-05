@@ -15,6 +15,7 @@ import {
 } from '../schema/build-file-secret-provider-schema'
 import { SecretCatalog } from '../secrets/secret-catalog'
 import { isRepoPattern } from './repo'
+import { ENTRY, isEntryPatternRefused, splitEntry } from './entries'
 import { exceedsNetwork, formatNetwork, limitNetwork, parseWorkNetwork } from '../planner/work-network'
 import { parseRegistryReference } from '../cache/backends/registry/registry-reference'
 
@@ -99,12 +100,32 @@ const kubernetesNameSchema = z
   .string()
   .regex(/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/, 'a Kubernetes name: lower case letters, digits and -')
 
+// `<provider>:<pattern>` of the entries of secrets that an account or an entitlement lists, see ./entries
+const entryPatternSchema = z
+  .string()
+  .max(300)
+  .regex(ENTRY, 'expected provider:reference, such as op:op://payments/stripe-*')
+  .refine((pattern) => !isEntryPatternRefused(pattern), 'the reference has an empty, . or .. level, or starts with -')
+
+// What an account or an entitlement lists for an account: a pattern whose provider the account
+// has credentials for, else the config is refused. The message, or undefined when it is fine.
+export function listProviderProblem(pattern: string, account: string, providers: object): string | undefined {
+  const { provider } = splitEntry(pattern)
+  return Object.prototype.hasOwnProperty.call(providers, provider)
+    ? undefined
+    : `the entry ${pattern} names the provider ${provider}, which the account ${account} has no credentials for`
+}
+
 export const accountSchema = z
   .object({
     description: z.string().min(1).max(200).optional(),
     // per secret provider, the environment that makes its command act as this
     // account; the credentials are files and variables of the operator's machine
     providers: buildFileSecretAccountSchema.shape.providers.default({}),
+    // the entries of secrets this account may be read as, for a server that lists them: a secret
+    // outside them is refused when its build file is published, and a run of one is refused. Left
+    // out, every entry of the providers above.
+    secrets: z.array(entryPatternSchema).min(1).optional(),
     // where the code of a run using this account may come from: `upload` and `ref` when
     // left out; a sandbox, which holds unreviewed changes, only when it is listed
     source: z
@@ -401,6 +422,22 @@ export function getMaxVolumeSize(backend: Pick<KubernetesBackend, 'volumeSize' |
 export const accountLevelSchema = z.enum(['use', 'request'])
 export type AccountLevel = z.infer<typeof accountLevelSchema>
 
+// What an entitlement gives an account: a level, or a level with the entries (`secrets`) the caller
+// may read the account's secrets as, which add up with those of the other entitlements that name it
+const entitlementAccountSchema = z.union([
+  accountLevelSchema,
+  z.object({ level: accountLevelSchema, secrets: z.array(entryPatternSchema).min(1).optional() }).strict(),
+])
+export type EntitlementAccount = z.infer<typeof entitlementAccountSchema>
+
+export function accountLevelOf(value: EntitlementAccount): AccountLevel {
+  return typeof value === 'string' ? value : value.level
+}
+
+export function accountSecretsOf(value: EntitlementAccount): string[] | undefined {
+  return typeof value === 'string' ? undefined : value.secrets
+}
+
 // What a caller may do with the build files: run what is published, propose new
 // versions that someone else approves, or publish. Each level includes the lower.
 export const buildsLevelSchema = z.enum(['run', 'propose', 'publish'])
@@ -454,7 +491,7 @@ export const entitlementSchema = z
     ...whoShape,
     // `use`: runs on the account at once and approves the runs others request on it;
     // `request`: runs wait until somebody who may `use` the account approves them
-    accounts: z.record(accountNameSchema, accountLevelSchema).default({}),
+    accounts: z.record(accountNameSchema, entitlementAccountSchema).default({}),
     // the repositories (`host/path` patterns) the caller may run from a git ref
     repos: z.array(repoPatternSchema).default([]),
     builds: buildsLevelSchema.optional(),
@@ -885,6 +922,32 @@ export const serverConfigSchema = z
             }`,
           })
         }
+      }
+    })
+    // the entries a list names are of a provider the account has credentials for
+    for (const [name, account] of Object.entries(config.accounts)) {
+      account.secrets?.forEach((pattern, index) => {
+        const problem = listProviderProblem(pattern, name, account.providers)
+        if (problem) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['accounts', name, 'secrets', index], message: problem })
+        }
+      })
+    }
+    config.entitlements.forEach((entitlement, index) => {
+      for (const [account, value] of Object.entries(entitlement.accounts)) {
+        const rules = Object.prototype.hasOwnProperty.call(config.accounts, account)
+          ? config.accounts[account]
+          : undefined
+        accountSecretsOf(value)?.forEach((pattern, at) => {
+          const problem = rules && listProviderProblem(pattern, account, rules.providers)
+          if (problem) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['entitlements', index, 'accounts', account, 'secrets', at],
+              message: problem,
+            })
+          }
+        })
       }
     })
     config.sources.forEach((source, index) => {

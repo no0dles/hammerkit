@@ -51,6 +51,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
 function grant(extra: Partial<Grant> = {}): Grant {
   return {
     accounts: {},
+    entries: {},
     repos: [],
     builds: 'run',
     sandboxes: [],

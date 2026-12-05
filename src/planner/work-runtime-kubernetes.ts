@@ -359,6 +359,37 @@ export async function describeFailedJob(
 }
 
 /**
+ * The pod of the Job of a command. On a server the pod has no token of the namespace: the init
+ * containers that read the secrets of the task are the only ones that hold an account's credential,
+ * and the only ones that mount its volume, so the command of the task can not read it. The pod runs
+ * on the nodes of the pool of the task.
+ */
+export function getTaskPodSpec(
+  options: Parameters<typeof getTaskJobContainers>[0] & {
+    volumes: V1PodSpec['volumes']
+    affinity?: V1PodSpec['affinity']
+    hostAliases: V1PodSpec['hostAliases']
+    placement: Pick<V1PodSpec, 'nodeSelector' | 'tolerations'> | null
+  }
+): V1PodSpec {
+  const { volumes, affinity, hostAliases, placement, ...containers } = options
+  return {
+    ...getTaskJobContainers(containers),
+    volumes,
+    ...(affinity ? { affinity } : {}),
+    hostAliases,
+    restartPolicy: 'Never',
+    ...(placement
+      ? {
+          automountServiceAccountToken: false,
+          nodeSelector: placement.nodeSelector,
+          tolerations: placement.tolerations,
+        }
+      : {}),
+  }
+}
+
+/**
  * The containers of the Job of a command: the network gate first, nothing runs before the
  * item's policy holds, then the init containers that read its secrets, then the command. The
  * proxy's token (`network.secretEnv`) reaches the init containers through `secretSpec` only:
@@ -574,11 +605,12 @@ export function kubernetesTaskRuntime(
       }
       const secrets = getKubernetesSecretRefs(task, kubernetes, delivered)
       const admitted = environment.hosted?.accounts
+      const admittedEntries = environment.hosted?.entries
       let secretHosts: string[]
       try {
         secretHosts = getSecretHosts(task, inJob, server)
         if (server) {
-          assertJobAccounts(inJob, server, admitted)
+          assertJobAccounts(inJob, server, admitted, admittedEntries)
         }
         // the values a Job it took over reads are in the Secret it was started with
         if (!adopted) {
@@ -640,7 +672,14 @@ export function kubernetesTaskRuntime(
           if (!left) {
             try {
               // made for each Job right before it, so a later command's token is as fresh
-              const credentials = await ensureJobCredentials(instance, kubernetes, task, inJob, admitted)
+              const credentials = await ensureJobCredentials(
+                instance,
+                kubernetes,
+                task,
+                inJob,
+                admitted,
+                admittedEntries
+              )
               secretSpec = getJobSecretSpec(task, inJob, server, credentials, environment, network.secretEnv)
             } catch (e) {
               await removeTaskSecrets(instance, kubernetes, task).catch(() => undefined)
@@ -667,37 +706,26 @@ export function kubernetesTaskRuntime(
                   },
                   labels,
                 },
-                spec: {
-                  ...getTaskJobContainers({
-                    task,
-                    cmd,
-                    container,
-                    envs,
-                    secrets,
-                    network,
-                    secretSpec,
-                    mounts: persistence.mounts.map((m) => m.mount),
-                    kubernetes,
-                  }),
+                spec: getTaskPodSpec({
+                  task,
+                  cmd,
+                  container,
+                  envs,
+                  secrets,
+                  network,
+                  secretSpec,
+                  mounts: persistence.mounts.map((m) => m.mount),
+                  kubernetes,
                   volumes: [
                     ...persistence.volumes,
                     ...persistence.workspace,
                     ...secrets.volumes,
                     ...secretSpec.volumes,
                   ],
-                  ...(workspace.affinity ? { affinity: workspace.affinity } : {}),
+                  affinity: workspace.affinity,
                   hostAliases: network.hostAliases,
-                  restartPolicy: 'Never',
-                  // on a server the pod is the build's: no token of the namespace, and the
-                  // nodes of its pool
-                  ...(placement
-                    ? {
-                        automountServiceAccountToken: false,
-                        nodeSelector: placement.nodeSelector,
-                        tolerations: placement.tolerations,
-                      }
-                    : {}),
-                },
+                  placement,
+                }),
               },
               backoffLimit: server ? 0 : 1,
               parallelism: 1,

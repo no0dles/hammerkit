@@ -1,5 +1,7 @@
 import {
   Account,
+  accountLevelOf,
+  accountSecretsOf,
   AccountLevel,
   BuildsLevel,
   EndpointGrant,
@@ -11,11 +13,16 @@ import {
 } from './server-config'
 import { Principal } from './oauth'
 import { matchesAnyRepo, matchesRef, matchesRepo } from './repo'
+import { EntryLimit, entriesOf, entryRefusal } from './entries'
 
 export interface Grant {
   // the accounts the caller has and how; `use` wins over `request` when two
   // entitlements give both
   accounts: { [account: string]: AccountLevel }
+  // per account the caller has, the entries (patterns, see ./entries) they may read it as: the
+  // union of the `secrets` of the entitlements that name it, null when one of them names none. The
+  // account's own `secrets` apply on top (see entryLimitOf).
+  entries: { [account: string]: string[] | null }
   // the repositories (patterns) the caller may run from a git ref
   repos: string[]
   // what the caller may do with the build files, null for nothing
@@ -110,6 +117,7 @@ export function getGrant(entitlements: Entitlement[], principal: Principal): Gra
   const matched: number[] = []
   // no prototype: an account named like one of its properties (`__proto__`) is a key like any other
   const accounts: Grant['accounts'] = Object.create(null)
+  const entries: Grant['entries'] = Object.create(null)
   const repos: string[] = []
   const sandboxes: SandboxGrant[] = []
   const endpoints: EndpointGrant[] = []
@@ -124,10 +132,11 @@ export function getGrant(entitlements: Entitlement[], principal: Principal): Gra
     matched.push(index)
     checks = checks || entitlement.checks === 'read'
     observe = observe || entitlement.observe === true
-    for (const [account, level] of Object.entries(entitlement.accounts)) {
+    for (const [account, value] of Object.entries(entitlement.accounts)) {
       if (accountLevel({ accounts }, account) !== 'use') {
-        accounts[account] = level
+        accounts[account] = accountLevelOf(value)
       }
+      entries[account] = unionEntries(entries, account, accountSecretsOf(value))
     }
     for (const repo of entitlement.repos) {
       if (!repos.includes(repo)) {
@@ -159,7 +168,91 @@ export function getGrant(entitlements: Entitlement[], principal: Principal): Gra
       }
     }
   })
-  return { accounts, repos, builds, sandboxes, endpoints, checks, observe, matched }
+  return { accounts, entries, repos, builds, sandboxes, endpoints, checks, observe, matched }
+}
+
+// The entries an account may be read as, once an entitlement that names it adds its `secrets`: the
+// union, and every entry (null) once one of them names none
+function unionEntries(entries: Grant['entries'], account: string, secrets: string[] | undefined): string[] | null {
+  if (!Object.prototype.hasOwnProperty.call(entries, account)) {
+    return secrets ? [...new Set(secrets)] : null
+  }
+  const known = entries[account]
+  return known === null || secrets === undefined ? null : [...new Set([...known, ...secrets])]
+}
+
+// The lists that limit what the caller may read an account as: the account's own `secrets` (in the
+// catalog, see server-config) and the caller's entries of it. An account the catalog does not know
+// has no list of its own.
+export function entryLimitOf(
+  grant: Pick<Grant, 'entries'>,
+  catalog: { [name: string]: Account },
+  account: string
+): EntryLimit {
+  const rules = Object.prototype.hasOwnProperty.call(catalog, account) ? catalog[account] : undefined
+  return {
+    account: rules?.secrets ?? null,
+    caller: Object.prototype.hasOwnProperty.call(grant.entries, account) ? grant.entries[account] : null,
+  }
+}
+
+// Why the caller may not read one of the entries as the account, the first one that they may not;
+// undefined when they may read all of them
+export function entriesRefusal(
+  grant: Pick<Grant, 'entries'>,
+  catalog: { [name: string]: Account },
+  account: string,
+  entries: string[]
+): string | undefined {
+  const limit = entryLimitOf(grant, catalog, account)
+  for (const entry of entries) {
+    const refusal = entryRefusal(limit, account, entry)
+    if (refusal) {
+      return refusal
+    }
+  }
+  return undefined
+}
+
+// Whether one entitlement alone lets its holder approve a run that reads these entries as an
+// account: it uses the account, and its own list and the account's cover every entry. Approvers
+// are counted one entitlement at a time here, which is never more than what they may approve.
+export function usesAccountForEntries(
+  entitlement: Entitlement,
+  catalog: { [name: string]: Account },
+  account: string,
+  entries: string[]
+): boolean {
+  if (!Object.prototype.hasOwnProperty.call(entitlement.accounts, account)) {
+    return false
+  }
+  const value = entitlement.accounts[account]
+  if (accountLevelOf(value) !== 'use') {
+    return false
+  }
+  const grant = { entries: { [account]: accountSecretsOf(value) ?? null } }
+  return entriesRefusal(grant, catalog, account, entries) === undefined
+}
+
+// Why a run that waits for an approval, or sleeps, no longer fits what its owner may now do: an
+// account they may no longer use, or an entry of one they may no longer read as it. Undefined when
+// it still fits. The message says `you`, as a refusal of a new run would.
+export function refuseEntries(
+  grant: Grant,
+  catalog: { [name: string]: Account },
+  accounts: string[],
+  entries: { [account: string]: string[] }
+): string | undefined {
+  for (const account of accounts) {
+    if (accountLevel(grant, account) === undefined) {
+      return `you may no longer use the account ${account}`
+    }
+    const refusal = entriesRefusal(grant, catalog, account, entriesOf(entries, account))
+    if (refusal) {
+      return refusal
+    }
+  }
+  return undefined
 }
 
 // What the caller may do with the endpoints of service runs of a repository: the higher
@@ -287,8 +380,12 @@ export interface RunDecisionInput {
   // the accounts of the server
   catalog: { [name: string]: Account }
   source: SubmittedSource
-  // whether anyone could approve a request on the account
-  approvable: (account: string) => boolean
+  // whether anyone could approve a request on the account that reads these entries as it: somebody
+  // who uses it, and whose lists cover every entry
+  approvable: (account: string, entries: string[]) => boolean
+  // the entries the run reads, per account (see ./entries): each is checked against the lists of the
+  // account and of the caller
+  entries?: { [account: string]: string[] }
   // whether the server can read a repository at all
   readable: (repo: string) => boolean
   // for a run from a ref whose accounts name `commitOn`: whether its commit is on each of those
@@ -409,8 +506,13 @@ export function decideRun(input: RunDecisionInput): RunDecision {
         return { type: 'refuse', ...problem }
       }
     }
+    const entries = entriesOf(input.entries, account)
+    const entryProblem = entriesRefusal(grant, catalog, account, entries)
+    if (entryProblem) {
+      return { type: 'refuse', status: 403, error: entryProblem }
+    }
     if (level === 'request') {
-      if (!approvable(account)) {
+      if (!approvable(account, entries)) {
         return { type: 'refuse', status: 409, error: `nobody can approve ${account}, no entitlement uses it` }
       }
       request.push(account)

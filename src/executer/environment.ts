@@ -17,6 +17,9 @@ export interface HostedPolicy {
   // the accounts the run may read secrets as; a secret of any other is refused when
   // it is fetched, whatever the plan said
   accounts?: string[]
+  // per account, the entries (`<provider>:<ref>`) of its secrets the run may read as it; a secret of any
+  // other is refused when it is fetched (see server/entries.ts)
+  entries?: { [account: string]: string[] }
   // where container tasks and services run: the cluster of the server's Kubernetes
   // backend, in place of the build file's environment
   kubernetes?: WorkKubernetesEnvironment

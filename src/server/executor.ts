@@ -22,6 +22,7 @@ import {
 } from './runs'
 import { PlanContext, planRun, refuseArguments } from './run-plan'
 import { PlanPolicy } from './plan'
+import { entriesOf } from './entries'
 import { FileChanges } from '../runtime/runtime'
 import { SandboxRegistry } from './sandboxes'
 import { SandboxAttachment, SandboxClaim } from './sandbox-storage'
@@ -389,6 +390,13 @@ export class HostExecutor implements RunExecutor {
     if (extra.length > 0) {
       throw new Error(`the run would use ${extra.join(', ')}, which it was not admitted for`)
     }
+    // and no entry of a secret of them but the ones it was admitted for (see ./entries)
+    for (const [account, entries] of Object.entries(planned.entries)) {
+      const notAdmitted = entries.filter((entry) => !entriesOf(run.entries, account).includes(entry))
+      if (run.entries && notAdmitted.length > 0) {
+        throw new Error(`the run would read ${notAdmitted.join(', ')} as ${account}, which it was not admitted for`)
+      }
+    }
     const refused = refuseArguments(run, planned.plan, policy)
     if (refused) {
       throw new Error(refused)
@@ -561,6 +569,8 @@ export class HostExecutor implements RunExecutor {
             // how long a cancel's cleanup of the run's commands may take, from the server's environment
             cleanupTimeoutMs: cleanupTimeoutMs(process.env.HAMMERKIT_CLEANUP_TIMEOUT_MS),
             accounts: run.accounts,
+            // the entries the run was admitted for: what the secrets of its tasks may read (see ./entries)
+            entries: run.entries ?? planned.entries,
             volumeScope: volumeScope(run, this.options.directory),
             ...(isCheckRun(run) ? { check: true } : {}),
             ...(context.durations ? { durations: context.durations } : {}),
