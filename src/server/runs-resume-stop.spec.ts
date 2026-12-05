@@ -35,7 +35,10 @@ function settling() {
   return { executor, contexts }
 }
 
-describe('a run resumed after a restart, then stopped', () => {
+// Guards the registry part only: a run resumed after a restart, stopped, ends cancelled and frees
+// its sandbox once its execute settles. It does not guard the runner or the worker hanging on a
+// cancel (sandbox-runner.spec.ts and run-worker.spec.ts do); the executor here settles at once.
+describe('the registry of a run resumed after a restart, then stopped', () => {
   let directory: string
   beforeEach(() => {
     directory = mkdtempSync(join(tmpdir(), 'runs-resume-stop-'))

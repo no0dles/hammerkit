@@ -1288,9 +1288,10 @@ async function runScript(
     if (socket) {
       // the end of the exec: its close, an error, the abort or the time limit, whichever comes first
       // (a close that never comes is not waited for)
-      let done: () => void = () => undefined
+      // resolves the wait for the exec: at its close, its error, the abort or the time limit
+      let resolveClosed: () => void = () => undefined
       const closed = new Promise<void>((resolve) => {
-        done = resolve
+        resolveClosed = resolve
         socket.on('close', () => resolve())
         socket.on('error', (e) => {
           broken = e
@@ -1299,7 +1300,7 @@ async function runScript(
       })
       const onAbort = () => {
         socket.close()
-        done()
+        resolveClosed()
       }
       if (options.signal?.aborted) {
         onAbort()

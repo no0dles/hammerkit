@@ -26,6 +26,9 @@ import type { RunEventData } from '../server/runs'
 const CLEAN_UP = getCleanUp(['/tmp', '/dev/shm'])
 const WRAPPER = getWrapper(CLEAN_UP, ['/.hammerkit-sandbox/src'])
 const SCRIPTS = getRunnerScripts(CLEAN_UP, ['/.hammerkit-sandbox/src'])
+// the scripts that do not depend on how a command is cleaned up: the fake cluster recognises them
+// by their text as the exported ones, so a reword of the script of a start does not break it
+const FIXED = getRunnerScripts('', [])
 import { ensureKubernetesItemNetwork } from './network-policy'
 import { KubernetesPersistence } from './volumes'
 import { WorkKubernetesEnvironment } from '../planner/work-environment'
@@ -453,7 +456,8 @@ describe('the runner of a sandbox', () => {
                 socket.emit('close')
               })
             }
-            if (script.includes('echo started')) {
+            // a start is the script whose second argument is its mode (fresh or adopt)
+            if (args[1] === 'fresh' || args[1] === 'adopt') {
               const [, mode, nonce, , , ...cmd] = args
               calls.push(`start ${pod} ${container} ${mode} ${cmd.join(' ')}`)
               const found = commands.get(directory)
@@ -481,7 +485,7 @@ describe('the runner of a sandbox', () => {
                   end(0, 'started\n')
                 }
               }
-            } else if (script.includes('size() {')) {
+            } else if (script === FIXED.follow) {
               calls.push(`follow ${pod} ${args.join(' ')}`)
               const [from, fromErr] = args.slice(1).map(Number)
               let sent = { out: from, err: fromErr }
@@ -517,7 +521,7 @@ describe('the runner of a sandbox', () => {
                 following.add(follow)
                 socket.on('error', () => following.delete(follow))
               })
-            } else if (script.endsWith('state "$1" || echo none')) {
+            } else if (script === FIXED.status) {
               calls.push(`status ${pod}`)
               end(0, `${state(directory, pod) ?? 'none'}\n`)
             } else if (script.includes(': > "$1/cancelled"')) {
@@ -544,7 +548,7 @@ describe('the runner of a sandbox', () => {
                 killAll(pod)
                 end(0)
               }
-            } else if (script.includes('echo yes')) {
+            } else if (script === FIXED.find) {
               calls.push(`find ${pod}`)
               const running = [...commands.keys()].some(
                 (path) => path.startsWith(`${directory}/`) && state(path, pod) === 'running'
@@ -1065,6 +1069,107 @@ describe('the runner of a sandbox', () => {
       abort.abort()
       const outcome = await Promise.race([running, new Promise((resolve) => setTimeout(() => resolve('hung'), 2000))])
       expect(outcome).toEqual({ type: 'canceled' })
+    })
+
+    // the start of a command is the exec whose mode (fresh or adopt) is its first argument after the
+    // directory: in the command line the exec gets, `hammerkit` and the directory come before the mode
+    const isStart = (command: string[]) => command[6] === 'fresh' || command[6] === 'adopt'
+    // the time goes by in steps the fake cluster keeps up with (its answers come on immediates):
+    // `elapse` lets `ms` pass, or until `settled` settles, and answers `settled`
+    const elapse = async <T>(settled: Promise<T>, ms: number, step = 1000): Promise<T> => {
+      let done = false
+      void settled.finally(() => (done = true))
+      for (let elapsed = 0; elapsed < ms && !done; elapsed += step) {
+        await vi.advanceTimersByTimeAsync(step)
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+      return settled
+    }
+    const passTime = async (ms: number, step = 5000): Promise<void> => {
+      for (let elapsed = 0; elapsed < ms; elapsed += step) {
+        await vi.advanceTimersByTimeAsync(step)
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+    }
+
+    it('gives up an exec that never connects after its limit, when no cancel comes', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        const { instance } = cluster(() => ({}))
+        const original = instance.exec.exec
+        let starts = 0
+        instance.exec.exec = (namespace: string, pod: string, container: string, command: string[], ...rest: any[]) => {
+          if (!isStart(command)) {
+            return original(namespace, pod, container, command, ...rest)
+          }
+          starts++
+          return new Promise(() => undefined)
+        }
+        const abort = new AbortController()
+        const outcome = await elapse(
+          run(instance, shell(), createRunnerCommands(), abort.signal).catch((e: Error) => e),
+          400_000
+        )
+        expect(outcome).toBeInstanceOf(Error)
+        expect((outcome as Error).message).toMatch('could not be started')
+        expect(abort.signal.aborted).toBe(false)
+        // every start waited its limit, and the start was tried again after each
+        expect(starts).toBeGreaterThan(1)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('opens a follow session again after its limit, from where its output got, and does not count it as a failure', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        // a whole line: the offsets count the lines the log has (a partial one is read again)
+        const { instance, calls, exit } = cluster(() => ({ hang: true, out: 'abc\n' }))
+        const running = run(instance, shell())
+        // nine sessions of ten minutes each pass while the command runs: more than RECONNECTS (5)
+        await passTime(9 * 10 * 60_000 + 60_000)
+        const follows = calls.filter((call) => call.startsWith('follow'))
+        expect(follows.length).toBeGreaterThan(8)
+        // the session after the first one starts from the output the first one got: 'abc\n'
+        expect(follows[1].endsWith(' 4 0')).toBe(true)
+        // the command ends: the run ends with it, as it would without the limits
+        exit(0)
+        expect(await elapse(running, 60_000)).toEqual({ type: 'done' })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('closes an exec that connects after its limit, as nothing waits for it any more', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        const { instance } = cluster(() => ({}))
+        const original = instance.exec.exec
+        let late: Promise<any> | undefined
+        let close: ReturnType<typeof vi.spyOn> | undefined
+        instance.exec.exec = (namespace: string, pod: string, container: string, command: string[], ...rest: any[]) => {
+          if (!isStart(command) || late) {
+            return original(namespace, pod, container, command, ...rest)
+          }
+          // the first start connects only after the limit of its exec has passed
+          const connecting: Promise<any> = original(namespace, pod, container, command, ...rest)
+          late = connecting
+          return new Promise((resolve) =>
+            setTimeout(() => {
+              void connecting.then((socket) => {
+                close = vi.spyOn(socket, 'close')
+                resolve(socket)
+              })
+            }, 31_000)
+          )
+        }
+        const outcome = await elapse(run(instance, shell()), 200_000)
+        expect(outcome).toEqual({ type: 'done' })
+        expect(close).toBeDefined()
+        expect(close).toHaveBeenCalled()
+      } finally {
+        vi.useRealTimers()
+      }
     })
 
     it('starts nothing for a task stopped before its command', async () => {

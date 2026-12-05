@@ -1,4 +1,4 @@
-import { spawn } from 'child_process'
+import { ChildProcess, spawn } from 'child_process'
 import { createHash } from 'crypto'
 import { isCheckRun } from './checks'
 import { existsSync } from 'fs'
@@ -26,7 +26,7 @@ import { FileChanges } from '../runtime/runtime'
 import { SandboxRegistry } from './sandboxes'
 import { SandboxAttachment, SandboxClaim } from './sandbox-storage'
 import { NetworkSchema } from '../schema/network-schema'
-import { WorkerInput, WorkerMessage } from './run-worker'
+import { cleanupTimeoutMs, WorkerInput, WorkerMessage } from './run-worker'
 import { WorkKubernetesEnvironment } from '../planner/work-environment'
 import { toNetworkSchema } from '../planner/work-network'
 import Dockerode from 'dockerode'
@@ -259,6 +259,23 @@ export function relayWorkerLine(
     }
   } catch {
     // not ours: whatever else the process prints is not an event of the run
+  }
+}
+
+// Signals the process group of a worker, which is started as one (`detached` on POSIX): what the
+// worker started, and what it left running, is signalled with it. On Windows, the process alone.
+export function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (child.pid === undefined || process.platform === 'win32') {
+    child.kill(signal)
+    return
+  }
+  try {
+    process.kill(-child.pid, signal)
+  } catch (e) {
+    // the group is gone already, or the process is not its leader any more: the process itself goes
+    if ((e as NodeJS.ErrnoException).code !== 'ESRCH') {
+      child.kill(signal)
+    }
   }
 }
 
@@ -541,6 +558,8 @@ export class HostExecutor implements RunExecutor {
             options: run.options,
             ...(push ? { cachePush: push } : {}),
             cacheRegistries: this.options.cacheRegistries ?? [],
+            // how long a cancel's cleanup of the run's commands may take, from the server's environment
+            cleanupTimeoutMs: cleanupTimeoutMs(process.env.HAMMERKIT_CLEANUP_TIMEOUT_MS),
             accounts: run.accounts,
             volumeScope: volumeScope(run, this.options.directory),
             ...(isCheckRun(run) ? { check: true } : {}),
@@ -669,6 +688,8 @@ export class HostExecutor implements RunExecutor {
         env,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
+        // its own process group on POSIX, so a kill reaches the children of the worker too
+        detached: process.platform !== 'win32',
       })
       child.stdin.on('error', () => undefined)
       // the run first, so a cancel comes after it; kept open, it is how a cancel reaches the process
@@ -683,7 +704,7 @@ export class HostExecutor implements RunExecutor {
       const stop = () => {
         const detaching = isDetached(context)
         if (detaching && onCluster) {
-          child.kill('SIGKILL')
+          killGroup(child, 'SIGKILL')
           return
         }
         child.stdin.write('cancel\n', (e) => {
@@ -692,7 +713,7 @@ export class HostExecutor implements RunExecutor {
           }
         })
         const grace = this.options.stopGraceMs ?? STOP_GRACE_MS
-        killTimer = setTimeout(() => child.kill('SIGKILL'), detaching ? Math.min(grace, DETACH_GRACE_MS) : grace)
+        killTimer = setTimeout(() => killGroup(child, 'SIGKILL'), detaching ? Math.min(grace, DETACH_GRACE_MS) : grace)
         killTimer.unref()
       }
       if (signal.aborted) {
@@ -701,7 +722,12 @@ export class HostExecutor implements RunExecutor {
         signal.addEventListener('abort', stop, { once: true })
       }
 
-      createInterface({ input: child.stdout }).on('line', (line) =>
+      const lines = createInterface({ input: child.stdout })
+      lines.on('line', (line) => {
+        // nothing is emitted for a run that has settled
+        if (finished) {
+          return
+        }
         relayWorkerLine(line, runId, {
           emit: (event) => context.emit(event),
           up: (targets) => context.up?.(targets),
@@ -711,11 +737,12 @@ export class HostExecutor implements RunExecutor {
             // nothing left to tell the process
             this.children.delete(runId)
             child.stdin.end()
-            // the worker says nothing more: it should exit now, and is killed if it does not
-            resultTimer = setTimeout(() => child.kill('SIGKILL'), RESULT_EXIT_MS)
+            // the worker says nothing more: it should exit now, and its group is killed if it does not
+            resultTimer = setTimeout(() => killGroup(child, 'SIGKILL'), RESULT_EXIT_MS)
+            resultTimer.unref()
           },
         })
-      )
+      })
       child.stderr.on('data', (chunk: Buffer) => {
         stderr = (stderr + chunk.toString('utf8')).slice(-MAX_STDERR)
       })
@@ -756,8 +783,22 @@ export class HostExecutor implements RunExecutor {
           )
         }
       }
+      // After the worker's exit the stdio may stay open, a process of the run holds it. Then the
+      // group is killed, the pipes are closed, and the wait ends with what the worker said.
+      const settleOpen = (code: number | null, killed: NodeJS.Signals | null) => {
+        if (finished) {
+          return
+        }
+        killGroup(child, 'SIGKILL')
+        lines.close()
+        child.stdout.destroy()
+        child.stderr.destroy()
+        child.stdin.destroy()
+        finish(code, killed)
+      }
       child.on('exit', (code, killed) => {
-        stdioTimer = setTimeout(() => finish(code, killed), STDIO_CLOSE_MS)
+        stdioTimer = setTimeout(() => settleOpen(code, killed), STDIO_CLOSE_MS)
+        stdioTimer.unref()
       })
       child.on('close', (code, killed) => finish(code, killed))
     })
