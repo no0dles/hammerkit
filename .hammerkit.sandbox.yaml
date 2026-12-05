@@ -30,6 +30,7 @@ services:
     cmd: website/node_modules/.bin/next dev website -H 0.0.0.0 -p 3000
     ports: [3000]
     continuous: true
+    network: none
     args: false
 
 tasks:
