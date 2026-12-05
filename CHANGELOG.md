@@ -1,3 +1,10 @@
+# [2.2.0-next.10](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.9...v2.2.0-next.10) (2026-12-05)
+
+
+### Bug Fixes
+
+* **website:** fixes from the design audit (contrast, landmarks, tab control, footer, docs) ([#209](https://github.com/no0dles/hammerkit/issues/209)) ([bd5ff1a](https://github.com/no0dles/hammerkit/commit/bd5ff1ae0687efe6fb32e5bea39115cc1ff10760))
+
 # [2.2.0-next.9](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.8...v2.2.0-next.9) (2026-12-05)
 
 
