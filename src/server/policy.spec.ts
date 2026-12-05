@@ -1,5 +1,6 @@
 import {
   canUse,
+  commitOnBranches,
   decideRun,
   decideSandbox,
   getGrant,
@@ -301,6 +302,81 @@ describe('decideRun', () => {
 
   it.each(table)('%s', (_name, input, expected) => {
     expect(decideRun(base(input))).toEqual(expected)
+  })
+
+  describe('commitOn', () => {
+    // the registry: tags of `v*` are taken, but only the commits that are on main
+    const registry: { [name: string]: Account } = {
+      ...catalog,
+      registry: { providers: {}, source: ['ref'], refs: ['main', 'v*'], commitOn: ['main'] },
+    }
+    const ref = (name: string) => ({ type: 'ref' as const, repo: 'github.com/corp/payments', ref: name })
+    const tagged = (over: Partial<RunDecisionInput>): RunDecisionInput =>
+      base({
+        grant: grantOf({ registry: 'use' }),
+        accounts: ['registry'],
+        catalog: registry,
+        source: ref('v1.0'),
+        ...over,
+      })
+
+    it('takes a tag whose commit is on main', () => {
+      expect(decideRun(tagged({ onBranches: { main: true } }))).toEqual({ type: 'run' })
+    })
+
+    it('refuses a tag whose commit is not on main, naming the account and the branches', () => {
+      expect(decideRun(tagged({ onBranches: { main: false } }))).toEqual(
+        refuse(403, /the account registry is only used by runs from commits on main/)
+      )
+    })
+
+    it('takes a branch run on main', () => {
+      expect(decideRun(tagged({ source: ref('main'), onBranches: { main: true } }))).toEqual({ type: 'run' })
+    })
+
+    it('refuses when the check failed, with the reason', () => {
+      expect(decideRun(tagged({ onBranches: { main: 'there is no branch main' } }))).toEqual(
+        refuse(409, /could not be checked to be on main for the account registry: there is no branch main/)
+      )
+    })
+
+    it('refuses when no check was made at all', () => {
+      expect(decideRun(tagged({}))).toEqual(refuse(409, /could not be checked to be on main for the account registry/))
+    })
+
+    it('takes the commit when one of several branches holds it', () => {
+      const two: { [name: string]: Account } = {
+        registry: { providers: {}, source: ['ref'], commitOn: ['main', 'release/1'] },
+      }
+      const input = tagged({ catalog: two })
+      expect(decideRun({ ...input, onBranches: { main: false, 'release/1': true } })).toEqual({ type: 'run' })
+    })
+
+    it('refuses when one branch is not on the commit and another could not be checked', () => {
+      const two: { [name: string]: Account } = {
+        registry: { providers: {}, source: ['ref'], commitOn: ['main', 'release/1'] },
+      }
+      const input = tagged({ catalog: two })
+      expect(decideRun({ ...input, onBranches: { main: false, 'release/1': 'timeout' } })).toEqual(
+        refuse(409, /could not be checked/)
+      )
+      expect(decideRun({ ...input, onBranches: { main: false, 'release/1': false } })).toEqual(
+        refuse(403, /commits on main, release\/1, this commit is on none of them/)
+      )
+    })
+
+    it('leaves an account without commitOn as it was', () => {
+      expect(decideRun(base({ grant: grantOf({ dev: 'use' }), accounts: ['dev'] }))).toEqual({ type: 'run' })
+    })
+
+    it('says which branches to check, for a repository the caller may run from and the server reads', () => {
+      expect(commitOnBranches(tagged({}))).toEqual(['main'])
+      expect(commitOnBranches(tagged({ readable: () => false }))).toEqual([])
+      expect(commitOnBranches(tagged({ grant: grantOf({ registry: 'use' }, null) }))).toEqual([])
+      const elsewhere = { ...grantOf({ registry: 'use' }), repos: ['github.com/other/*'] }
+      expect(commitOnBranches(tagged({ grant: elsewhere }))).toEqual([])
+      expect(commitOnBranches(tagged({ accounts: ['dev'] }))).toEqual([])
+    })
   })
 
   it('takes the rules of an account only from the catalog itself, never from its prototype', () => {

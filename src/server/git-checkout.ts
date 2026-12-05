@@ -1,5 +1,7 @@
 import { execFile } from 'child_process'
-import { mkdir } from 'fs/promises'
+import { mkdir, mkdtemp, rm } from 'fs/promises'
+import { tmpdir } from 'os'
+import { join } from 'path'
 import { promisify } from 'util'
 
 const execFileAsync = promisify(execFile)
@@ -165,6 +167,56 @@ export async function remoteBranch(
     }
   }
   return undefined
+}
+
+/**
+ * Whether `commit` is in the history of `branch` of a repository. The history of the branch
+ * and of `ref` (what the run names) is fetched without files into a scratch repository, and
+ * the commit is looked for there. A branch that is missing, or a fetch that fails, throws: the
+ * caller refuses then, it never reads that as "not on the branch".
+ */
+export async function commitOnBranch(
+  repository: string,
+  ref: string,
+  commit: string,
+  branch: string,
+  env: { [key: string]: string | undefined },
+  signal: AbortSignal
+): Promise<boolean> {
+  assertBranchName(branch)
+  if (!isValidRef(ref)) {
+    throw new RefError(`${JSON.stringify(ref.slice(0, 80))} is not a branch, tag or commit`)
+  }
+  const directory = await mkdtemp(join(tmpdir(), 'hammerkit-commit-on-'))
+  try {
+    const run = (args: string[]) => git(args, env, signal, `${repository} at ${branch}`)
+    await run(['init', '--quiet', '--bare', directory])
+    await run([
+      '-C',
+      directory,
+      'fetch',
+      '--quiet',
+      '--no-tags',
+      '--filter=blob:none',
+      '--',
+      repository,
+      `refs/heads/${branch}:refs/hammerkit/branch`,
+    ])
+    await run(['-C', directory, 'fetch', '--quiet', '--no-tags', '--filter=blob:none', '--', repository, ref])
+    // the merge-base of the two is the commit itself when it is in the history of the branch;
+    // exit 1 (no common history) prints nothing
+    const base = await git(
+      ['-C', directory, 'merge-base', commit, 'refs/hammerkit/branch'],
+      env,
+      signal,
+      `${repository} at ${branch}`,
+      'fetch',
+      { exitCodes: [1] }
+    )
+    return base.trim() === commit
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
 }
 
 // Runs git without a prompt and with the network transports only. Errors say what could

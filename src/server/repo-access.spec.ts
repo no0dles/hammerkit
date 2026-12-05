@@ -134,6 +134,23 @@ describe('RepoAccess', () => {
     expect(await repos.resolve('github.com/corp/x', 'main')).toBe('github.com/corp/x@main')
   })
 
+  it('checks each branch against the one commit the ref resolved to', async () => {
+    const seen: string[] = []
+    const repos = new RepoAccess(config, environment, {
+      resolve: async () => 'a'.repeat(40),
+      onBranch: async (repo, ref, commit, branch) => {
+        seen.push(`${ref}:${commit}:${branch}`)
+        if (branch === 'broken') {
+          throw new Error('fetch failed')
+        }
+        return branch === 'main'
+      },
+    })
+    const checked = await repos.commitBranches('github.com/corp/x', 'v1', ['main', 'next', 'broken'])
+    expect(checked).toEqual({ commit: 'a'.repeat(40), on: { main: true, next: false, broken: 'fetch failed' } })
+    expect(seen).toEqual([`v1:${'a'.repeat(40)}:main`, `v1:${'a'.repeat(40)}:next`, `v1:${'a'.repeat(40)}:broken`])
+  })
+
   it('removes the token from an error', () => {
     const repos = new RepoAccess(config, environment)
     const error = repos.scrub(new Error('remote said: bad credentials github-token-value'), ['github-token-value'])

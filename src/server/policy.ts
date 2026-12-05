@@ -291,6 +291,9 @@ export interface RunDecisionInput {
   approvable: (account: string) => boolean
   // whether the server can read a repository at all
   readable: (repo: string) => boolean
+  // for a run from a ref whose accounts name `commitOn`: whether its commit is on each of those
+  // branches, a string says why that could not be checked; a branch left out was not checked
+  onBranches?: { [branch: string]: boolean | string }
 }
 
 export type RunDecision =
@@ -300,6 +303,55 @@ export type RunDecision =
   | { type: 'refuse'; status: 400 | 403 | 409 | 501; error: string }
 
 const COMMIT = /^[0-9a-f]{40}([0-9a-f]{24})?$/i
+
+// The branches a run from a ref must have its commit on: the `commitOn` of the accounts it uses.
+// Only for a run the entitlements let through, so the server reads no repository for a run it
+// refuses. Empty when no account names branches.
+export function commitOnBranches(
+  input: Pick<RunDecisionInput, 'grant' | 'accounts' | 'catalog' | 'source' | 'readable'>
+): string[] {
+  const { grant, accounts, catalog, source, readable } = input
+  if (source.type !== 'ref' || !mayRun(grant) || !matchesAnyRepo(grant.repos, source.repo) || !readable(source.repo)) {
+    return []
+  }
+  const branches = new Set<string>()
+  for (const account of accounts) {
+    const rules = Object.prototype.hasOwnProperty.call(catalog, account) ? catalog[account] : undefined
+    if (accountLevel(grant, account) !== undefined && rules?.commitOn) {
+      rules.commitOn.forEach((branch) => branches.add(branch))
+    }
+  }
+  return [...branches]
+}
+
+// An account with `commitOn` takes a run only when the commit is on one of its branches. A check
+// that failed or was not made refuses too: it never passes for want of an answer.
+function commitOnProblem(
+  account: string,
+  branches: string[],
+  onBranches: RunDecisionInput['onBranches']
+): { status: 403 | 409; error: string } | undefined {
+  const checks = branches.map((branch) => onBranches?.[branch])
+  if (checks.includes(true)) {
+    return undefined
+  }
+  const reason = checks.find((check) => typeof check === 'string')
+  if (reason !== undefined || checks.includes(undefined)) {
+    const why = reason ?? 'the server could not check the branch'
+    return {
+      status: 409,
+      error: `the commit of the run could not be checked to be on ${branches.join(
+        ', '
+      )} for the account ${account}: ${why}`,
+    }
+  }
+  return {
+    status: 403,
+    error: `the account ${account} is only used by runs from commits on ${branches.join(
+      ', '
+    )}, this commit is on none of them`,
+  }
+}
 
 // The single place that decides what happens to a run that was submitted: it
 // starts, waits for an approval, or is refused with the reason.
@@ -345,6 +397,13 @@ export function decideRun(input: RunDecisionInput): RunDecision {
           status: 403,
           error: `the account ${account} is only used by runs from ${rules.refs.join(', ')}`,
         }
+      }
+    }
+    // the config takes `commitOn` only with `source: [ref]`, so this run is from a ref and has a commit
+    if (rules?.commitOn) {
+      const problem = commitOnProblem(account, rules.commitOn, input.onBranches)
+      if (problem) {
+        return { type: 'refuse', ...problem }
       }
     }
     if (level === 'request') {

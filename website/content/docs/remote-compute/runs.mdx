@@ -59,7 +59,7 @@ there yet; a run is a `POST /v1/runs`.
   files](#source-files), or `{ "type": "sandbox", "id": "sbx_..." }` for a
   [sandbox](/docs/remote-compute/sandboxes) of the caller's. A snapshot that is unknown, or that still lacks files, and a sandbox
   that is not the caller's, are `400`. The kinds the accounts of the run list in `source` (and, for `refs`, the
-  branches) are the only ones allowed, anything else is `403`.
+  branches, and for `commitOn`, the branches the commit must be on) are the only ones allowed, anything else is `403`.
 - `options` are the settings of `hammerkit run` that make sense on a server, all
   optional: `env`, `filter` and `exclude` (labels), `cache` (`checksum`, `modify-date` or `none`),
   `cacheReadOnly`, `timeout` (for example `30m`, for tasks without a timeout of their own),

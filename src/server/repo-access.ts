@@ -2,9 +2,13 @@ import { Environment } from '../executer/environment'
 import { createSecretRegistry } from '../utils/redact'
 import { fetchProviderValue } from '../secrets/provider-values'
 import { declared, SecretCatalog } from '../secrets/secret-catalog'
-import { resolveRef } from './git-checkout'
+import { commitOnBranch, resolveRef } from './git-checkout'
 import { matchesAnyRepo } from './repo'
 import { ServerConfig, Source } from './server-config'
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
 
 // A token is read again after this long, so a short-lived one (a GitHub App
 // installation token minted by the provider command) is not used up and a revoked one
@@ -19,8 +23,13 @@ export interface RepoAccessOptions {
   url?: (repo: string) => string
   // how a ref is resolved to a commit; `git ls-remote` when left out
   resolve?: (repo: string, ref: string, signal: AbortSignal, only?: 'branch') => Promise<string>
+  // whether a commit a ref names is in the history of a branch; `git` when left out
+  onBranch?: (repo: string, ref: string, commit: string, branch: string, signal: AbortSignal) => Promise<boolean>
   now?: () => number
 }
+
+// Whether the commit of a run is on a branch, or why that could not be checked
+export type BranchCheck = boolean | string
 
 /**
  * The repositories a server can run code from. What may be read is the operator's
@@ -70,6 +79,44 @@ export class RepoAccess {
       return await resolveRef(this.url(repo), ref, credentials.env, abort, only)
     } catch (e) {
       throw this.scrub(e, credentials.values)
+    }
+  }
+
+  /**
+   * The commit a ref points to now, and for each of `branches` whether that commit is on it.
+   * A check that fails says why, as a string: the caller refuses it.
+   */
+  async commitBranches(
+    repo: string,
+    ref: string,
+    branches: string[],
+    signal?: AbortSignal
+  ): Promise<{ commit: string; on: { [branch: string]: BranchCheck } }> {
+    const commit = await this.resolve(repo, ref, signal)
+    const timeout = AbortSignal.timeout(RESOLVE_TIMEOUT_MS)
+    const abort = signal ? AbortSignal.any([signal, timeout]) : timeout
+    const on: { [branch: string]: BranchCheck } = Object.create(null)
+    for (const branch of branches) {
+      on[branch] = await this.checkBranch(repo, ref, commit, branch, abort)
+    }
+    return { commit, on }
+  }
+
+  private async checkBranch(
+    repo: string,
+    ref: string,
+    commit: string,
+    branch: string,
+    signal: AbortSignal
+  ): Promise<BranchCheck> {
+    if (this.options.onBranch) {
+      return this.options.onBranch(repo, ref, commit, branch, signal).catch((e) => errorText(e))
+    }
+    const credentials = await this.credentials(repo)
+    try {
+      return await commitOnBranch(this.url(repo), ref, commit, branch, credentials.env, signal)
+    } catch (e) {
+      return errorText(this.scrub(e, credentials.values))
     }
   }
 
