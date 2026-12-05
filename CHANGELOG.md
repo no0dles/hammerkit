@@ -1,3 +1,10 @@
+# [2.2.0-next.11](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.10...v2.2.0-next.11) (2026-12-05)
+
+
+### Features
+
+* **server:** priority classes per entitlement and account ([#213](https://github.com/no0dles/hammerkit/issues/213)) ([6574948](https://github.com/no0dles/hammerkit/commit/657494854cf4ba62a7faef16754cbba58a859d6f))
+
 # [2.2.0-next.10](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.9...v2.2.0-next.10) (2026-12-05)
 
 
