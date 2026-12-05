@@ -257,6 +257,7 @@ describe('sandboxes api', () => {
       const commit = git('rev-parse', 'main')
       expect(sandbox).toMatchObject({ repo: REPO, ref: 'main', commit, busy: false, run: null })
       expect(sandbox.owner).toBeUndefined()
+      expect(sandbox.origin).toBeUndefined()
 
       const list = await (await api.call('GET', '/v1/sandboxes')).json()
       expect(list.sandboxes.map((s: { id: string }) => s.id)).toEqual([sandbox.id])

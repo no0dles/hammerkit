@@ -299,7 +299,9 @@ function isRead(action: string | undefined, method: string | undefined): boolean
 // A sandbox as the caller sees it, and the run that holds it: their own without its owner,
 // one of somebody else (who observes) with whose it is, as a run of somebody else names it.
 function view(config: ServerConfig, sandboxes: SandboxRegistry, principal: Principal, sandbox: Sandbox) {
-  const { owner, ...visible } = sandbox
+  const { owner, origin, ...visible } = sandbox
+  // the origin is the server's own record of the sandbox: not for the caller to see
+  void origin
   const run = sandboxes.holder(sandbox.id)
   const mine = owner.iss === principal.iss && owner.sub === principal.sub
   const name = owner.name ?? subjectName(config.entitlements, owner)

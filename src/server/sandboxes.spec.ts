@@ -867,6 +867,108 @@ describe('SandboxRegistry', () => {
       expect(git(repository, 'rev-parse', 'agent/mine')).toBe(pushed.commit)
     })
 
+    it('pushes to the branch it was created from while the branch is still where the sandbox started', async () => {
+      const sandboxes = registryWith()
+      git(repository, 'branch', 'agent/own', 'main')
+      const sandbox = await sandboxes.create(alice, REPO, 'agent/own')
+      writeFileSync(join((await sandboxes.attach(sandbox.id, root)).directory, 'input.txt'), 'changed')
+      const pushed = await sandboxes.push(alice, sandbox.id, 'agent/own', author, allowed)
+      expect(git(repository, 'rev-parse', 'agent/own^')).toBe(first)
+      expect(pushed).toMatchObject({ commit: git(repository, 'rev-parse', 'agent/own'), ref: 'agent/own' })
+    })
+
+    it('refuses the branch it was created from once the branch moved since the sandbox started', async () => {
+      const sandboxes = registryWith()
+      git(repository, 'branch', 'agent/own', 'main')
+      const sandbox = await sandboxes.create(alice, REPO, 'agent/own')
+      const files = (await sandboxes.attach(sandbox.id, root)).directory
+      git(repository, 'branch', '--force', 'agent/own', 'next')
+      writeFileSync(join(files, 'input.txt'), 'changed')
+      await expect(sandboxes.push(alice, sandbox.id, 'agent/own', author, allowed)).rejects.toMatchObject({
+        status: 409,
+        message: 'agent/own moved since this sandbox started, push to a new branch',
+      })
+      expect(git(repository, 'rev-parse', 'agent/own')).toBe(second)
+    })
+
+    it('refuses another existing branch, even one at the commit the sandbox started from', async () => {
+      const sandboxes = registryWith()
+      git(repository, 'branch', 'agent/own', 'main')
+      const sandbox = await sandboxes.create(alice, REPO, 'agent/own')
+      const files = (await sandboxes.attach(sandbox.id, root)).directory
+      git(repository, 'branch', 'agent/twin', 'main')
+      writeFileSync(join(files, 'input.txt'), 'changed')
+      await expect(sandboxes.push(alice, sandbox.id, 'agent/twin', author, allowed)).rejects.toMatchObject({
+        status: 409,
+        message: 'agent/twin exists and this sandbox did not push it, push to a new branch',
+      })
+      expect(git(repository, 'rev-parse', 'agent/twin')).toBe(first)
+    })
+
+    it('pushes to the branch it was created from again, and keeps both commits on it', async () => {
+      const sandboxes = registryWith()
+      git(repository, 'branch', 'agent/own', 'main')
+      const sandbox = await sandboxes.create(alice, REPO, 'agent/own')
+      const files = (await sandboxes.attach(sandbox.id, root)).directory
+      writeFileSync(join(files, 'input.txt'), 'changed')
+      const once = await sandboxes.push(alice, sandbox.id, 'agent/own', author, allowed)
+      writeFileSync(join(files, 'input.txt'), 'changed again')
+      const twice = await sandboxes.push(alice, sandbox.id, 'agent/own', author, allowed)
+      expect(twice.commit).not.toBe(once.commit)
+      expect(git(repository, 'rev-parse', 'agent/own')).toBe(twice.commit)
+      expect(git(repository, 'rev-parse', 'agent/own^')).toBe(once.commit)
+      expect(git(repository, 'rev-parse', 'agent/own^^')).toBe(first)
+    })
+
+    it('refuses the branch it was created from once it pushed to it and the branch was reset', async () => {
+      const sandboxes = registryWith()
+      git(repository, 'branch', 'agent/own', 'main')
+      const sandbox = await sandboxes.create(alice, REPO, 'agent/own')
+      const files = (await sandboxes.attach(sandbox.id, root)).directory
+      writeFileSync(join(files, 'input.txt'), 'changed')
+      const pushed = await sandboxes.push(alice, sandbox.id, 'agent/own', author, allowed)
+      git(repository, 'branch', '--force', 'agent/own', first)
+      writeFileSync(join(files, 'input.txt'), 'changed again')
+      await expect(sandboxes.push(alice, sandbox.id, 'agent/own', author, allowed)).rejects.toMatchObject({
+        status: 409,
+        message: 'agent/own moved since this sandbox pushed it, push to a new branch',
+      })
+      expect(git(repository, 'rev-parse', 'agent/own')).toBe(first)
+      expect(pushed.commit).not.toBe(first)
+    })
+
+    it('refuses an existing branch the sandbox fetched, though the sandbox is on it', async () => {
+      const sandboxes = registryWith()
+      git(repository, 'branch', 'agent/other', 'next')
+      const sandbox = await sandboxes.create(alice, REPO, 'main')
+      await sandboxes.fetch(alice, sandbox.id, 'agent/other')
+      const files = (await sandboxes.attach(sandbox.id, root)).directory
+      writeFileSync(join(files, 'input.txt'), 'changed')
+      await expect(sandboxes.push(alice, sandbox.id, 'agent/other', author, allowed)).rejects.toMatchObject({
+        status: 409,
+        message: 'agent/other exists and this sandbox did not push it, push to a new branch',
+      })
+      expect(git(repository, 'rev-parse', 'agent/other')).toBe(second)
+    })
+
+    it('refuses the branch it was created from when the record was kept before the origin was', async () => {
+      const sandboxes = registryWith()
+      git(repository, 'branch', 'agent/own', 'main')
+      const sandbox = await sandboxes.create(alice, REPO, 'agent/own')
+      const record = join(root, 'records', `${sandbox.id}.json`)
+      const kept = JSON.parse(readFileSync(record, 'utf8'))
+      delete kept.origin
+      writeFileSync(record, JSON.stringify(kept))
+      const reloaded = registryWith()
+      await reloaded.load()
+      writeFileSync(join((await reloaded.attach(sandbox.id, root)).directory, 'input.txt'), 'changed')
+      await expect(reloaded.push(alice, sandbox.id, 'agent/own', author, allowed)).rejects.toMatchObject({
+        status: 409,
+        message: 'agent/own exists and this sandbox did not push it, push to a new branch',
+      })
+      expect(git(repository, 'rev-parse', 'agent/own')).toBe(first)
+    })
+
     it('leaves it to the remote to refuse a branch that appeared or moved after it was read', async () => {
       const sandboxes = registryWith()
       const sandbox = await sandboxes.create(alice, REPO, 'main')

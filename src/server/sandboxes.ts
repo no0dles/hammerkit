@@ -41,6 +41,9 @@ export interface Sandbox {
   // what it was fetched from last, and the commit that was
   ref: string
   commit: string
+  // the branch it was created from, and the commit that branch was at then. Only `create` sets
+  // it. Records saved before this field existed have none, so they can't push to their ref.
+  origin?: { branch: string; commit: string }
   // what it takes on the server, measured after it was fetched and after each run
   bytes: number
   createdAt: string
@@ -310,6 +313,7 @@ export class SandboxRegistry {
         repo,
         ref,
         commit,
+        origin: { branch: ref, commit },
         bytes,
         createdAt: at,
         lastUsedAt: at,
@@ -386,10 +390,16 @@ export class SandboxRegistry {
 
   /**
    * Commits the changes of a sandbox as its owner and pushes them to a branch the operator
-   * allows (`sources[].push.branches`). The branch must not exist yet, or be one this
-   * sandbox pushed and still at what it pushed: a sandbox never writes over somebody
-   * else's work. The sandbox is at the pushed commit afterwards, so its changes are what
-   * is not pushed yet and the next push to the branch adds a commit to it.
+   * allows (`sources[].push.branches`).
+   *
+   * The branch must not exist yet, or be one of these, and still be at the commit the
+   * sandbox last pushed to it or was created at:
+   * - a branch this sandbox pushed;
+   * - the branch the sandbox was created from, but not one it only fetched.
+   *
+   * A sandbox never writes over somebody else's work. Each push is a fast-forward with a
+   * lease on the commit it read. The sandbox is at the pushed commit afterwards, so its
+   * changes are what is not pushed yet, and the next push to the branch adds a commit to it.
    */
   // `allowed` are the branches the owner's entitlements let them push to from a sandbox of
   // its repository
@@ -423,13 +433,12 @@ export class SandboxRegistry {
         throw new SandboxError(502, repos.scrub(e, read.values).message)
       }
       const pushed = sandbox.pushed?.[branch]
-      if (current && current !== pushed) {
-        throw new SandboxError(
-          409,
-          pushed
-            ? `${branch} moved since this sandbox pushed it, push to a new branch`
-            : `${branch} exists and this sandbox did not push it, push to a new branch`
-        )
+      // the branch a sandbox was created from is its own until it moves
+      const created = sandbox.origin?.branch === branch
+      // until the sandbox pushes it: after that, only what it pushed last is its own
+      const own = !pushed && created && current === sandbox.origin?.commit
+      if (current && current !== pushed && !own) {
+        throw new SandboxError(409, refusedBranch(branch, pushed, created))
       }
       let write: { env: { [key: string]: string }; values: string[] }
       try {
@@ -696,6 +705,17 @@ export class SandboxRegistry {
   }
 }
 
+// why a branch that exists is not one the sandbox may push to
+function refusedBranch(branch: string, pushed: string | undefined, created: boolean): string {
+  if (pushed) {
+    return `${branch} moved since this sandbox pushed it, push to a new branch`
+  }
+  if (created) {
+    return `${branch} moved since this sandbox started, push to a new branch`
+  }
+  return `${branch} exists and this sandbox did not push it, push to a new branch`
+}
+
 function owns(owner: Owner, sandbox: Owner | Sandbox): boolean {
   const of = 'owner' in sandbox ? sandbox.owner : sandbox
   return of.iss === owner.iss && of.sub === owner.sub
@@ -711,5 +731,6 @@ function copy(sandbox: Sandbox): Sandbox {
     ...sandbox,
     owner: { ...sandbox.owner },
     ...(sandbox.pushed ? { pushed: { ...sandbox.pushed } } : {}),
+    ...(sandbox.origin ? { origin: { ...sandbox.origin } } : {}),
   }
 }
