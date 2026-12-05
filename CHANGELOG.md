@@ -1,3 +1,10 @@
+# [2.2.0-next.8](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.7...v2.2.0-next.8) (2026-12-05)
+
+
+### Bug Fixes
+
+* sandbox tests find ripgrep, uploads cut short retry once, a lost runner says why ([#208](https://github.com/no0dles/hammerkit/issues/208)) ([24ed891](https://github.com/no0dles/hammerkit/commit/24ed891cf3a115e30311d4c54c7a98dba2a60957))
+
 # [2.2.0-next.7](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.6...v2.2.0-next.7) (2026-12-05)
 
 
