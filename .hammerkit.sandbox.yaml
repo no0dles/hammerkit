@@ -22,7 +22,6 @@ services:
       - website/public
       - website/scripts
       - website/next.config.mjs
-      - website/package.json
       - website/postcss.config.mjs
       - website/tsconfig.json
     cmd: website/node_modules/.bin/next dev website -H 0.0.0.0 -p 3000
