@@ -387,9 +387,11 @@ export class SandboxRegistry {
   /**
    * Commits the changes of a sandbox as its owner and pushes them to a branch the operator
    * allows (`sources[].push.branches`). The branch must not exist yet, or be one this
-   * sandbox pushed and still at what it pushed: a sandbox never writes over somebody
-   * else's work. The sandbox is at the pushed commit afterwards, so its changes are what
-   * is not pushed yet and the next push to the branch adds a commit to it.
+   * sandbox pushed and still at what it pushed, or the branch the sandbox was created from
+   * (its ref) and still at the commit the sandbox started from: a sandbox never writes over
+   * somebody else's work. Every such push is a fast-forward with a lease on the commit it
+   * read. The sandbox is at the pushed commit afterwards, so its changes are what is not
+   * pushed yet and the next push to the branch adds a commit to it.
    */
   // `allowed` are the branches the owner's entitlements let them push to from a sandbox of
   // its repository
@@ -423,12 +425,17 @@ export class SandboxRegistry {
         throw new SandboxError(502, repos.scrub(e, read.values).message)
       }
       const pushed = sandbox.pushed?.[branch]
-      if (current && current !== pushed) {
+      // the branch the sandbox was created from is its own too, until it moves: `create` pushes
+      // it before the sandbox exists
+      const started = sandbox.ref === branch && current === sandbox.commit
+      if (current && current !== pushed && !started) {
         throw new SandboxError(
           409,
           pushed
             ? `${branch} moved since this sandbox pushed it, push to a new branch`
-            : `${branch} exists and this sandbox did not push it, push to a new branch`
+            : sandbox.ref === branch
+              ? `${branch} moved since this sandbox started, push to a new branch`
+              : `${branch} exists and this sandbox did not push it, push to a new branch`
         )
       }
       let write: { env: { [key: string]: string }; values: string[] }

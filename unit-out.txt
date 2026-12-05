@@ -1,0 +1,48 @@
+
+> hammerkit@2.2.0-next.7 test
+> vitest run
+
+[33mThe CJS build of Vite's Node API is deprecated. See https://vite.dev/guide/troubleshooting.html#vite-cjs-node-api-deprecated for more details.[39m
+
+[1m[7m[36m RUN [39m[27m[22m [36mv2.1.9 [39m[90m/.hammerkit-sandbox[39m
+      [2mCoverage enabled with [22m[33mistanbul[39m
+
+ [32m✓[39m src/kubernetes/await-running-state.spec.ts [2m([22m[2m39 tests[22m[2m)[22m[90m 177[2mms[22m[39m
+ [32m✓[39m src/kubernetes/ensure-persistent-data.spec.ts [2m([22m[2m23 tests[22m[2m)[22m[33m 483[2mms[22m[39m
+ [32m✓[39m src/server/runs-up.spec.ts [2m([22m[2m50 tests[22m[2m)[22m[33m 5514[2mms[22m[39m
+   [33m[2m✓[22m[39m RunRegistry service runs[2m > [22msleeps without a request for its sleepTtl, and wakes on the next, as the same run [33m706[2mms[22m[39m
+   [33m[2m✓[22m[39m RunRegistry service runs[2m > [22ma move to another commit[2m > [22mends when it is stopped after it woke on a restarted server and moved [33m400[2mms[22m[39m
+   [33m[2m✓[22m[39m RunRegistry service runs[2m > [22mends when it is stopped, also once its sleepTtl passes while its services stop [33m351[2mms[22m[39m
+ [32m✓[39m src/kubernetes/volumes.spec.ts [2m([22m[2m27 tests[22m[2m)[22m[90m 100[2mms[22m[39m
+ [32m✓[39m src/server/runs.spec.ts [2m([22m[2m79 tests[22m[2m)[22m[33m 6785[2mms[22m[39m
+   [33m[2m✓[22m[39m RunRegistry store[2m > [22mover a restart[2m > [22mkeeps the commands of a run up to a limit, the ones that ended making way for new ones [33m3710[2mms[22m[39m
+ [32m✓[39m src/planner/work-runtime-kubernetes-adopt.spec.ts [2m([22m[2m36 tests[22m[2m)[22m[33m 385[2mms[22m[39m
+ [32m✓[39m src/server/policy.spec.ts [2m([22m[2m55 tests[22m[2m)[22m[90m 34[2mms[22m[39m
+ [32m✓[39m src/kubernetes/sync-changes-safety.spec.ts [2m([22m[2m23 tests[22m[2m)[22m[33m 505[2mms[22m[39m
+ [31m❯[39m src/server/sandbox-files.spec.ts [2m([22m[2m40 tests[22m[2m | [22m[31m8 failed[39m[2m)[22m[33m 12238[2mms[22m[39m
+[31m   [31m×[31m sandbox files[2m > [22msearch[2m > [22mfinds files, lines with context and counts, as ripgrep does[90m 123[2mms[22m[31m[39m
+[31m     → ripgrep (rg) is not installed on the server, search needs it[39m
+[31m   [31m×[31m sandbox files[2m > [22msearch[2m > [22msearches what it checked when a task swaps a link into the path meanwhile[90m 167[2mms[22m[31m[39m
+[31m     → ripgrep (rg) is not installed on the server, search needs it[39m
+[31m   [31m×[31m sandbox files[2m > [22msearch[2m > [22mpages with a cursor and answers ripgrep errors[90m 121[2mms[22m[31m[39m
+[31m     → ripgrep (rg) is not installed on the server, search needs it[39m
+   [33m[2m✓[22m[39m sandbox files[2m > [22medits[2m > [22mrefuses a replace_all whose result is too large before making it [33m322[2mms[22m[39m
+   [33m[2m✓[22m[39m sandbox files[2m > [22medits[2m > [22mrefuses a patch over a file that does not exist any more, to be read again [33m372[2mms[22m[39m
+   [33m[2m✓[22m[39m sandbox files[2m > [22medits[2m > [22mapplies a patch over the files with the hashes they were read with [33m303[2mms[22m[39m
+[31m   [31m×[31m sandbox files[2m > [22mwhat a task leaves behind[2m > [22mnever reads or writes through a link out of the sandbox[90m 107[2mms[22m[31m[39m
+[31m     → ripgrep (rg) is not installed on the server, search needs it[39m
+[31m   [31m×[31m sandbox files[2m > [22mwhat a task leaves behind[2m > [22mtakes what a search asks for as data, never as flags of ripgrep[90m 158[2mms[22m[31m[39m
+[31m     → ripgrep (rg) is not installed on the server, search needs it[39m
+[31m   [31m×[31m sandbox files[2m > [22mwhat a task leaves behind[2m > [22mdenies credential directories in any case[90m 117[2mms[22m[31m[39m
+[31m     → ripgrep (rg) is not installed on the server, search needs it[39m
+[31m   [31m×[31m sandbox files[2m > [22mwhat a task leaves behind[2m > [22mleaves the output of the commands of runs out of the files, the changes and the diffs[90m 184[2mms[22m[31m[39m
+[31m     → ripgrep (rg) is not installed on the server, search needs it[39m
+   [33m[2m✓[22m[39m sandbox files[2m > [22mwhat a task leaves behind[2m > [22mleaves a repository a task made out of the changes [33m502[2mms[22m[39m
+   [33m[2m✓[22m[39m sandbox files[2m > [22mwhat a task leaves behind[2m > [22mdiffs only the files asked for, a rename by both its names [33m421[2mms[22m[39m
+   [33m[2m✓[22m[39m sandbox files[2m > [22mwhat a task leaves behind[2m > [22mleaves hammerkit's own run state out of the changes [33m407[2mms[22m[39m
+[31m   [31m×[31m sandbox files[2m > [22mwhat a task leaves behind[2m > [22mstops counting a search past its limit[90m 179[2mms[22m[31m[39m
+[31m     → ripgrep (rg) is not installed on the server, search needs it[39m
+   [33m[2m✓[22m[39m sandbox files[2m > [22mwhat a task leaves behind[2m > [22manswers that changes are too large instead of reading all of them [33m627[2mms[22m[39m
+   [33m[2m✓[22m[39m sandbox files[2m > [22mwhat a task leaves behind[2m > [22mreads a file of many lines without splitting all of it [33m879[2mms[22m[39m
+   [33m[2m✓[22m[39m sandbox files[2m > [22mchanges[2m > [22msees an edit of the same size made in the second of the checkout [33m1995[2mms[22m[39m
+   [33m[2m✓[22m[39m sandbox files[2m > [22mchanges[2m > [22msummarizes and diffs the files against the commit, without the deny list [33m1500[2mms[22m[39m
