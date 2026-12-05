@@ -31,7 +31,8 @@ export default function ChangelogPage() {
   const entries = [...changelog.entries].sort((a, b) => compareVersions(b.version, a.version));
 
   return (
-    <main className="mx-auto w-full max-w-5xl px-6 py-16">
+    // the home layout of Fumadocs is the <main> landmark, a second one is invalid
+    <div id="content" tabIndex={-1} className="mx-auto w-full max-w-5xl px-6 py-16 outline-none">
       <h1 className="text-4xl font-extrabold tracking-tight">Changelog</h1>
       <p className="mt-3 text-lg text-fd-muted-foreground">
         What changed in every release. The{' '}
@@ -75,6 +76,6 @@ export default function ChangelogPage() {
           );
         })}
       </div>
-    </main>
+    </div>
   );
 }
