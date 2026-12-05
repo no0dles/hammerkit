@@ -41,8 +41,8 @@ export interface Sandbox {
   // what it was fetched from last, and the commit that was
   ref: string
   commit: string
-  // the branch it was created from, and the commit the branch was at then. Only `create` sets
-  // it: left out by the records of before it was kept
+  // the branch it was created from, and the commit that branch was at then. Only `create` sets
+  // it. Records saved before this field existed have none, so they can't push to their ref.
   origin?: { branch: string; commit: string }
   // what it takes on the server, measured after it was fetched and after each run
   bytes: number
@@ -435,7 +435,8 @@ export class SandboxRegistry {
       const pushed = sandbox.pushed?.[branch]
       // the branch a sandbox was created from is its own until it moves
       const created = sandbox.origin?.branch === branch
-      const own = created && current === sandbox.origin?.commit
+      // until the sandbox pushes it: after that, only what it pushed last is its own
+      const own = !pushed && created && current === sandbox.origin?.commit
       if (current && current !== pushed && !own) {
         throw new SandboxError(409, refusedBranch(branch, pushed, created))
       }

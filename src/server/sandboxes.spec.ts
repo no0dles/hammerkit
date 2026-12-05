@@ -920,6 +920,23 @@ describe('SandboxRegistry', () => {
       expect(git(repository, 'rev-parse', 'agent/own^^')).toBe(first)
     })
 
+    it('refuses the branch it was created from once it pushed to it and the branch was reset', async () => {
+      const sandboxes = registryWith()
+      git(repository, 'branch', 'agent/own', 'main')
+      const sandbox = await sandboxes.create(alice, REPO, 'agent/own')
+      const files = (await sandboxes.attach(sandbox.id, root)).directory
+      writeFileSync(join(files, 'input.txt'), 'changed')
+      const pushed = await sandboxes.push(alice, sandbox.id, 'agent/own', author, allowed)
+      git(repository, 'branch', '--force', 'agent/own', first)
+      writeFileSync(join(files, 'input.txt'), 'changed again')
+      await expect(sandboxes.push(alice, sandbox.id, 'agent/own', author, allowed)).rejects.toMatchObject({
+        status: 409,
+        message: 'agent/own moved since this sandbox pushed it, push to a new branch',
+      })
+      expect(git(repository, 'rev-parse', 'agent/own')).toBe(first)
+      expect(pushed.commit).not.toBe(first)
+    })
+
     it('refuses an existing branch the sandbox fetched, though the sandbox is on it', async () => {
       const sandboxes = registryWith()
       git(repository, 'branch', 'agent/other', 'next')
