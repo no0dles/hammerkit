@@ -3,11 +3,14 @@ import { z } from 'zod'
 import { GitOutputTooLarge } from './git-checkout'
 import { HttpError, readJson, send } from './http'
 import { Principal } from './oauth'
-import { EditOp, FileStat, MAX_FILE_BYTES, SandboxFileError, SearchQuery } from './sandbox-files'
+import { EditOp, FileStat, MAX_FILE_BYTES, MAX_PATH_LENGTH, SandboxFileError, SearchQuery } from './sandbox-files'
 import { Sandbox, SandboxError, SandboxRegistry } from './sandboxes'
 
 // a batch of edits carries the content it writes
 export const MAX_EDITS_BODY_BYTES = 16 * 1024 * 1024
+
+// the files one patch may name in its ifHash
+const MAX_IF_HASH_FILES = 1000
 
 export type SandboxFileAction = 'tree' | 'search' | 'edits' | 'changes' | 'files'
 
@@ -35,7 +38,19 @@ const opSchema = z.discriminatedUnion('op', [
     .strict(),
   z.object({ op: z.literal('delete'), path: z.string(), ifHash: hashSchema.optional() }).strict(),
   z.object({ op: z.literal('move'), path: z.string(), to: z.string(), ifHash: hashSchema.optional() }).strict(),
-  z.object({ op: z.literal('patch'), patch: z.string().min(1) }).strict(),
+  z
+    .object({
+      op: z.literal('patch'),
+      patch: z.string().min(1),
+      // the files a patch reads, at most this many, each at most a path of checkPath
+      ifHash: z
+        .record(z.string().max(MAX_PATH_LENGTH), hashSchema)
+        .refine((map) => Object.keys(map).length <= MAX_IF_HASH_FILES, {
+          message: `at most ${MAX_IF_HASH_FILES} files`,
+        })
+        .optional(),
+    })
+    .strict(),
 ])
 
 const editsSchema = z.object({ dryRun: z.boolean().optional(), ops: z.array(opSchema).min(1).max(1000) }).strict()

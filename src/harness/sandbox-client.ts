@@ -1,6 +1,8 @@
 import { createHash } from 'crypto'
 import { posix, relative, sep, isAbsolute } from 'path'
 import type { FileStat, ReadResult, SearchQuery, SearchResult, TreeQuery, TreeResult } from '../server/sandbox-files'
+import type { FilePatch } from '../server/sandbox-patch'
+import { parsePatch } from '../server/sandbox-patch'
 import type { Run, TaskResult } from '../server/runs'
 import type { LogLine, LogPage } from '../server/run-logs'
 import { getTokenSource, isToken } from '../remote/token-source'
@@ -82,7 +84,8 @@ export type SandboxEdit =
   | { op: 'write'; path: string; content: string; encoding?: 'utf8' | 'base64'; ifHash?: string }
   | { op: 'delete'; path: string; ifHash?: string }
   | { op: 'move'; path: string; to: string; ifHash?: string }
-  | { op: 'patch'; patch: string }
+  // `ifHash` of a patch: the sha256 of each file it reads, by path, as `ifHash` of the other ops
+  | { op: 'patch'; patch: string; ifHash?: { [path: string]: string } }
 
 export interface EditedFile {
   path: string
@@ -508,20 +511,38 @@ export class SandboxClient {
   // The ops of an edit as they go to the server, with the paths the server checks. The first op on
   // a file carries the hash the agent read of it. The server checks a file as the edit has changed
   // it so far, so an op after one that changed its file, a move's destination included, or after a
-  // patch (which names files of its own, with no hash), carries none. An invalid path goes as it is.
+  // patch that changed it, carries none. A patch carries the hash of each file it reads, and a
+  // patch this client cannot read leaves the files of the batch unknown, so the ops after it carry
+  // none. An invalid path goes as it is.
   private withHashes(ops: SandboxEdit[]): SandboxEdit[] {
     const changed = new Set<string>()
-    let patched = false
+    let unknown = false
     return ops.map((op): SandboxEdit => {
       if (op.op === 'patch') {
-        patched = true
-        return op
+        const files = patchFiles(op.patch)
+        if (files === undefined) {
+          unknown = true
+          return op
+        }
+        const hashes: { [path: string]: string } = {}
+        for (const key of files.read) {
+          const hash = !unknown && !changed.has(key) ? this.seen.get(key) : undefined
+          if (hash !== undefined) {
+            hashes[key] = hash
+          }
+        }
+        for (const key of files.changed) {
+          changed.add(key)
+        }
+        // the hashes the caller gave win over the ones read here
+        const merged = { ...hashes, ...op.ifHash }
+        return Object.keys(merged).length > 0 ? { ...op, ifHash: merged } : op
       }
       const key = fileKey(op.path)
       if (key === undefined) {
         return op
       }
-      const hash = !patched && !changed.has(key) ? this.seen.get(key) : undefined
+      const hash = !unknown && !changed.has(key) ? this.seen.get(key) : undefined
       changed.add(key)
       const to = op.op === 'move' ? fileKey(op.to) : undefined
       if (to !== undefined) {
@@ -558,6 +579,33 @@ function fileKey(path: string): string | undefined {
   } catch {
     return undefined
   }
+}
+
+// The keys of the files a patch reads and of the files it changes; undefined when the patch does
+// not parse. A copy leaves its source as it was, so the source is read but not changed.
+function patchFiles(text: string): { read: string[]; changed: string[] } | undefined {
+  let files: FilePatch[]
+  try {
+    files = parsePatch(text)
+  } catch {
+    return undefined
+  }
+  const read: string[] = []
+  const changed: string[] = []
+  for (const file of files) {
+    const from = file.from === undefined ? undefined : fileKey(file.from)
+    const to = file.to === undefined ? undefined : fileKey(file.to)
+    if (from !== undefined) {
+      read.push(from)
+      if (!file.copy) {
+        changed.push(from)
+      }
+    }
+    if (to !== undefined) {
+      changed.push(to)
+    }
+  }
+  return { read, changed }
 }
 
 const SHA256 = /^[0-9a-f]{64}$/

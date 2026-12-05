@@ -13,13 +13,24 @@ import {
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { describe, expect, it, vi } from 'vitest'
-import { getChangeTarget, restartPods, SYNC_CHANGES } from './sync-changes'
+import { tarFiles } from '../utils/tar-files'
+import { getChangeTarget, readArchive, restartPods, SYNC_CHANGES } from './sync-changes'
 import { LIVE_FILES_DIR } from './volumes'
 
 vi.mock('./resources', () => ({ getItemSelector: () => 'hammerkit.io/item=svc' }))
 
 // the script runs in a shell of the pod, which the Windows runners have no sh for
 const itUnix = process.platform === 'win32' ? it.skip : it
+
+describe('readArchive', () => {
+  it('keeps the mtime of each entry, so the entries packed again are the archive they came from', async () => {
+    const mtime = new Date('2026-01-02T03:04:05Z')
+    const archive = tarFiles([{ path: 'a/b.txt', mode: 0o644, content: Buffer.from('x\n'), mtime }])
+    const entries = await readArchive(archive)
+    expect(entries).toEqual([expect.objectContaining({ path: 'a/b.txt', mtime })])
+    expect(tarFiles(entries).equals(archive)).toBe(true)
+  })
+})
 
 describe('getChangeTarget', () => {
   const state = '.hammerkit-files-abc'
