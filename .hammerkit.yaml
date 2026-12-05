@@ -166,8 +166,23 @@ tasks:
     network: none
     timeout: 15m
 
+  format:
+    description: check the formatting of the sources (prettier)
+    publish: false
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    deps: [install]
+    src:
+      - src
+      - dashboard/src
+      - dashboard/*.ts
+      - dashboard/*.js
+      - .prettierrc
+    cmds:
+      - node_modules/.bin/prettier --check "src/**" "dashboard/src/**" "dashboard/*.ts" "dashboard/*.js"
+    network: none
+
   lint:
-    description: check formatting and lint
+    description: lint the sources (eslint)
     publish: false
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     deps: [install]
@@ -178,9 +193,7 @@ tasks:
       - dashboard/*.js
       - .eslintrc
       - .eslintignore
-      - .prettierrc
     cmds:
-      - node_modules/.bin/prettier --check "src/**" "dashboard/src/**" "dashboard/*.ts" "dashboard/*.js"
       - node_modules/.bin/eslint . --ext .ts
     network: none
 
@@ -198,11 +211,38 @@ tasks:
       - node_modules/.bin/tsc -b tsconfig.json
     network: none
 
-  # The dashboard the server serves (src/server/dashboard.ts): type-check, lint (the rules
-  # of hooks) and build into dist/dashboard. Its type check reads the types of src/server,
-  # and theirs, from the root node_modules, so it depends on both installs.
+  # The dashboard the server serves (src/server/dashboard.ts). Its type check reads the
+  # types of src/server, and theirs, from the root node_modules, so the tasks that check
+  # or build it depend on both installs. Each task does one thing.
+  dashboard:typecheck:
+    description: type-check the dashboard
+    publish: false
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    deps: [install, dashboard:install]
+    src:
+      - dashboard/src
+      - dashboard/tsconfig.json
+      - src/server
+      - src/remote/bundle.ts
+      - src/utils/units.ts
+    cmds:
+      - { cmd: node_modules/.bin/tsc --noEmit -p ., path: dashboard }
+    network: none
+
+  dashboard:lint:
+    description: lint the dashboard (eslint, the rules of hooks)
+    publish: false
+    image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
+    deps: [install, dashboard:install]
+    src:
+      - dashboard/src
+      - dashboard/eslint.config.js
+    cmds:
+      - { cmd: node_modules/.bin/eslint --max-warnings 0 ., path: dashboard }
+    network: none
+
   dashboard:build:
-    description: type-check, lint (the rules of hooks) and build the dashboard into dist/dashboard
+    description: build the dashboard into dist/dashboard
     publish: false
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     deps: [install, dashboard:install]
@@ -210,34 +250,30 @@ tasks:
       - dashboard/src
       - dashboard/public
       - dashboard/index.html
-      - dashboard/tsconfig.json
       - dashboard/vite.config.ts
-      - dashboard/eslint.config.js
       - src/server
       - src/remote/bundle.ts
       - src/utils/units.ts
     generates:
       - dist/dashboard
     cmds:
-      - { cmd: node_modules/.bin/tsc --noEmit -p ., path: dashboard }
-      - { cmd: node_modules/.bin/eslint --max-warnings 0 ., path: dashboard }
       - { cmd: node_modules/.bin/vite build, path: dashboard }
     network: none
 
   check:
     description: what the build workflow gates on
     publish: false
-    deps: [lint, build, dashboard:build]
+    deps: [format, lint, build, dashboard:typecheck, dashboard:lint, dashboard:build]
 
   # The published package, packed (its prepack is not run: build and dashboard:build did
-  # that). The workflow gets the tarball with `hammerkit store`.
+  # that). The workflow gets the tarball with `hammerkit store`. package.json is not listed:
+  # it is a source of install, which build depends on, so the container has it.
   pack:
     description: pack the npm package (dist, harness, build.schema.json) into pack/
     publish: false
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     deps: [build, dashboard:build]
     src:
-      - package.json
       - build.schema.json
       - harness
     generates:
