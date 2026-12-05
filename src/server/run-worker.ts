@@ -53,6 +53,19 @@ const MAX_LOG_TEXT = 8 * 1024
  * engine reads of its process (the home directory, the docker host, the cache directory)
  * is the run's and not the server's.
  */
+// The cleanup of the commands of a run after a cancel, bounded (ms): HAMMERKIT_CLEANUP_TIMEOUT_MS
+// sets it when it is a plain integer in this range, else the default
+const REMOVE_COMMANDS_MS = 60_000
+const CLEANUP_LIMITS_MS = { min: 1_000, max: 600_000 }
+
+export function cleanupTimeoutMs(value: string | undefined): number {
+  if (value === undefined || !/^\d+$/.test(value.trim())) {
+    return REMOVE_COMMANDS_MS
+  }
+  const ms = Number(value.trim())
+  return ms >= CLEANUP_LIMITS_MS.min && ms <= CLEANUP_LIMITS_MS.max ? ms : REMOVE_COMMANDS_MS
+}
+
 export const workerInputSchema = z
   .object({
     // the build file to start from, in the checkout
@@ -78,6 +91,8 @@ export const workerInputSchema = z
     // on the server's docker host, the runtime a container that adds capabilities runs in
     // (`backend.capabilities.runtime`)
     capabilityRuntime: z.string().min(1).optional(),
+    // how long the cleanup of the commands of a run after a cancel may take (ms), see cleanupTimeoutMs
+    cleanupTimeoutMs: z.number().int().min(CLEANUP_LIMITS_MS.min).max(CLEANUP_LIMITS_MS.max).optional(),
     // the server's credential to write a registry cache with, for a trusted run only (`cache.push`,
     // see cache-push.ts); left out for any other run, which may only read the caches
     cachePush: z
@@ -265,7 +280,7 @@ export function getRunnerCommands(
 // directory removed. Not when the server went (it stops, or died): the run resumes with the
 // next one, which takes its commands up again. A server that stops kills this process before.
 export async function removeCommandsOfRun(
-  input: Pick<WorkerInput, 'kubernetes'>,
+  input: Pick<WorkerInput, 'kubernetes' | 'cleanupTimeoutMs'>,
   commands: RunnerCommands,
   emit: (event: RunEventData) => void
 ): Promise<void> {
@@ -274,16 +289,36 @@ export async function removeCommandsOfRun(
   if (!kubernetes || !workspace?.runner || commands.executions.size === 0) {
     return
   }
+  // The cluster may not answer: the cleanup ends after its limit, so the result is not held up by a
+  // removal that never settles. The command directories of the run may then stay in the runner; the
+  // cancel has killed their processes already.
+  const limit = input.cleanupTimeoutMs ?? REMOVE_COMMANDS_MS
+  let timer: NodeJS.Timeout | undefined
+  const expired = new Promise<'expired'>((resolve) => {
+    timer = setTimeout(() => resolve('expired'), limit)
+  })
   try {
-    await removeRunCommands(
-      createKubernetesInstances(kubernetes),
-      kubernetes.namespace,
-      workspace.label,
-      kubernetes.server!.run,
-      {
-        clean: true,
-      }
+    // inside the try: a synchronous throw of the removal is logged like any other failure
+    const removal = Promise.resolve().then(() =>
+      removeRunCommands(
+        createKubernetesInstances(kubernetes),
+        kubernetes.namespace,
+        workspace.label,
+        kubernetes.server!.run,
+        {
+          clean: true,
+        }
+      )
     )
+    const outcome = await Promise.race([removal.then(() => 'removed' as const), expired])
+    if (outcome === 'expired') {
+      emit({
+        type: 'log',
+        task: 'hammerkit',
+        stream: 'stderr',
+        text: `what the commands of the run left in the sandbox could not be removed: the cluster did not answer in ${limit} ms`,
+      })
+    }
   } catch (e) {
     emit({
       type: 'log',
@@ -291,6 +326,8 @@ export async function removeCommandsOfRun(
       stream: 'stderr',
       text: `what the commands of the run left in the sandbox could not be removed: ${getErrorMessage(e)}`,
     })
+  } finally {
+    clearTimeout(timer)
   }
 }
 

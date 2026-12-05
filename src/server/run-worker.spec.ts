@@ -13,6 +13,7 @@ import {
   getRunNetwork,
   getRunnerCommands,
   readInput,
+  cleanupTimeoutMs,
   removeCommandsOfRun,
   workerInputSchema,
   WorkerMessage,
@@ -576,6 +577,50 @@ describe('removeCommandsOfRun', () => {
     const gone = await ended(false)
     expect(gone[gone.length - 1]).toMatchObject({ kind: 'result', ok: false })
     expect(removeRunCommands).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['never settles', () => new Promise<void>(() => undefined)],
+    ['settles', () => Promise.resolve()],
+  ])('ends the run when it is cancelled and its commands are removed, which %s', async (_name, removal) => {
+    // the cleanup after a cancel waits on the cluster, which may not answer
+    vi.mocked(removeRunCommands).mockImplementationOnce(removal as any)
+    const stdin = new PassThrough()
+    stdin.write(`${JSON.stringify({ ...base, cleanupTimeoutMs: 1000 })}\n`)
+    stdin.write('cancel\n')
+    const out = sink()
+    const ended = workerMain(stdin, out.stream, hostEnvs(), tmpdir(), new AbortController()).then(() => 'ended')
+    const outcome = await Promise.race([ended, new Promise((resolve) => setTimeout(() => resolve('hung'), 5000))])
+    stdin.end()
+    expect(outcome).toBe('ended')
+  })
+
+  it('reads the cleanup limit of the environment as a plain integer from 1 s to 10 min, else 60 s', () => {
+    expect(cleanupTimeoutMs(undefined)).toBe(60_000)
+    expect(cleanupTimeoutMs('')).toBe(60_000)
+    expect(cleanupTimeoutMs('abc')).toBe(60_000)
+    expect(cleanupTimeoutMs('1.5')).toBe(60_000)
+    expect(cleanupTimeoutMs('999')).toBe(60_000)
+    expect(cleanupTimeoutMs('600001')).toBe(60_000)
+    expect(cleanupTimeoutMs('1000')).toBe(1000)
+    expect(cleanupTimeoutMs('600000')).toBe(600_000)
+  })
+
+  it('says that the cluster did not answer in time, and does not wait for it longer', async () => {
+    vi.mocked(removeRunCommands).mockImplementationOnce(() => new Promise(() => undefined))
+    const events: any[] = []
+    await removeCommandsOfRun(
+      { kubernetes, cleanupTimeoutMs: 50 },
+      getRunnerCommands({ resumed: { outputs } }, () => undefined),
+      (e) => events.push(e)
+    )
+    expect(events).toEqual([
+      expect.objectContaining({
+        type: 'log',
+        stream: 'stderr',
+        text: 'what the commands of the run left in the sandbox could not be removed: the cluster did not answer in 50 ms',
+      }),
+    ])
   })
 })
 
