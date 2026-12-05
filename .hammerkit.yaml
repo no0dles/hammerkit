@@ -91,7 +91,6 @@ tasks:
     description: install the npm dependencies of the repository (npm ci)
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     src:
-      - .npmrc
       - package.json
       - package-lock.json
     generates:
@@ -106,7 +105,6 @@ tasks:
     description: install the npm dependencies of the dashboard (npm ci in dashboard/)
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     src:
-      - dashboard/.npmrc
       - dashboard/package.json
       - dashboard/package-lock.json
     generates:
@@ -121,7 +119,6 @@ tasks:
     description: install the npm dependencies of the website (npm ci in website/)
     image: node:24.22.3@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496
     src:
-      - website/.npmrc
       - website/package.json
       - website/package-lock.json
     generates:
@@ -350,7 +347,7 @@ tasks:
     cmds:
       - >-
         node_modules/.bin/vitest run --maxWorkers=2 --minWorkers=1
-        --coverage.reportsDirectory=coverage/docker-unit --coverage.reporter=lcovonly
+        --coverage.reportsDirectory=coverage/docker-unit --coverage.reporter=lcovonly --coverage.clean=false
     network: none
 
   # Needs the Docker daemon of the runner and its registry, so it runs on the host, with

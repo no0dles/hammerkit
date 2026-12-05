@@ -43,7 +43,8 @@ jobs:
           hammerkit store "$RUNNER_TEMP/store" -f release=pack
           find "$RUNNER_TEMP/store" -name '*.tgz' -exec tar -xzf {} \;
       - name: Smoke test the packed package
-        run: npm install -g pack/hammerkit-*.tgz
+        run: |
+          npm install -g "$GITHUB_WORKSPACE"/pack/hammerkit-*.tgz
           cd "$RUNNER_TEMP"
           printf 'tasks:\n  hello:\n    src: [in.txt]\n    cmds: [cat in.txt]\n' > .hammerkit.yaml
           echo hello > in.txt
