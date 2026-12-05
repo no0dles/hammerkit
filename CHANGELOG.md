@@ -1,3 +1,15 @@
+# [2.2.0-next.6](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.5...v2.2.0-next.6) (2026-12-05)
+
+
+### Bug Fixes
+
+* **sandbox:** patch edits check the hash of each file ([#207](https://github.com/no0dles/hammerkit/issues/207)) ([d4d04e0](https://github.com/no0dles/hammerkit/commit/d4d04e03a6b8461a42b4b8a26f8751f8922d8da2))
+
+
+### Features
+
+* **server:** an account takes runs only of commits on named branches ([#206](https://github.com/no0dles/hammerkit/issues/206)) ([68cbbca](https://github.com/no0dles/hammerkit/commit/68cbbcaf3885a9bdf438a8bbcc5c57c11ea3e44b))
+
 # [2.2.0-next.5](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.4...v2.2.0-next.5) (2026-12-04)
 
 
