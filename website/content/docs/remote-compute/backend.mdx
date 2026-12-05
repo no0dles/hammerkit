@@ -567,11 +567,12 @@ entitlements:
 
 - The highest class wins: a run takes the highest (by the order of the list) of the classes of the
   caller's entitlements and of the accounts it uses. Here alice's run on `prod` takes `hk-deploy`.
-- A run takes its class when it first starts, after its approval if it needs one. A run that
-  resumes after a restart, or whose services wake, keeps that class while the list still has it.
-  If the operator removed the class from `priorityClasses`, the run takes none, so its pods are not
-  left waiting for a class that is gone.
-- A run started before the server had classes gets its class when it next starts or resumes.
+- A run takes its class when it first starts, after its approval if it needs one. A run keeps that
+  class when it resumes after a restart or when its services wake, and never changes it mid-run.
+  The one exception: if the operator removes the class from `priorityClasses`, the run drops it and
+  takes none from then on, so its pods are not left waiting for a class that is gone.
+- Only a run recorded before this version, which has no class field, gets its class when it next
+  starts or resumes. A run that started with no class keeps none.
 - Every pod of the run takes the class: the Jobs of tasks, the Deployments of services, the pods
   that copy files into claims, and the egress proxies. The pods of a sandbox take the highest class
   of the entitlements of its owner. A run on a sandbox, its runner pod included, takes the run's

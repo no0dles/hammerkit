@@ -1844,14 +1844,18 @@ export class RunRegistry {
     const resumed = !!entry.resumed
     const continues = resumed && !!entry.run.startedAt && !entry.run.upAt
     entry.resumed = false
-    // the class its pods take is decided once, when it first starts, and kept from then on
-    // a run with none (null, or started before the server had classes) gets its class now; a stored
-    // class the operator removed from the list is dropped, not recomputed, until the run starts again
-    if (entry.run.priorityClass === undefined || entry.run.priorityClass === null) {
+    // the class its pods take: decided once, when a run without a class field first starts (or a
+    // record written before classes resumes), and kept after that. null means no class applies and
+    // stays null. A stored class the operator removed from the list becomes null and stays null.
+    if (entry.run.priorityClass === undefined) {
       if (this.options.priorityClassOf) {
         entry.run.priorityClass = this.options.priorityClassOf(entry.run) ?? null
       }
-    } else if (this.options.priorityClassListed && !this.options.priorityClassListed(entry.run.priorityClass)) {
+    } else if (
+      typeof entry.run.priorityClass === 'string' &&
+      this.options.priorityClassListed &&
+      !this.options.priorityClassListed(entry.run.priorityClass)
+    ) {
       entry.run.priorityClass = null
     }
     entry.run.state = 'running'
