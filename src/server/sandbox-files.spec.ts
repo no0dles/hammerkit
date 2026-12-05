@@ -15,9 +15,28 @@ import {
 } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { createRequire } from 'module'
 import { GitOutputTooLarge } from './git-checkout'
-import { EditLimits, HostSandboxFiles, SandboxFileError, SandboxFiles } from './sandbox-files'
+import { EditLimits, HostSandboxFiles, ripgrepBinary, SandboxFileError, SandboxFiles } from './sandbox-files'
 import { HostSandboxStorage } from './sandbox-storage'
+
+// The ripgrep of the dev dependency, when the server's setting names none: the search runs
+// on a machine without rg on its PATH (the sandbox of a coder) as on one that has it.
+function installedRipgrep(): string | undefined {
+  try {
+    return createRequire(join(process.cwd(), 'package.json'))('@vscode/ripgrep').rgPath as string
+  } catch {
+    return undefined
+  }
+}
+
+describe('ripgrep binary', () => {
+  it('is rg on the PATH, unless the server names another binary', () => {
+    expect(ripgrepBinary({})).toBe('rg')
+    expect(ripgrepBinary({ HAMMERKIT_RG_PATH: '' })).toBe('rg')
+    expect(ripgrepBinary({ HAMMERKIT_RG_PATH: '/opt/ripgrep/bin/rg' })).toBe('/opt/ripgrep/bin/rg')
+  })
+})
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync(
@@ -51,6 +70,26 @@ async function failure(promise: Promise<unknown>): Promise<SandboxFileError> {
 }
 
 describe('sandbox files', () => {
+  // the search runs the ripgrep of the dev dependency unless the environment names one
+  const rgBefore = process.env.HAMMERKIT_RG_PATH
+  beforeAll(() => {
+    if (process.env.HAMMERKIT_RG_PATH) {
+      return
+    }
+    const bundled = installedRipgrep()
+    if (!bundled || !existsSync(bundled)) {
+      throw new Error('no ripgrep for the search: set HAMMERKIT_RG_PATH, or install @vscode/ripgrep')
+    }
+    process.env.HAMMERKIT_RG_PATH = bundled
+  })
+  afterAll(() => {
+    if (rgBefore === undefined) {
+      delete process.env.HAMMERKIT_RG_PATH
+    } else {
+      process.env.HAMMERKIT_RG_PATH = rgBefore
+    }
+  })
+
   let root: string
   let repository: string
   let storage: HostSandboxStorage
