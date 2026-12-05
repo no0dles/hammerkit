@@ -13,7 +13,7 @@ import {
 } from './server-config'
 import { Principal } from './oauth'
 import { matchesAnyRepo, matchesRef, matchesRepo } from './repo'
-import { EntryLimit, entriesOf, entryRefusal } from '../secrets/entries'
+import { EntryLimit, entriesOf, entryRefusal, MAX_LISTED_ENTITLEMENTS } from '../secrets/entries'
 
 export interface Grant {
   // the accounts the caller has and how; `use` wins over `request` when two
@@ -202,12 +202,14 @@ export function entriesRefusal(
   grant: Pick<Grant, 'entries'>,
   catalog: { [name: string]: Account },
   account: string,
-  entries: string[]
+  entries: string[],
+  // whether the refusal says the patterns of the lists: to who may use the account, yes; to the owner of
+  // a run that waits (an approver reads it), no
+  showEntries = true
 ): string | undefined {
   const limit = entryLimitOf(grant, catalog, account)
   for (const entry of entries) {
-    // the caller is one who may use the account: the patterns they may read are theirs to see
-    const refusal = entryRefusal(limit, account, entry, true)
+    const refusal = entryRefusal(limit, account, entry, showEntries)
     if (refusal) {
       return refusal
     }
@@ -255,6 +257,11 @@ export function approverCovers(
   if (!rules?.secrets && named.every((entitlement) => accountSecretsOf(entitlement.accounts[account]) === undefined)) {
     return named.some((entitlement) => accountLevelOf(entitlement.accounts[account]) === 'use')
   }
+  // the config holds the entitlements of a listed account to the cap; above it, nobody is counted as an
+  // approver rather than counting the combinations of more (a reload keeps the same check, see server)
+  if (named.length > MAX_LISTED_ENTITLEMENTS) {
+    return false
+  }
   const sets: Entitlement[][] = []
   for (let mask = 1; mask < 1 << named.length; mask++) {
     sets.push(named.filter((_, index) => (mask & (1 << index)) !== 0))
@@ -286,13 +293,14 @@ export function refuseEntries(
   grant: Grant,
   catalog: { [name: string]: Account },
   accounts: string[],
-  entries: { [account: string]: string[] }
+  entries: { [account: string]: string[] },
+  showEntries = true
 ): string | undefined {
   for (const account of accounts) {
     if (accountLevel(grant, account) === undefined) {
       return `you may no longer use the account ${account}`
     }
-    const refusal = entriesRefusal(grant, catalog, account, entriesOf(entries, account))
+    const refusal = entriesRefusal(grant, catalog, account, entriesOf(entries, account), showEntries)
     if (refusal) {
       return refusal
     }

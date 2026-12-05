@@ -952,18 +952,9 @@ export const serverConfigSchema = z
     })
     // the approvers of an account whose list applies are counted by the combinations of the entitlements
     // that name it (see approverCovers), so there are few enough of them
-    for (const name of Object.keys(config.accounts)) {
-      const named = config.entitlements.filter((entitlement) =>
-        Object.prototype.hasOwnProperty.call(entitlement.accounts, name)
-      )
-      const listed = named.some((entitlement) => accountSecretsOf(entitlement.accounts[name]) !== undefined)
-      if ((listed || config.accounts[name].secrets) && named.length > MAX_LISTED_ENTITLEMENTS) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['accounts', name],
-          message: `${named.length} entitlements name the account ${name}, which has a secrets list: at most ${MAX_LISTED_ENTITLEMENTS} can, merge some of them`,
-        })
-      }
+    const tooMany = listedEntitlementsProblem(config.entitlements, config.accounts)
+    if (tooMany) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['entitlements'], message: tooMany })
     }
     config.sources.forEach((source, index) => {
       if (!source.secret) {
@@ -1392,4 +1383,21 @@ export function getMaxQuotaIssues(
     }
   }
   return issues
+}
+
+// The first account whose list applies (its own `secrets`, or one of its entitlements' lists) and that
+// more than MAX_LISTED_ENTITLEMENTS entitlements name: its message, or undefined when none does. Checked
+// at load, and at a reload against the accounts the server runs (see startServer's reload).
+export function listedEntitlementsProblem(
+  entitlements: Entitlement[],
+  accounts: { [name: string]: Account }
+): string | undefined {
+  for (const name of Object.keys(accounts)) {
+    const named = entitlements.filter((entitlement) => Object.prototype.hasOwnProperty.call(entitlement.accounts, name))
+    const listed = named.some((entitlement) => accountSecretsOf(entitlement.accounts[name]) !== undefined)
+    if ((listed || accounts[name].secrets) && named.length > MAX_LISTED_ENTITLEMENTS) {
+      return `${named.length} entitlements name the account ${name}, which has a secrets list: at most ${MAX_LISTED_ENTITLEMENTS} can, merge some of them`
+    }
+  }
+  return undefined
 }

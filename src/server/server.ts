@@ -56,6 +56,7 @@ import { parseWorkNetwork } from '../planner/work-network'
 import { runEnvironment } from './run-environment'
 import { handleAccounts } from './accounts-api'
 import { EntriesByAccount, entriesText } from '../secrets/entries'
+import { listedEntitlementsProblem } from './server-config'
 import { ownerGrant, ownerRefusalOf, refusedByOwner } from './owner-lists'
 import { RunRequest, runRequestSchema } from './run-request'
 import { getRetryRequest } from './run-retry'
@@ -1757,6 +1758,12 @@ export async function startServer(
           }
         }
       })
+      // the accounts that run are the ones their entitlements are counted by: a reload that drops a list
+      // of the running config, and names more entitlements on the account, is refused
+      const tooMany = listedEntitlementsProblem(next.entitlements, config.accounts)
+      if (tooMany) {
+        throw new Error(`entitlements: ${tooMany}`)
+      }
       const restart = Object.keys(next).filter(
         (key) =>
           key !== 'entitlements' &&

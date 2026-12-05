@@ -222,3 +222,16 @@ describe('approverCovers without any list', () => {
     expect(approverCovers(withUse, plain, 'ops', ['op:anything'])).toBe(true)
   })
 })
+
+describe('approverCovers above the cap', () => {
+  it('names no approver, rather than counting the combinations of more entitlements than the config allows', () => {
+    const catalog: { [name: string]: Account } = { payments: { providers: { op: { env: {} } }, secrets: [STRIPE] } }
+    // 40 entitlements that name the account with a list: the config refuses them, and the check does not loop
+    const many: Entitlement[] = Array.from({ length: 40 }, (_, index) => ({
+      subject: { iss: IDP, sub: `person${index}` },
+      accounts: { payments: { level: 'use', secrets: [STRIPE] } },
+      repos: [],
+    }))
+    expect(approverCovers(many, catalog, 'payments', ['op:op://payments/stripe-live'])).toBe(false)
+  })
+})

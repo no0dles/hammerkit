@@ -78,6 +78,8 @@ interface Api {
   approve: (id: string, sub: string, groups?: string[]) => Promise<JsonResponse>
   // the config of the file with `from` replaced by `to`, read and given to the running server
   reload: (from: string, to: string) => Promise<{ restart: string[] }>
+  // the config file rewritten by `rewrite` (of its text, with ISSUER for the issuer), read and given to the server
+  reloadRewriting: (rewrite: (text: string) => string) => Promise<{ restart: string[] }>
 }
 
 async function withApi(name: string, fn: (api: Api) => Promise<void>) {
@@ -140,6 +142,10 @@ async function withApi(name: string, fn: (api: Api) => Promise<void>) {
               throw new Error(`the config has no ${from}`)
             }
             writeFileSync(file, next)
+            return server.reload(await readServerConfig(env, file))
+          },
+          reloadRewriting: async (rewrite) => {
+            writeFileSync(file, rewrite(text).replace(/ISSUER/g, `"${idp.url}"`))
             return server.reload(await readServerConfig(env, file))
           },
         })
@@ -243,6 +249,31 @@ describe('entries of the accounts on a server', () => {
     })
   })
 
+  it('refuses a reload that drops the lists and names more than 16 entitlements on an account the server runs with a list, and keeps the old ones', async () => {
+    await withApi('entries-reload-cap', async (api) => {
+      const extra = Array.from(
+        { length: 17 },
+        (_, index) =>
+          `  - { subject: { iss: ISSUER, sub: many${index} }, accounts: { payments: use }, repos: [github.com/corp/*] }`
+      ).join('\n')
+      // without its lists the file is valid as it reads, so only the cap of the running account refuses it
+      await expect(
+        api.reloadRewriting((text) =>
+          text.replace(/, secrets: \[[^\]]*\]/g, '').replace('entitlements:\n', `entitlements:\n${extra}\n`)
+        )
+      ).rejects.toThrow(
+        /^entitlements: \d+ entitlements name the account payments, which has a secrets list: at most 16 can/
+      )
+      // the running server still gives gina what they had
+      const me = await (await api.call('GET', '/v1/me', { sub: 'gina' })).json()
+      expect(me.accounts.find((a: { name: string }) => a.name === 'payments')).toEqual({
+        name: 'payments',
+        level: 'request',
+        secrets: ['echo:pay-*'],
+      })
+    })
+  })
+
   it('shows the entries of an account in /v1/me and /v1/accounts only when a list limits them', async () => {
     await withApi('entries-accounts-output', async (api) => {
       // gina: a list of their own on payments, the account's list on reports, none on ops
@@ -297,9 +328,7 @@ describe('refuseWake', () => {
 
   it('does not wake a run whose entries its owner may no longer read', () => {
     const refused = refuseWake(config, { readable: () => true }, sleeping('dana', ['echo:pay-live']))
-    expect(refused).toBe(
-      'its owner dana may no longer run it: they may not read echo:pay-live as payments, your entries of it are echo:pay-other'
-    )
+    expect(refused).toBe('its owner dana may no longer run it: they may not read echo:pay-live as payments')
   })
 
   it('wakes a run whose entries its owner may still read', () => {

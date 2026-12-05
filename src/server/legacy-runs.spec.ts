@@ -52,9 +52,7 @@ describe('a run stored without its entries', () => {
     // dana owns nothing here: the run is alice's, with dana in no list of hers
     expect(
       refusedByOwner(config, legacy({ owner: { iss: IDP, sub: 'dana', groups: [], claims: {} } } as Partial<Run>))
-    ).toBe(
-      'its owner dana may no longer run it: they may not read echo:pay-live as payments, your entries of it are echo:pay-other'
-    )
+    ).toBe('its owner dana may no longer run it: they may not read echo:pay-live as payments')
   })
 
   it('is not refused by an owner whose list covers the entries of its plan', () => {
@@ -64,7 +62,7 @@ describe('a run stored without its entries', () => {
   it('does not wake for an owner whose list no longer covers its plan, and wakes for one whose list covers it', () => {
     const dana = legacy({ owner: { iss: IDP, sub: 'dana', groups: [], claims: {} } } as Partial<Run>)
     expect(refuseWake(config, { readable: () => true }, dana)).toBe(
-      'its owner dana may no longer run it: they may not read echo:pay-live as payments, your entries of it are echo:pay-other'
+      'its owner dana may no longer run it: they may not read echo:pay-live as payments'
     )
     const gina = legacy({ owner: { iss: IDP, sub: 'gina', groups: [], claims: {} } } as Partial<Run>)
     expect(refuseWake(config, { readable: () => true }, gina)).toBeUndefined()

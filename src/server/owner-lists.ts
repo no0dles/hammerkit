@@ -20,7 +20,8 @@ export function ownerRefusalOf(
   run: Run,
   entries: EntriesByAccount
 ): string | undefined {
-  const reason = refuseEntries(ownerGrant(config, run), config.accounts, run.accounts, entries)
+  // the owner is not the one who may see the patterns: the approver of the run, or a wake, reads this
+  const reason = refuseEntries(ownerGrant(config, run), config.accounts, run.accounts, entries, false)
   return reason && `its owner ${run.owner.sub} may no longer run it: ${reason.replace(/^you /, 'they ')}`
 }
 
