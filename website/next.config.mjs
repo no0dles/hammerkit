@@ -1,6 +1,9 @@
+import { fileURLToPath } from 'node:url';
 import { createMDX } from 'fumadocs-mdx/next';
 
-const withMDX = createMDX();
+// The generated files go next to this file, whatever directory next runs from: the
+// modules in .source import fumadocs-core, which they find in website/node_modules.
+const withMDX = createMDX({ outDir: fileURLToPath(new URL('.source', import.meta.url)) });
 
 /** @type {import('next').NextConfig} */
 const config = {
