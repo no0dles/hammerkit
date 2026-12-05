@@ -7,7 +7,8 @@ import { CiShowcase } from '@/components/home/ci-showcase';
 
 export default function HomePage() {
   return (
-    <main className="flex flex-1 flex-col">
+    // the home layout of Fumadocs is the <main> landmark, a second one is invalid
+    <div id="content" tabIndex={-1} className="flex flex-1 flex-col outline-none">
       <section>
         <div className="mx-auto flex max-w-3xl flex-col items-center px-6 pb-20 pt-24 text-center">
           <Link
@@ -73,6 +74,6 @@ export default function HomePage() {
       </div>
 
       <CiShowcase />
-    </main>
+    </div>
   );
 }
