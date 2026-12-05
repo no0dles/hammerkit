@@ -139,11 +139,11 @@ accounts:
 secret, `<provider>:<ref>`. A pattern is written the same way, and its provider has to be one of the
 account's `providers`:
 
-```yaml
+```yaml title="server.yaml"
 accounts:
   payments:
     providers:
-      op: { env: { OP_SERVICE_ACCOUNT_TOKEN: ${PAYMENTS_OP_TOKEN} } }
+      op: { env: { OP_SERVICE_ACCOUNT_TOKEN: '${PAYMENTS_OP_TOKEN}' } }
     secrets:
       - op:op://payments/stripe-*
       - op:op://payments/shared/**

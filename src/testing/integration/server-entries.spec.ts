@@ -9,6 +9,7 @@ describe('server entries of secrets (integration)', () => {
       `[${JSON.stringify(process.execPath)}, -e, "process.stdout.write(process.argv[1])", "{{ref}}"]`,
       ['runtimes: [local]'],
       [],
+      null,
       async (server, as, hash) => {
         const alice = as('alice')
         const allowed = await submit(server, alice, hash, ['deploy'])

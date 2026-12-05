@@ -34,6 +34,7 @@ describe('server entries of secrets on a kubernetes cluster (integration)', () =
             'runtimes: [docker]',
           ],
           ['    kubernetes: { secret: payments-files }'],
+          'alpine:3.21',
           async (server, as, hash) => {
             const alice = as('alice')
             const allowed = await submit(server, alice, hash, ['deploy'])

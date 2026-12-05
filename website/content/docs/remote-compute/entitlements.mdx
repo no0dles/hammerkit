@@ -68,7 +68,7 @@ An account may list the entries of its secrets it is read as (see [Limiting the 
 An entitlement can narrow that for its callers with the object form of the level and `secrets`, the
 patterns of the same syntax:
 
-```yaml
+```yaml title="server.yaml"
 entitlements:
   - subject: { iss: https://login.example.com, sub: 4f1c2b }
     accounts:

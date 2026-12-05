@@ -11,7 +11,7 @@ import { RunningServer, startServer } from '../server/server'
 
 // A build file of alice's, which reads `payments` secrets that alice may read only one of: `deploy`
 // reads `echo:pay-live`, `other` reads `echo:pay-other`. The account lists `echo:pay-*`.
-export const BUILD_FILE = [
+const BUILD_LINES = [
   'tasks:',
   '  deploy:',
   '    secrets:',
@@ -22,7 +22,14 @@ export const BUILD_FILE = [
   '      - { from: "echo:pay-other", account: payments, env: TOKEN }',
   '    cmds: [echo other]',
   '',
-].join('\n')
+]
+
+// the tasks run in containers of `image` on a cluster, which allows only docker tasks; locally they are local
+export function buildFile(image: string | null): string {
+  return BUILD_LINES.flatMap((line) =>
+    image && /^ {2}\w+:$/.test(line) ? [line, `    image: ${image}`] : [line]
+  ).join('\n')
+}
 
 // alice may read `echo:pay-live` as payments, bob every entry of it
 function serverConfig(idpUrl: string, provider: string, backend: string[], credential: string[]): string[] {
@@ -67,6 +74,8 @@ export async function withServer(
   provider: string,
   backend: string[],
   credential: string[],
+  // the image of the tasks of the build file: a cluster runs container tasks only, so it names one there
+  image: string | null,
   fn: (server: RunningServer, as: (sub: string) => Caller, hash: string) => Promise<void>
 ): Promise<void> {
   const key = createTestKey('ES256', 'k1')
@@ -96,10 +105,11 @@ export async function withServer(
         const published = await fetch(`${server.url}/v1/definitions`, {
           method: 'POST',
           headers: { authorization: `Bearer ${alice.token}`, 'content-type': 'application/json' },
-          body: JSON.stringify({ files: { '.hammerkit.yaml': BUILD_FILE } }),
+          body: JSON.stringify({ files: { '.hammerkit.yaml': buildFile(image) } }),
         })
         if (published.status !== 201) {
-          throw new Error(`could not publish the build file: ${published.status}`)
+          const body = await published.text()
+          throw new Error(`could not publish the build file: ${published.status} ${body}`)
         }
         const { hash }: { hash: string } = (await published.json()) as any
         await fn(server, as, hash)
