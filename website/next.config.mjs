@@ -15,6 +15,7 @@ const config = {
   // reads only below its root, which it takes from the nearest lockfile: the one of the
   // repository, or website/'s own where the root lockfile isn't there (a preview).
   turbopack: { root: fileURLToPath(new URL('..', import.meta.url)) },
+  env: { CHANGELOG_PATH: fileURLToPath(new URL('../CHANGELOG.md', import.meta.url)) },
   images: { unoptimized: true },
 };
 

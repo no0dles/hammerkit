@@ -1,9 +1,10 @@
 import { generateOGImage } from 'fumadocs-ui/og';
 import { appName } from '@/lib/shared';
 
-export const dynamic = 'force-static';
+export const revalidate = false;
 
 // The preview image of the landing page, in the same style as the ones of the docs pages.
+// The path ends in .png: a static export writes a route handler as a file of that name.
 export function GET() {
   return generateOGImage({
     title: 'Wait less. Build more.',

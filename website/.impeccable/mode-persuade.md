@@ -1,3 +1,5 @@
+<!-- From Impeccable (https://github.com/pbakaus/impeccable, commit fd00b34e), Apache-2.0, Copyright 2025 Paul Bakaus. See ./LICENSE. -->
+
 # Persuade and Experience
 
 `impeccable concept-seed --mode persuade` (or `experience`) prints the two sections below as its MODE RULES block. On these surfaces the design is what the visitor judges, so the world may own and structure the page.
