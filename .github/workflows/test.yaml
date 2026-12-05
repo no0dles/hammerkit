@@ -197,7 +197,7 @@ jobs:
       - name: Set up hammerkit and the shared cache
         uses: ./.github/actions/hammerkit
         with:
-          tasks: test:docker:unit test:${{ matrix.suite }}
+          tasks: ${{ matrix.suite == 'docker' && 'test:docker:unit test:docker:containers' || 'test:kubernetes' }}
       # The suite is a hammerkit task: when this tree was already tested green, the
       # pull above restored its result, and the cluster and registry below are not
       # worth starting. Without a reachable cache this is always a miss, so the job
@@ -253,6 +253,7 @@ jobs:
       # so they need its node_modules: a plain npm ci here, not a hammerkit task (a task
       # in an image leaves its node_modules in its own volume, see .hammerkit.yaml).
       - name: Install npm packages on the runner
+        if: steps.plan.outputs.hit != 'true'
         run: npm ci --no-audit --no-fund
       # Inside the task, the docker suite runs its unit specs (two files at a time)
       # next to the specs that use Docker (one file at a time, they share one
@@ -265,7 +266,7 @@ jobs:
       - name: Share the result
         uses: ./.github/actions/hammerkit-push
         with:
-          tasks: test:docker:unit test:${{ matrix.suite }}
+          tasks: ${{ matrix.suite == 'docker' && 'test:docker:unit test:docker:containers' || 'test:kubernetes' }}
       # The coverage job below merges the reports of both suites.
       # docker has two reports (docker-unit and docker), kubernetes one
       - name: Keep the coverage reports

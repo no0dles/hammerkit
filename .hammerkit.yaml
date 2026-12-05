@@ -42,7 +42,6 @@ services:
       - dashboard/src
       - dashboard/tsconfig.json
       - dashboard/vite.config.ts
-      - dashboard/eslint.config.js
       - src
     envs:
       HAMMERKIT_MOCK: '1'
@@ -59,7 +58,7 @@ services:
     src:
       - website/app
       - website/components
-      - website/content
+      - website/content/docs
       - website/lib
       - website/public
       - website/next.config.mjs
@@ -291,6 +290,7 @@ tasks:
       - vitest.config.ts
       - .hammerkit.yaml
       - package.json
+      - package-lock.json
       - README.md
     envs:
       # the flags the specs and vitest read; part of the cache key, so a run
@@ -331,6 +331,7 @@ tasks:
       - vitest.config.ts
       - .hammerkit.yaml
       - package.json
+      - package-lock.json
       - README.md
     generates:
       - coverage/docker-unit
@@ -359,6 +360,7 @@ tasks:
       - tsconfig.json
       - vitest.config.ts
       - package.json
+      - package-lock.json
       - README.md
     generates:
       - coverage/docker
@@ -398,6 +400,7 @@ tasks:
       - tsconfig.json
       - vitest.config.ts
       - package.json
+      - package-lock.json
       - README.md
       # the image of the pod of a sandbox's files is built from it
       - Dockerfile

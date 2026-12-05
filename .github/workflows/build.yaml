@@ -34,14 +34,19 @@ jobs:
       # The published package is an allowlist (`files` in package.json): install
       # the packed tarball like a user would and run it, so a missing file fails
       # here instead of after a release. The pack task packs with --ignore-scripts
-      # (its dependencies built dist already); `store` puts its tarball back on the
-      # runner, with the path it has in the task (pack/hammerkit-*.tgz).
+      # (its dependencies built dist already). `store` writes the outputs of the tasks
+      # labelled release=pack to $RUNNER_TEMP/store, one folder per task. Each output is a
+      # plain (not gzipped) tar of its path: pack's is pack-generates.tgz, and its entries
+      # start at pack/, so extracting it in the workspace puts pack/hammerkit-*.tgz there.
+      # Other archives in that folder may be empty, so the step picks pack's own file by
+      # name and skips empty ones.
       - name: Pack the package
         run: hammerkit run pack --no-summary
       - name: Get the packed tarball
         run: |
           hammerkit store "$RUNNER_TEMP/store" -f release=pack
-          find "$RUNNER_TEMP/store" -name '*.tgz' -exec tar -xzf {} \;
+          find "$RUNNER_TEMP/store" -name 'pack-generates.tgz' -size +0c -exec tar -xf {} -C "$GITHUB_WORKSPACE" \;
+          ls pack/hammerkit-*.tgz
       - name: Smoke test the packed package
         run: |
           npm install -g "$GITHUB_WORKSPACE"/pack/hammerkit-*.tgz
