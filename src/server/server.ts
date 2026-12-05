@@ -25,7 +25,7 @@ import {
   mayRun,
   sandboxPushBranches,
   SubmittedSource,
-  usesAccountForEntries,
+  approverCovers,
 } from './policy'
 import { cachePushOf, cacheRegistriesOf } from './cache-push'
 import { matchesAnyRepo } from './repo'
@@ -928,8 +928,7 @@ async function startRun(
     catalog: config.accounts,
     source: submitted,
     // an approver covers the entries the run reads as the account, or nobody can approve it
-    approvable: (account, entries) =>
-      config.entitlements.some((entitlement) => usesAccountForEntries(entitlement, config.accounts, account, entries)),
+    approvable: (account, entries) => approverCovers(config.entitlements, config.accounts, account, entries, principal),
     readable: (repo) => repos.readable(repo),
     onBranches,
     entries: planned.entries,

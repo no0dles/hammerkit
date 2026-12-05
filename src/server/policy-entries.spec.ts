@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Principal } from './oauth'
-import { decideRun, getGrant, Grant, refuseEntries, RunDecisionInput, usesAccountForEntries } from './policy'
+import { approverCovers, decideRun, getGrant, Grant, refuseEntries, RunDecisionInput } from './policy'
 import { Account, Entitlement } from './server-config'
 
 const IDP = 'https://idp.corp'
@@ -81,7 +81,6 @@ describe('decideRun and the entries an account reads', () => {
 
   it('refuses a ref with an empty level for an account with a list', () => {
     const refused = decideRun(input({ entries: { payments: ['op:op://payments//stripe-1'] } }))
-    expect(refused).toMatchObject({ type: 'refuse', status: 403 })
     expect(refused).toEqual({
       type: 'refuse',
       status: 403,
@@ -107,25 +106,51 @@ describe('decideRun and the entries an account reads', () => {
   })
 })
 
-describe('usesAccountForEntries', () => {
-  const entitlement: Entitlement = {
-    subject: { iss: IDP, sub: 'alice' },
-    accounts: { payments: { level: 'use', secrets: [STRIPE] } },
-    repos: [],
+describe('approverCovers', () => {
+  const catalog: { [name: string]: Account } = {
+    payments: { providers: { op: { env: {} } }, secrets: [STRIPE, CARDS] },
   }
-  const catalog: { [name: string]: Account } = { payments: { providers: { op: { env: {} } }, secrets: [STRIPE] } }
+  const LIVE = 'op:op://payments/stripe-live'
+  const CARD = 'op:op://payments/cards-1'
 
-  it('covers the entries its list and the list of the account allow', () => {
-    expect(usesAccountForEntries(entitlement, catalog, 'payments', ['op:op://payments/stripe-live'])).toBe(true)
-    expect(usesAccountForEntries(entitlement, catalog, 'payments', ['op:op://payments/cards-1'])).toBe(false)
-    expect(usesAccountForEntries(entitlement, catalog, 'payments', [])).toBe(true)
+  it('covers the entries the list of its approver and the account allow', () => {
+    const entitlements: Entitlement[] = [
+      { subject: { iss: IDP, sub: 'alice' }, accounts: { payments: { level: 'use', secrets: [STRIPE] } }, repos: [] },
+    ]
+    expect(approverCovers(entitlements, catalog, 'payments', [LIVE])).toBe(true)
+    expect(approverCovers(entitlements, catalog, 'payments', [CARD])).toBe(false)
+    expect(approverCovers(entitlements, catalog, 'payments', [])).toBe(true)
   })
 
-  it('does not cover what it only requests, nor an account it does not name', () => {
-    const requests: Entitlement = { ...entitlement, accounts: { payments: 'request' } }
-    expect(usesAccountForEntries(requests, catalog, 'payments', [])).toBe(false)
-    expect(usesAccountForEntries(entitlement, catalog, 'other', [])).toBe(false)
-    expect(usesAccountForEntries(entitlement, catalog, 'constructor', [])).toBe(false)
+  it('counts the union of two entitlements of one person, which cover the entries together and not apart', () => {
+    const entitlements: Entitlement[] = [
+      { subject: { iss: IDP, sub: 'frank' }, accounts: { payments: { level: 'use', secrets: [STRIPE] } }, repos: [] },
+      { group: { iss: IDP, name: 'leads' }, accounts: { payments: { level: 'use', secrets: [CARDS] } }, repos: [] },
+    ]
+    // each entitlement alone covers one of the two entries only
+    expect(approverCovers(entitlements.slice(0, 1), catalog, 'payments', [LIVE, CARD])).toBe(false)
+    expect(approverCovers(entitlements.slice(1), catalog, 'payments', [LIVE, CARD])).toBe(false)
+    // one person matches both, so their union covers both
+    expect(approverCovers(entitlements, catalog, 'payments', [LIVE, CARD])).toBe(true)
+  })
+
+  it('does not count two entitlements of two different people as one approver', () => {
+    const entitlements: Entitlement[] = [
+      { subject: { iss: IDP, sub: 'frank' }, accounts: { payments: { level: 'use', secrets: [STRIPE] } }, repos: [] },
+      { subject: { iss: IDP, sub: 'hank' }, accounts: { payments: { level: 'use', secrets: [CARDS] } }, repos: [] },
+    ]
+    expect(approverCovers(entitlements, catalog, 'payments', [LIVE, CARD])).toBe(false)
+  })
+
+  it('does not count an entitlement that only requests the account, nor one that names no list when the account has one', () => {
+    const requests: Entitlement[] = [
+      { subject: { iss: IDP, sub: 'alice' }, accounts: { payments: 'request' }, repos: [] },
+    ]
+    expect(approverCovers(requests, catalog, 'payments', [])).toBe(false)
+    // the account's own list still applies to an approver whose entitlement names none
+    const open: Entitlement[] = [{ subject: { iss: IDP, sub: 'alice' }, accounts: { payments: 'use' }, repos: [] }]
+    expect(approverCovers(open, catalog, 'payments', ['op:op://other/x'])).toBe(false)
+    expect(approverCovers(open, catalog, 'payments', [LIVE])).toBe(true)
   })
 })
 
@@ -161,5 +186,24 @@ describe('refuseEntries', () => {
     expect(
       refuseEntries(grant({ payments: 'use' }), catalog, ['payments'], { payments: ['op:op://payments/stripe-live'] })
     ).toBeUndefined()
+  })
+})
+
+describe('approverCovers and the requester', () => {
+  const catalog: { [name: string]: Account } = {
+    payments: { providers: { op: { env: {} } }, secrets: [STRIPE, CARDS] },
+  }
+  // gina asks for payments (request, no list) and leads may use them with the cards only
+  const entitlements: Entitlement[] = [
+    { subject: { iss: IDP, sub: 'gina' }, accounts: { payments: 'request' }, repos: [] },
+    { group: { iss: IDP, name: 'leads' }, accounts: { payments: { level: 'use', secrets: [CARDS] } }, repos: [] },
+  ]
+  const ENTRY = 'op:op://payments/stripe-live'
+
+  it('does not count the requester as an approver of their own request, through a group they are in', () => {
+    // gina in leads would cover the stripe entries, but she decides nothing of her own run
+    expect(approverCovers(entitlements, catalog, 'payments', [ENTRY], { iss: IDP, sub: 'gina' })).toBe(false)
+    // asked by somebody else, gina in leads is an approver who may decide it, as a person of another run
+    expect(approverCovers(entitlements, catalog, 'payments', [ENTRY], { iss: IDP, sub: 'ivy' })).toBe(true)
   })
 })

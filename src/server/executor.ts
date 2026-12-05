@@ -22,7 +22,7 @@ import {
 } from './runs'
 import { PlanContext, planRun, refuseArguments } from './run-plan'
 import { PlanPolicy } from './plan'
-import { entriesOf } from './entries'
+import { entriesOf, entryRefusal } from './entries'
 import { FileChanges } from '../runtime/runtime'
 import { SandboxRegistry } from './sandboxes'
 import { SandboxAttachment, SandboxClaim } from './sandbox-storage'
@@ -392,8 +392,21 @@ export class HostExecutor implements RunExecutor {
     }
     // and no entry of a secret of them but the ones it was admitted for (see ./entries)
     for (const [account, entries] of Object.entries(planned.entries)) {
+      if (!run.entries) {
+        // a run submitted before its entries were stored has none admitted: its entries are checked
+        // against the account's own list and the refused refs, the caller's lists are not known here
+        const accountEntries = planning.policy.accountEntries ?? {}
+        const own = Object.prototype.hasOwnProperty.call(accountEntries, account) ? accountEntries[account] : null
+        for (const entry of entries) {
+          const refusal = entryRefusal({ account: own, caller: null }, account, entry)
+          if (refusal) {
+            throw new Error(refusal)
+          }
+        }
+        continue
+      }
       const notAdmitted = entries.filter((entry) => !entriesOf(run.entries, account).includes(entry))
-      if (run.entries && notAdmitted.length > 0) {
+      if (notAdmitted.length > 0) {
         throw new Error(`the run would read ${notAdmitted.join(', ')} as ${account}, which it was not admitted for`)
       }
     }

@@ -214,24 +214,72 @@ export function entriesRefusal(
   return undefined
 }
 
-// Whether one entitlement alone lets its holder approve a run that reads these entries as an
-// account: it uses the account, and its own list and the account's cover every entry. Approvers
-// are counted one entitlement at a time here, which is never more than what they may approve.
-export function usesAccountForEntries(
-  entitlement: Entitlement,
+// The entitlements one person can match at once: the same issuer, one subject, and claims that do not
+// give a claim two values. A person who matches several of them has the union of their lists, as
+// getGrant gives it.
+function sameApprover(a: Entitlement, b: Entitlement): boolean {
+  if ((a.subject ?? a.group ?? a.claims)?.iss !== (b.subject ?? b.group ?? b.claims)?.iss) {
+    return false
+  }
+  if (a.subject && b.subject && a.subject.sub !== b.subject.sub) {
+    return false
+  }
+  if (a.claims && b.claims) {
+    return Object.entries(a.claims.match).every(
+      ([name, value]) =>
+        !Object.prototype.hasOwnProperty.call(b.claims?.match ?? {}, name) || b.claims?.match[name] === value
+    )
+  }
+  return true
+}
+
+// Above this many entitlements that name an account, the sets one person may match are not listed one
+// by one: all of them count as one approver, which can allow an approval that no single person has.
+const MAX_APPROVER_SETS = 16
+
+// Whether the approvers of an account can cover these entries, the rule of decision 6: one person who
+// uses the account (a `use` entitlement among the ones they match) and whose lists, with the account's
+// own, cover every entry. The 409 of a request nobody can approve and the approval itself count the
+// same way, so a request is never refused for want of an approver who could approve it.
+export function approverCovers(
+  entitlements: Entitlement[],
   catalog: { [name: string]: Account },
   account: string,
-  entries: string[]
+  entries: string[],
+  // who asks for the run: a set that names their own subject is them, and nobody decides their own run,
+  // so such a set is no approver
+  requester?: Pick<Principal, 'iss' | 'sub'>
 ): boolean {
-  if (!Object.prototype.hasOwnProperty.call(entitlement.accounts, account)) {
-    return false
+  const named = entitlements.filter((entitlement) =>
+    Object.prototype.hasOwnProperty.call(entitlement.accounts, account)
+  )
+  const rules = Object.prototype.hasOwnProperty.call(catalog, account) ? catalog[account] : undefined
+  const sets: Entitlement[][] = []
+  if (named.length > MAX_APPROVER_SETS) {
+    sets.push(named)
+  } else {
+    for (let mask = 1; mask < 1 << named.length; mask++) {
+      sets.push(named.filter((_, index) => (mask & (1 << index)) !== 0))
+    }
   }
-  const value = entitlement.accounts[account]
-  if (accountLevelOf(value) !== 'use') {
-    return false
-  }
-  const grant = { entries: { [account]: accountSecretsOf(value) ?? null } }
-  return entriesRefusal(grant, catalog, account, entries) === undefined
+  return sets.some((members) => {
+    if (!members.some((member) => accountLevelOf(member.accounts[account]) === 'use')) {
+      return false
+    }
+    if (
+      requester &&
+      members.some((member) => member.subject?.iss === requester.iss && member.subject?.sub === requester.sub)
+    ) {
+      return false
+    }
+    if (!members.every((a) => members.every((b) => sameApprover(a, b)))) {
+      return false
+    }
+    const lists = members.map((member) => accountSecretsOf(member.accounts[account]))
+    const caller = lists.some((list) => list === undefined) ? null : [...new Set(lists.flatMap((list) => list ?? []))]
+    const limit: EntryLimit = { account: rules?.secrets ?? null, caller }
+    return entries.every((entry) => entryRefusal(limit, account, entry) === undefined)
+  })
 }
 
 // Why a run that waits for an approval, or sleeps, no longer fits what its owner may now do: an

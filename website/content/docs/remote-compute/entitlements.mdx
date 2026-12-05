@@ -147,7 +147,7 @@ and `ref` when the config does not say):
 ```
 
 `secrets` is there only when a list limits the entries the caller may read the account as, the caller's
-own or the account's. Without it every entry is allowed. `remote accounts` prints it as `entries:`.
+own or the account's. When both lists apply, `secrets` shows the caller's, and the account's own list still applies on top: an entry has to pass both. Without `secrets` every entry is allowed. `remote accounts` prints it as `entries:`.
 
 ## Approvals
 
