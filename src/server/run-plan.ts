@@ -1,3 +1,4 @@
+import { entriesOfPlan } from '../secrets/entries'
 import { Environment } from '../executer/environment'
 import { LabelValues } from '../executer/label-values'
 import { WorkScope } from '../executer/work-scope'
@@ -60,25 +61,8 @@ export interface PlannedRun {
   plan: InspectedBundle['plan']
   // the accounts they use
   accounts: string[]
-  // per account, the entries (`<provider>:<ref>`) of the secrets read as it (see ./entries)
+  // per account, the entries (`<provider>:<ref>`) of the secrets read as it (see secrets/entries)
   entries: { [account: string]: string[] }
-}
-
-// The entries each account reads in a plan, sorted: the `from` of every secret read as it
-function entriesByAccount(plan: PlannedRun['plan']): PlannedRun['entries'] {
-  const entries: PlannedRun['entries'] = {}
-  for (const entry of Object.values(plan)) {
-    for (const secret of entry.secrets) {
-      if (!secret.account) {
-        continue
-      }
-      const known = Object.prototype.hasOwnProperty.call(entries, secret.account) ? entries[secret.account] : []
-      if (!known.includes(secret.from)) {
-        entries[secret.account] = [...known, secret.from].sort()
-      }
-    }
-  }
-  return entries
 }
 
 /**
@@ -99,7 +83,7 @@ export async function planRun(
   return {
     plan,
     accounts: [...new Set(Object.values(plan).flatMap((entry) => entry.accounts))].sort(),
-    entries: entriesByAccount(plan),
+    entries: entriesOfPlan(plan),
   }
 }
 

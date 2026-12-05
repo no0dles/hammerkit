@@ -15,7 +15,7 @@ import {
 } from '../schema/build-file-secret-provider-schema'
 import { SecretCatalog } from '../secrets/secret-catalog'
 import { isRepoPattern } from './repo'
-import { ENTRY, isEntryPatternRefused, splitEntry } from './entries'
+import { ENTRY, isEntryPatternRefused, MAX_LISTED_ENTITLEMENTS, splitEntry } from '../secrets/entries'
 import { exceedsNetwork, formatNetwork, limitNetwork, parseWorkNetwork } from '../planner/work-network'
 import { parseRegistryReference } from '../cache/backends/registry/registry-reference'
 
@@ -950,6 +950,21 @@ export const serverConfigSchema = z
         })
       }
     })
+    // the approvers of an account whose list applies are counted by the combinations of the entitlements
+    // that name it (see approverCovers), so there are few enough of them
+    for (const name of Object.keys(config.accounts)) {
+      const named = config.entitlements.filter((entitlement) =>
+        Object.prototype.hasOwnProperty.call(entitlement.accounts, name)
+      )
+      const listed = named.some((entitlement) => accountSecretsOf(entitlement.accounts[name]) !== undefined)
+      if ((listed || config.accounts[name].secrets) && named.length > MAX_LISTED_ENTITLEMENTS) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['accounts', name],
+          message: `${named.length} entitlements name the account ${name}, which has a secrets list: at most ${MAX_LISTED_ENTITLEMENTS} can, merge some of them`,
+        })
+      }
+    }
     config.sources.forEach((source, index) => {
       if (!source.secret) {
         return

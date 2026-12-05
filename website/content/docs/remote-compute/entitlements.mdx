@@ -226,7 +226,9 @@ An approver covers an account only when their own entries of it hold every entry
 account. A request nobody covers is refused with `409` when it is submitted. A run that waits for an
 approval is checked again against its submitter's lists when it is approved, and fails when it no
 longer fits. A sleeping service is checked the same way when it wakes, and does not wake when it no
-longer fits.
+longer fits. A run stored before its entries were recorded is checked the same way, on the entries its
+plan reads. The rule for who may approve, and the `409`, are described in
+[Limiting the entries](/docs/remote-compute/accounts#limiting-the-entries).
 
 ## Changing entitlements
 

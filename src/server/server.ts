@@ -55,7 +55,8 @@ import { runPlanningEnvironment } from './run-source-environment'
 import { parseWorkNetwork } from '../planner/work-network'
 import { runEnvironment } from './run-environment'
 import { handleAccounts } from './accounts-api'
-import { entriesText } from './entries'
+import { EntriesByAccount, entriesText } from '../secrets/entries'
+import { ownerGrant, ownerRefusalOf, refusedByOwner } from './owner-lists'
 import { RunRequest, runRequestSchema } from './run-request'
 import { getRetryRequest } from './run-retry'
 import { HttpError, readJson, RETRY_HEADER, send } from './http'
@@ -499,12 +500,7 @@ export function refuseWake(config: ServerConfig, repos: Pick<RepoAccess, 'readab
   if (run.source.type !== 'ref') {
     return 'a run from a sandbox does not wake'
   }
-  const grant = getGrant(config.entitlements, {
-    iss: run.owner.iss,
-    sub: run.owner.sub,
-    groups: run.owner.groups ?? [],
-    claims: run.owner.claims ?? {},
-  })
+  const grant = ownerGrant(config, run)
   const decision = decideRun({
     grant,
     accounts: run.accounts,
@@ -515,14 +511,17 @@ export function refuseWake(config: ServerConfig, repos: Pick<RepoAccess, 'readab
     readable: (repo) => repos.readable(repo),
     // a run with a commit was checked at submit and stays pinned to it: no second check here
     commitPinned: run.source.commit !== undefined,
-    // the entries it was admitted for, checked again against the lists its owner has now
-    entries: run.entries,
   })
   if (decision.type === 'refuse') {
     return `its owner ${run.owner.sub} may no longer run it: ${decision.error.replace(/^you /, 'they ')}`
   }
   if (decision.type === 'approval') {
     return `its owner ${run.owner.sub} may only request ${decision.accounts.join(', ')} now, start it again`
+  }
+  // the entries it reads, checked against the lists its owner has now (the same check as an approval's)
+  const lists = refusedByOwner(config, run)
+  if (lists) {
+    return lists
   }
   if (run.up?.endpoints.length && endpointLevel(grant, run.source.repo) !== 'publish') {
     return `its owner ${run.owner.sub} may no longer publish endpoints of ${run.source.repo}`
@@ -1512,6 +1511,8 @@ export async function startServer(
       syncFailed: (runId: string): void => sandboxSync.failed(runId),
     },
     localTasksOnHost,
+    // what the owner of a run stored without its entries may read now, see RunExecutor
+    ownerRefusal: (run: Run, entries: EntriesByAccount) => ownerRefusalOf(config, run, entries),
     // the registry a trusted run writes its cache to, with the password of this server's environment
     cachePush: (run: Run) => cachePushOf(run, config, environment.processEnvs),
     cacheRegistries: cacheRegistriesOf(config),

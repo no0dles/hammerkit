@@ -207,3 +207,18 @@ describe('approverCovers and the requester', () => {
     expect(approverCovers(entitlements, catalog, 'payments', [ENTRY], { iss: IDP, sub: 'ivy' })).toBe(true)
   })
 })
+
+describe('approverCovers without any list', () => {
+  // an account with no `secrets`, and no entitlement that gives it one: an approver is anybody who uses it
+  const plain: { [name: string]: Account } = { ops: { providers: { op: { env: {} } } } }
+  const requests: Entitlement[] = [{ subject: { iss: IDP, sub: 'alice' }, accounts: { ops: 'request' }, repos: [] }]
+
+  it('gives the answer of the rule it always had: nobody without a use, and anybody with one', () => {
+    expect(approverCovers(requests, plain, 'ops', ['op:anything'])).toBe(false)
+    const withUse: Entitlement[] = [
+      ...requests,
+      { subject: { iss: IDP, sub: 'bob' }, accounts: { ops: { level: 'use' } }, repos: [] },
+    ]
+    expect(approverCovers(withUse, plain, 'ops', ['op:anything'])).toBe(true)
+  })
+})

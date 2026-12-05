@@ -29,7 +29,7 @@ import { exceedsNetwork, formatNetwork, isLimitedNetwork, toNetworkSchema, WorkN
 import { RUN_SOURCE_ENVS } from '../environment/run-source-envs'
 import { requireReadableSecrets } from '../secrets/prefetch-secrets'
 import { parseRegistryReference, RegistryReference } from '../cache/backends/registry/registry-reference'
-import { entryRefusal } from './entries'
+import { accountListOf, entryRefusal } from '../secrets/entries'
 
 export class DefinitionError extends Error {}
 
@@ -520,9 +520,8 @@ function findItemPolicyProblems(item: Item, policy: PlanPolicy, root: string): s
       }
     }
     if (source.type === 'provider' && policy.accountEntries) {
-      const own = Object.prototype.hasOwnProperty.call(policy.accountEntries, source.account)
-        ? policy.accountEntries[source.account]
-        : null
+      // a publisher may not use the account: the refusal names the entry and the account, not its list
+      const own = accountListOf(policy.accountEntries, source.account)
       const refusal = entryRefusal({ account: own, caller: null }, source.account, `${source.provider}:${source.ref}`)
       if (refusal) {
         problems.push(`${item.name}: the secret ${describeSecret(secret).target}: ${refusal}`)

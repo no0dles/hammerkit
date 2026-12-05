@@ -1,6 +1,6 @@
 import { Environment } from '../executer/environment'
 import { SecretProviderBinding, createSecretProvider } from './secret-provider'
-import { entriesOf } from '../server/entries'
+import { entriesOf } from './entries'
 
 interface FetchedValue {
   promise: Promise<string>
@@ -33,10 +33,10 @@ export function fetchProviderValue(
     return Promise.reject(new Error(`the run may not read secrets as ${binding.account.name}`))
   }
   // the entries the run was admitted for, before any read (see ../server/entries)
-  const entry = `${binding.definition.name}:${ref}`
+  const admittedEntry = `${binding.definition.name}:${ref}`
   const admitted = environment.hosted?.entries
-  if (admitted && !entriesOf(admitted, binding.account.name).includes(entry)) {
-    return Promise.reject(new Error(`the run may not read ${entry} as ${binding.account.name}`))
+  if (admitted && !entriesOf(admitted, binding.account.name).includes(admittedEntry)) {
+    return Promise.reject(new Error(`the run may not read ${admittedEntry} as ${binding.account.name}`))
   }
   let values = runs.get(environment)
   if (!values) {

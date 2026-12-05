@@ -2,7 +2,7 @@ import { randomBytes } from 'crypto'
 import { displayName, Principal } from './oauth'
 import type { RunOptions } from './run-request'
 import type { TaskPlan } from './plan'
-import { entriesOf } from './entries'
+import { admittedEntries, entriesOf } from '../secrets/entries'
 import { COMMAND_ID_PATTERN, CommandRecord, MAX_OUTPUT_COMMANDS } from '../executer/runner-commands'
 import type { RunStore } from './run-store'
 import { LogIndex } from './run-logs'
@@ -1630,7 +1630,7 @@ export class RunRegistry {
   // whether the decider covers an account of the run: the entries the run reads as it are the ones
   // they must be allowed to read
   private covers(entry: Entry, account: string, canDecide: AccountCheck): boolean {
-    return canDecide(account, entriesOf(entry.run.entries, account))
+    return canDecide(account, entriesOf(admittedEntries(entry.run), account))
   }
 
   private expire(entry: Entry): void {

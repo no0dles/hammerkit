@@ -20,9 +20,9 @@ import {
   RunExecutor,
   RunPhaseName,
 } from './runs'
-import { PlanContext, planRun, refuseArguments } from './run-plan'
+import { PlanContext, PlannedRun, planRun, refuseArguments } from './run-plan'
 import { PlanPolicy } from './plan'
-import { entriesOf, entryRefusal } from './entries'
+import { accountListOf, EntriesByAccount, entriesOf, entryRefusal } from '../secrets/entries'
 import { FileChanges } from '../runtime/runtime'
 import { SandboxRegistry } from './sandboxes'
 import { SandboxAttachment, SandboxClaim } from './sandbox-storage'
@@ -70,10 +70,50 @@ export function defaultWorker(): string[] | undefined {
   return existsSync(entry) ? [process.execPath, entry, 'server-run'] : undefined
 }
 
+// What the owner of a run may read now, as the server answers it: undefined when nothing is refused
+export type OwnerRefusal = (run: Run, entries: EntriesByAccount) => string | undefined
+
+// What a run reads must be what it was admitted for. A run stored with its entries is checked against
+// them. A run stored without them (submitted before its entries were stored) is checked against the
+// account's own list and the refused refs, and then against its owner's lists as they are now, so that
+// no list is skipped. Without any list this refuses nothing.
+export function refuseUnadmittedEntries(
+  run: Run,
+  planned: PlannedRun,
+  policy: PlanPolicy,
+  ownerRefusal?: OwnerRefusal
+): void {
+  for (const [account, entries] of Object.entries(planned.entries)) {
+    if (run.entries) {
+      const notAdmitted = entries.filter((entry) => !entriesOf(run.entries, account).includes(entry))
+      if (notAdmitted.length > 0) {
+        throw new Error(`the run would read ${notAdmitted.join(', ')} as ${account}, which it was not admitted for`)
+      }
+      continue
+    }
+    // no patterns are said here: the caller may not see the account's list
+    const own = accountListOf(policy.accountEntries, account)
+    for (const entry of entries) {
+      const refusal = entryRefusal({ account: own, caller: null }, account, entry)
+      if (refusal) {
+        throw new Error(refusal)
+      }
+    }
+  }
+  if (!run.entries && ownerRefusal) {
+    const refusal = ownerRefusal(run, planned.entries)
+    if (refusal) {
+      throw new Error(refusal)
+    }
+  }
+}
+
 export interface HostExecutorOptions {
   definitions: DefinitionStore
   // how build files are read: the environment of a run, the accounts of the operator
   planning: PlanContext
+  // what the owner of a run may read now, checked for a run stored without its entries
+  ownerRefusal?: OwnerRefusal
   // the repositories runs get their code from
   repos: RepoAccess
   // where the working directory of each run is made
@@ -390,26 +430,8 @@ export class HostExecutor implements RunExecutor {
     if (extra.length > 0) {
       throw new Error(`the run would use ${extra.join(', ')}, which it was not admitted for`)
     }
-    // and no entry of a secret of them but the ones it was admitted for (see ./entries)
-    for (const [account, entries] of Object.entries(planned.entries)) {
-      if (!run.entries) {
-        // a run submitted before its entries were stored has none admitted: its entries are checked
-        // against the account's own list and the refused refs, the caller's lists are not known here
-        const accountEntries = planning.policy.accountEntries ?? {}
-        const own = Object.prototype.hasOwnProperty.call(accountEntries, account) ? accountEntries[account] : null
-        for (const entry of entries) {
-          const refusal = entryRefusal({ account: own, caller: null }, account, entry)
-          if (refusal) {
-            throw new Error(refusal)
-          }
-        }
-        continue
-      }
-      const notAdmitted = entries.filter((entry) => !entriesOf(run.entries, account).includes(entry))
-      if (notAdmitted.length > 0) {
-        throw new Error(`the run would read ${notAdmitted.join(', ')} as ${account}, which it was not admitted for`)
-      }
-    }
+    // what the run reads is what it was admitted for, see refuseUnadmittedEntries
+    refuseUnadmittedEntries(run, planned, planning.policy, this.options.ownerRefusal)
     const refused = refuseArguments(run, planned.plan, policy)
     if (refused) {
       throw new Error(refused)

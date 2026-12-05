@@ -13,7 +13,7 @@ import { KubernetesInstance } from './kubernetes-instance'
 import { getItemLabels, getResourceName } from './resources'
 import { getContainerSecurity } from './job-placement'
 import { formatNetwork, getEffectiveNetwork, WorkNetwork } from '../planner/work-network'
-import { entriesOf } from '../server/entries'
+import { entriesOf } from '../secrets/entries'
 
 // Where the values are in the pod (an in-memory volume), and where the init container
 // of a secret finds the credential of its account

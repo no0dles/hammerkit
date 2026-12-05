@@ -2,22 +2,11 @@ import { IncomingMessage, ServerResponse } from 'http'
 import { z } from 'zod'
 import { readJson, send } from './http'
 import { Principal, quote } from './oauth'
-import { canUse, entriesRefusal, getGrant, refuseEntries } from './policy'
-import { entriesOf } from './entries'
+import { canUse, entriesRefusal, getGrant } from './policy'
+import { refusedByOwner } from './owner-lists'
+import { admittedEntries, entriesOf } from '../secrets/entries'
 import { RUN_ID_PATTERN, Run, RunRegistry } from './runs'
 import { ServerConfig } from './server-config'
-
-// Why a run waiting for an approval no longer fits what its owner may do now, see refuseEntries
-function refusedByOwner(config: ServerConfig, run: Run): string | undefined {
-  const owner = getGrant(config.entitlements, {
-    iss: run.owner.iss,
-    sub: run.owner.sub,
-    groups: run.owner.groups ?? [],
-    claims: run.owner.claims ?? {},
-  })
-  const reason = refuseEntries(owner, config.accounts, run.accounts, run.entries ?? {})
-  return reason && `its owner ${run.owner.sub} may no longer run it: ${reason.replace(/^you /, 'they ')}`
-}
 
 const decisionSchema = z.object({ reason: z.string().max(500).optional() }).strict()
 
@@ -81,7 +70,8 @@ export async function handleApprovals(
         (run) =>
           !(run.owner.iss === principal.iss && run.owner.sub === principal.sub) &&
           (run.approvals ?? []).some(
-            (approval) => !approval.approvedBy && canDecide(approval.account, entriesOf(run.entries, approval.account))
+            (approval) =>
+              !approval.approvedBy && canDecide(approval.account, entriesOf(admittedEntries(run), approval.account))
           )
       )
     send(res, 200, { approvals: open.map(toApprovalView) })

@@ -42,7 +42,7 @@ describe('planBundle refuses a secret outside the entries of its account when it
 
   it('refuses a secret whose entry the list of its account does not name, by the entry and the account', async () => {
     await expect(planBundle(bundle('gsm:prod-token'), hosted, { policy })).rejects.toThrow(
-      'deploy: the secret TOKEN: the account ci does not allow gsm:prod-token, its entries are gsm:ci-*'
+      'deploy: the secret TOKEN: the account ci does not allow gsm:prod-token'
     )
   })
 

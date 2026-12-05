@@ -13,7 +13,7 @@ import {
 } from './server-config'
 import { Principal } from './oauth'
 import { matchesAnyRepo, matchesRef, matchesRepo } from './repo'
-import { EntryLimit, entriesOf, entryRefusal } from './entries'
+import { EntryLimit, entriesOf, entryRefusal } from '../secrets/entries'
 
 export interface Grant {
   // the accounts the caller has and how; `use` wins over `request` when two
@@ -206,7 +206,8 @@ export function entriesRefusal(
 ): string | undefined {
   const limit = entryLimitOf(grant, catalog, account)
   for (const entry of entries) {
-    const refusal = entryRefusal(limit, account, entry)
+    // the caller is one who may use the account: the patterns they may read are theirs to see
+    const refusal = entryRefusal(limit, account, entry, true)
     if (refusal) {
       return refusal
     }
@@ -233,14 +234,11 @@ function sameApprover(a: Entitlement, b: Entitlement): boolean {
   return true
 }
 
-// Above this many entitlements that name an account, the sets one person may match are not listed one
-// by one: all of them count as one approver, which can allow an approval that no single person has.
-const MAX_APPROVER_SETS = 16
-
-// Whether the approvers of an account can cover these entries, the rule of decision 6: one person who
-// uses the account (a `use` entitlement among the ones they match) and whose lists, with the account's
-// own, cover every entry. The 409 of a request nobody can approve and the approval itself count the
-// same way, so a request is never refused for want of an approver who could approve it.
+// Whether the approvers of an account can cover these entries, the rule of decision 6. With no list
+// on the account nor on any entitlement that names it, an approver is anybody who uses it, as it
+// always was. Otherwise an approver is one person: the entitlements they match that name the account,
+// with the account's list, cover every entry. The 409 of a request nobody can approve and the approval
+// itself count the same way. The config holds at most MAX_LISTED_ENTITLEMENTS to combine (see server-config).
 export function approverCovers(
   entitlements: Entitlement[],
   catalog: { [name: string]: Account },
@@ -254,13 +252,12 @@ export function approverCovers(
     Object.prototype.hasOwnProperty.call(entitlement.accounts, account)
   )
   const rules = Object.prototype.hasOwnProperty.call(catalog, account) ? catalog[account] : undefined
+  if (!rules?.secrets && named.every((entitlement) => accountSecretsOf(entitlement.accounts[account]) === undefined)) {
+    return named.some((entitlement) => accountLevelOf(entitlement.accounts[account]) === 'use')
+  }
   const sets: Entitlement[][] = []
-  if (named.length > MAX_APPROVER_SETS) {
-    sets.push(named)
-  } else {
-    for (let mask = 1; mask < 1 << named.length; mask++) {
-      sets.push(named.filter((_, index) => (mask & (1 << index)) !== 0))
-    }
+  for (let mask = 1; mask < 1 << named.length; mask++) {
+    sets.push(named.filter((_, index) => (mask & (1 << index)) !== 0))
   }
   return sets.some((members) => {
     if (!members.some((member) => accountLevelOf(member.accounts[account]) === 'use')) {

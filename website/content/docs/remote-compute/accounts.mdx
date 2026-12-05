@@ -170,6 +170,16 @@ A reference with an empty level (`op://payments//stripe`), a `.` or `..` level, 
 `-` is refused for an account with a list, whatever the patterns say. Such a reference could leave the
 entries of the account when a command puts it in a path.
 
+That refused-ref rule holds only for an account with a list: an account without one reads any reference,
+as it always did.
+
+A request on an account is refused with `409` when nobody can approve it. An approver counts when one
+person may use the account and their entitlements that name it, together, cover every entry the run
+reads. Their lists are combined as they are for a caller, so two entitlements of one person can cover
+what neither covers alone. The entries of the account's own list apply on top. An account with no list
+counts anybody who uses it, as before. At most 16 entitlements may name an account whose list applies:
+a config with more is refused at start, and a reload keeps the entitlements the server had.
+
 Callers see their list in `GET /v1/accounts` and `GET /v1/me` as `secrets`, only when it limits them, and
 `remote accounts` prints it as `entries:`.
 

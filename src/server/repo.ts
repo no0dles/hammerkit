@@ -1,3 +1,6 @@
+import { matchesRef, segmentMatches } from '../utils/ref-match'
+export { matchesRef }
+
 // Repositories are named `host/path`, such as `github.com/corp/payments` or
 // `gitlab.corp.com/platform/team/tool`, so one pattern can cover a GitHub
 // organisation or a GitLab group with its subgroups. Names are compared in
@@ -66,27 +69,6 @@ export function matchesRepo(pattern: string, repo: string): boolean {
   return parts.length === target.length && parts.every((part, index) => segmentMatches(part, target[index]))
 }
 
-function segmentMatches(pattern: string, segment: string): boolean {
-  const regex = pattern
-    .split('*')
-    .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
-    .join('[^/]*')
-  return new RegExp(`^${regex}$`).test(segment)
-}
-
 export function matchesAnyRepo(patterns: string[], repo: string): boolean {
   return patterns.some((pattern) => matchesRepo(pattern, repo))
-}
-
-// A ref is matched as written: `main`, `release/*` (one level) or `release/**`.
-export function matchesRef(patterns: string[], ref: string): boolean {
-  return patterns.some((pattern) => {
-    const parts = pattern.split('/')
-    const target = ref.split('/')
-    if (parts[parts.length - 1] === '**') {
-      const fixed = parts.slice(0, -1)
-      return target.length > fixed.length && fixed.every((part, index) => segmentMatches(part, target[index]))
-    }
-    return parts.length === target.length && parts.every((part, index) => segmentMatches(part, target[index]))
-  })
 }

@@ -75,3 +75,38 @@ describe('the secrets of accounts and of entitlements', () => {
     ).toBe(false)
   })
 })
+
+describe('the entitlements that name an account with a list', () => {
+  const many = (count: number): object[] =>
+    Array.from({ length: count }, (_, index) => ({
+      subject: { iss: 'https://idp.corp', sub: `person${index}` },
+      accounts: { payments: { level: 'use', secrets: ['gsm:payments-*'] } },
+      repos: [],
+    }))
+
+  it('keeps 16 of them, and refuses a 17th, which could not be counted with its combinations', () => {
+    expect(parse({ entitlements: many(16) }).success).toBe(true)
+    const result = parse({ entitlements: many(17) })
+    expect(result.success).toBe(false)
+    expect(!result.success && result.error.issues[0].message).toBe(
+      '17 entitlements name the account payments, which has a secrets list: at most 16 can, merge some of them'
+    )
+  })
+
+  it('counts every entitlement that names an account whose list applies, with or without a list of its own', () => {
+    const plainUse = (index: number) => ({
+      subject: { iss: 'https://idp.corp', sub: `plain${index}` },
+      accounts: { payments: 'use' },
+      repos: [],
+    })
+    // the account has a list: even the entitlements that name none count
+    const result = parse({ entitlements: [...many(10), ...Array.from({ length: 7 }, (_, i) => plainUse(i))] })
+    expect(result.success).toBe(false)
+    // an account without any list keeps every entitlement it always allowed
+    const open = parse({
+      accounts: { ...base.accounts, payments: { providers: { gsm: { env: {} } } } },
+      entitlements: Array.from({ length: 20 }, (_, i) => plainUse(i)),
+    })
+    expect(open.success).toBe(true)
+  })
+})

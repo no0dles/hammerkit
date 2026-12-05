@@ -39,10 +39,11 @@ export async function handleAccounts(
       `grant iss=${principal.iss} sub=${principal.sub} accounts=[${accounts
         .map((account) => `${account.name}:${account.level}`)
         .join(',')}]${
+        // the accounts whose entries are limited, by name only: the patterns are not logged
         accounts.some((account) => account.secrets)
-          ? ` secrets=[${accounts
+          ? ` limited=[${accounts
               .filter((account) => account.secrets)
-              .map((account) => `${account.name}=${account.secrets?.join('|')}`)
+              .map((account) => account.name)
               .join(',')}]`
           : ''
       } entitlements=[${grant.matched.join(',')}]`

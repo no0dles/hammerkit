@@ -320,7 +320,7 @@ describe('HostExecutor', () => {
       ].join('\n'),
     })
     const refused = await execution(outside)
-    expect(refused.error?.message).toContain('the account ci does not allow echo:x, its entries are echo:allowed-*')
+    expect(refused.error?.message).toContain('the account ci does not allow echo:x')
     expect(refused.events).toEqual([])
     const inside = await publish({
       '.hammerkit.yaml': [
@@ -333,6 +333,35 @@ describe('HostExecutor', () => {
       ].join('\n'),
     })
     expect((await execution(inside)).error).toBeUndefined()
+  })
+
+  it('checks a run stored without its entries against its owner, as they are now, before anything starts', async () => {
+    const owned = new HostExecutor({
+      ...options,
+      ownerRefusal: (_run, entries) =>
+        entries.ci?.includes('echo:x')
+          ? 'its owner alice may no longer run it: they may not read echo:x as ci'
+          : undefined,
+    })
+    const hash = await publish({
+      '.hammerkit.yaml': [
+        'tasks:',
+        '  build:',
+        '    secrets:',
+        '      - { from: "echo:x", account: ci, env: TOKEN }',
+        '    cmds: [echo started]',
+        '',
+      ].join('\n'),
+    })
+    const events: RunEventData[] = []
+    const error = await owned
+      .execute(run(hash, { accounts: ['ci'] }), { emit: (e) => events.push(e), signal: new AbortController().signal })
+      .then(
+        () => undefined,
+        (e: Error) => e
+      )
+    expect(error?.message).toBe('its owner alice may no longer run it: they may not read echo:x as ci')
+    expect(events).toEqual([])
   })
 
   it('appends the arguments of the run to the last command of its task', async () => {
