@@ -15,6 +15,9 @@ services:
     # the files of website/ one by one, never website/ itself: its node_modules is the
     # output of install:website
     src:
+      # the docs embed files of these (<include>../catalog/…</include>)
+      - catalog
+      - examples
       - website/app
       - website/components
       - website/content
