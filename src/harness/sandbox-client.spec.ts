@@ -190,6 +190,7 @@ describe('reconnecting to a server that restarts', () => {
     reconnect: QUICK,
     ...more,
   })
+  afterEach(() => vi.useRealTimers())
 
   it('asks again while the server is away, and says once that it reconnects and once that it is back', async () => {
     const said: string[] = []
@@ -336,43 +337,70 @@ describe('reconnecting to a server that restarts', () => {
   })
 
   it('waits no longer than the window, however long a try may take', async () => {
+    // the clock of the window moves on only as the server says, so the window ends at the same try
+    // on any runner
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(0)
     let asked = 0
+    let cut = false
+    const started = performance.now()
     await withHttp(
-      // away, then an answer that never comes, as a download that hangs
-      (req, res) => (++asked === 1 ? res.writeHead(503).end() : undefined),
+      (req, res) => {
+        if (++asked === 1) {
+          // away, 400 ms into the window
+          vi.setSystemTime(400)
+          res.writeHead(503).end()
+          return
+        }
+        // then an answer that never comes, as a download that hangs: the window ends with it, and
+        // the client gives up on the try, which closes its connection
+        vi.setSystemTime(1_000)
+        res.on('close', () => (cut = true))
+      },
       async (url) => {
-        const started = Date.now()
-        const connection = quick(url, { reconnect: { ...QUICK, windowMs: 400 } })
+        const connection = quick(url, { reconnect: { ...QUICK, windowMs: 1_000 } })
         await expect(downloadRunArtifact(connection, 'run_1', 0, join(tmpdir(), 'never.tgz'))).rejects.toThrow(
-          `${url} did not come back within 400ms`
+          `${url} did not come back within 1s`
         )
-        expect(Date.now() - started).toBeLessThan(2_000)
+        await vi.waitFor(() => expect(cut).toBe(true))
         expect(asked).toBe(2)
       }
     )
+    // a hung try is cut at the window, not after the time a try may take: a generous bound in real time
+    expect(performance.now() - started).toBeLessThan(5_000)
   })
 
   it('asks for a new token within the window of the call, not on top of it', async () => {
+    // the clock of the window moves on as the server says: each try takes the time given here
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(0)
+    const takes = [400, 400, 100, 200]
     let asked = 0
     let renewed = 0
     let renewedAt = 0
-    const started = Date.now()
     await withHttp(
-      // away for two tries, then refuses the token of the third: the tries are counted, not timed,
-      // so a slow runner that spends its window on the way gets the same answers in the same order
-      (req, res) => (++asked === 3 ? json(res, 401, {}) : res.writeHead(503).end()),
+      (req, res) => {
+        vi.setSystemTime(Date.now() + (takes[asked++] ?? 1_000))
+        // away for two tries, then refuses the token of the third, then away until the window is out
+        if (asked === 3) {
+          json(res, 401, {})
+          return
+        }
+        res.writeHead(503).end()
+      },
       async (url) => {
         const connection = quick(url, {
           reconnect: { ...QUICK, windowMs: 1_000 },
           renew: async () => {
-            renewedAt = Date.now() - started
+            renewedAt = Date.now()
             renewed++
           },
         })
         await expect(SandboxClient.get(connection, 'sbx_1')).rejects.toThrow(`${url} did not come back within 1s`)
         expect(renewed).toBe(1)
         expect(renewedAt).toBeLessThan(1_000)
-        expect(Date.now() - started).toBeLessThan(1_500)
+        // the try after the new token shares the window: the call ends on the fourth try, not a window later
+        expect(asked).toBe(4)
       }
     )
   })
@@ -394,7 +422,8 @@ describe('reconnecting to a server that restarts', () => {
         await expect(getRun(quick(url, { signal: stopped.signal }), 'run_1')).rejects.toThrow(
           `stopped while asking ${url}`
         )
-        expect(Date.now() - started).toBeLessThan(2_000)
+        // the stop at 100 ms ends the call; the bound only shows it did not wait for the whole window, loose enough for a slow runner
+        expect(Date.now() - started).toBeLessThan(QUICK.windowMs)
       }
     )
   })
