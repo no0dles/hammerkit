@@ -24,7 +24,10 @@ services:
       - website/next.config.mjs
       - website/postcss.config.mjs
       - website/tsconfig.json
-    cmd: website/node_modules/.bin/next dev website -H 0.0.0.0 -p 3000
+    # fumadocs writes .source into the working directory and finds its packages from
+    # there, so next runs in website/
+    shell: sh
+    cmd: cd website && node_modules/.bin/next dev -H 0.0.0.0 -p 3000
     ports: [3000]
     continuous: true
     args: false
