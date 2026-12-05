@@ -114,6 +114,17 @@ export const accountSchema = z
     // the refs (branches or tags, `release/*` for a level) a run using this account
     // may be started from; a commit is not accepted then, it names no branch
     refs: z.array(z.string().min(1).max(200)).min(1).optional(),
+    // the branches a run from a ref is taken only when its commit is in the history of one of
+    // them: a tag or a commit that was never reviewed on these is refused. A name, not a pattern.
+    commitOn: z
+      .array(
+        z
+          .string()
+          .regex(/^[A-Za-z0-9][A-Za-z0-9._/-]*$/, 'a branch name, not a pattern')
+          .max(200)
+      )
+      .min(1)
+      .optional(),
     // On a Kubernetes backend: the credential the commands of the account's secrets
     // get in the Job of a task, under /var/run/hammerkit/account. The server holds
     // none of the secret manager's credentials.
@@ -140,6 +151,14 @@ export const accountSchema = z
         code: z.ZodIssueCode.custom,
         path: ['refs'],
         message: 'refs only restricts runs from a git ref, set source: [ref] too, an upload names no ref',
+      })
+    }
+    if (account.commitOn && (account.source?.length !== 1 || account.source[0] !== 'ref')) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['commitOn'],
+        message:
+          'commitOn only restricts runs from a git ref, set source: [ref] too, a sandbox or an upload names no commit',
       })
     }
   })

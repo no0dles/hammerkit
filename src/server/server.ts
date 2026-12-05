@@ -9,7 +9,15 @@ import { getVersion } from '../version'
 import { detectPlatform, getSandboxRuntimes, getSecretCatalog, getServerAccounts, ServerConfig } from './server-config'
 import { DiscoveryDocument, DISCOVERY_PATH, SERVER_PROTOCOL } from './discovery'
 import { displayName, Principal, quote, TokenError, TokenVerifier, TokenVerifierOptions } from './oauth'
-import { decideRun, endpointLevel, getGrant, mayRun, sandboxPushBranches } from './policy'
+import {
+  commitOnBranches,
+  decideRun,
+  endpointLevel,
+  getGrant,
+  mayRun,
+  sandboxPushBranches,
+  SubmittedSource,
+} from './policy'
 import { cachePushOf, cacheRegistriesOf } from './cache-push'
 import { matchesAnyRepo } from './repo'
 import { FileRunStore } from './run-store'
@@ -495,6 +503,8 @@ export function refuseWake(config: ServerConfig, repos: Pick<RepoAccess, 'readab
     // an account it may only request is refused, the wake has nobody to approve it
     approvable: () => true,
     readable: (repo) => repos.readable(repo),
+    // a run with a commit was checked at submit and stays pinned to it: no second check here
+    commitPinned: run.source.commit !== undefined,
   })
   if (decision.type === 'refuse') {
     return `its owner ${run.owner.sub} may no longer run it: ${decision.error.replace(/^you /, 'they ')}`
@@ -860,18 +870,52 @@ async function startRun(
     send(res, 403, { error })
     return
   }
+  const submitted: SubmittedSource =
+    request.source.type === 'ref'
+      ? { type: 'ref', repo: request.source.repo, ref: request.source.ref }
+      : sandbox
+        ? { type: 'sandbox', repo: sandbox.repo, branch: sandbox.ref }
+        : { type: 'upload' }
+  // the commit of a run from a ref is looked for on the branches its accounts name in `commitOn`,
+  // here where the repository is, and the run pins that same commit below
+  const commitOn = commitOnBranches({
+    grant,
+    accounts: planned.accounts,
+    catalog: config.accounts,
+    source: submitted,
+    readable: (repo) => repos.readable(repo),
+  })
+  let checkedCommit: string | undefined
+  let onBranches: { [branch: string]: boolean | string } | undefined
+  if (commitOn.length > 0 && request.source.type === 'ref') {
+    // a caller that hangs up frees its place in the queue of the branch checks
+    const hungUp = new AbortController()
+    res.on('close', () => hungUp.abort())
+    try {
+      const checked = await repos.commitBranches(request.source.repo, request.source.ref, commitOn, hungUp.signal)
+      checkedCommit = checked.commit
+      onBranches = checked.on
+      // the detail of a failed check, for the log: the run is refused with the fixed text only
+      for (const [branch, detail] of Object.entries(checked.errors)) {
+        log(`commitOn check of ${request.source.repo} at ${checked.commit} on ${branch} failed: ${detail}`)
+      }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      log(`refuse run iss=${principal.iss} sub=${principal.sub}: ${message}`)
+      send(res, e instanceof RefError ? 400 : 502, {
+        error: e instanceof RefError ? message : `could not resolve ${request.source.ref}: ${message}`,
+      })
+      return
+    }
+  }
   const decision = decideRun({
     grant,
     accounts: planned.accounts,
     catalog: config.accounts,
-    source:
-      request.source.type === 'ref'
-        ? { type: 'ref', repo: request.source.repo, ref: request.source.ref }
-        : sandbox
-          ? { type: 'sandbox', repo: sandbox.repo, branch: sandbox.ref }
-          : { type: 'upload' },
+    source: submitted,
     approvable: (account) => config.entitlements.some((entitlement) => entitlement.accounts[account] === 'use'),
     readable: (repo) => repos.readable(repo),
+    onBranches,
   })
   if (decision.type === 'refuse') {
     log(`refuse run iss=${principal.iss} sub=${principal.sub}: ${decision.error}`)
@@ -883,7 +927,7 @@ async function startRun(
   let source: RunSource | undefined
   if (request.source.type === 'ref') {
     try {
-      const commit = await repos.resolve(request.source.repo, request.source.ref)
+      const commit = checkedCommit ?? (await repos.resolve(request.source.repo, request.source.ref))
       if (request.source.commit && commit !== request.source.commit) {
         const error = retryOf
           ? `${request.source.ref} moved to ${commit} since ${retryOf.id} ran ${request.source.commit}, start a new run from ${request.source.ref}`

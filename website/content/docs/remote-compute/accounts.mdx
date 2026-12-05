@@ -32,6 +32,7 @@ accounts:
 | `kubernetes` | On a [Kubernetes backend](/docs/remote-compute/backend#secrets-in-the-job), the credential the Job of a task gets to read the account's secrets: a token of a ServiceAccount, the files of a Secret, or both. |
 | `source` | Where the code of a run using the account may come from, see [Restricting the code](#restricting-the-code). |
 | `refs` | The branches or tags such a run may start from. |
+| `commitOn` | The branches whose history the commit of such a run must be in, see [Restricting the code](#restricting-the-code). |
 
 An account name starts with a letter and holds letters, digits, `-` and `_`.
 [Entitlements](/docs/remote-compute/entitlements) say who may `use` or `request` an
@@ -86,6 +87,19 @@ and `sandbox` for a [sandbox](/docs/remote-compute/sandboxes) of the caller's.
 `refs` is only accepted together with `source: [ref]`: an upload names no ref, so the server
 refuses a config that sets `refs` with `upload` in `source` or without `source`.
 
+A tag can point at any commit, also one nobody reviewed on `main`. `commitOn` closes that gap:
+a run from a ref is taken only when its commit is in the history of one of the named branches.
+The server checks this once, when the run is submitted, by fetching the history of those
+branches. A commit that is on none of them is refused with `403`. When the check can not be
+made (the branch is missing, or the fetch fails), the run is refused with `409`, and the
+server logs the reason. A check never lets a run through. A run waiting for approval or a
+sleeping service keeps the commit it was checked at, even if the branch is force-pushed later.
+A service run that was asleep before `commitOn` was added to its account wakes without the check.
+`commitOn` takes branch names, not patterns, and is only accepted with `source: [ref]`, as
+`refs` is. The git host should support partial clones (`--filter`): a host that does not
+makes the server fetch the whole history of the branch, which is slower but still checks the
+commit correctly.
+
 <Callout type="info">
 
 The server does not execute runs from an upload yet (`501`), so today every run is from a
@@ -106,6 +120,17 @@ accounts:
 A run that breaks either rule is refused with `403` when it is submitted. Approving a run
 or a build file does not approve the code its commands execute, so an account that matters
 should be limited to `source: [ref]` and the branches that are reviewed.
+
+The registry example limits a tag to the commits that are on `main`:
+
+```yaml title="server.yaml"
+accounts:
+  registry:
+    providers: { gsm: { env: { CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE: /etc/hammerkit/creds/registry.json } } }
+    source: [ref]
+    refs: [main, 'v*']
+    commitOn: [main]
+```
 
 ## Secrets on a server
 

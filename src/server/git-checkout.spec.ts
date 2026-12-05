@@ -2,7 +2,7 @@ import { execFileSync } from 'child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { checkoutRef, isValidRef, RefError, resolveRef } from './git-checkout'
+import { checkoutRef, commitOnBranch, isValidRef, RefError, resolveRef } from './git-checkout'
 
 const env = { PATH: process.env.PATH, HOME: process.env.HOME }
 
@@ -160,5 +160,64 @@ describe('resolveRef', () => {
 
   it('says when the repository can not be read', async () => {
     await expect(resolveRef(join(root, 'nowhere'), 'main', env, signal)).rejects.toThrow('unable to fetch')
+  })
+})
+
+describe('commitOnBranch', () => {
+  let root: string
+  let repository: string
+  let onMain: string
+  let onMainTip: string
+  let offMain: string
+  const signal = new AbortController().signal
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'hammerkit-commit-on-test-'))
+    repository = join(root, 'repository')
+    git(root, 'init', '--quiet', '--initial-branch=main', repository)
+    writeFileSync(join(repository, 'a.txt'), 'one')
+    git(repository, 'add', '.')
+    git(repository, 'commit', '--quiet', '-m', 'one')
+    onMain = git(repository, 'rev-parse', 'HEAD').trim()
+    git(repository, 'tag', 'v1')
+    writeFileSync(join(repository, 'a.txt'), 'two')
+    git(repository, 'commit', '--quiet', '-am', 'two')
+    onMainTip = git(repository, 'rev-parse', 'HEAD').trim()
+    // a commit on a branch of its own, never merged into main, tagged
+    git(repository, 'checkout', '--quiet', '-b', 'feature', onMain)
+    writeFileSync(join(repository, 'a.txt'), 'three')
+    git(repository, 'commit', '--quiet', '-am', 'three')
+    offMain = git(repository, 'rev-parse', 'HEAD').trim()
+    git(repository, 'tag', 'v-feature')
+    git(repository, 'checkout', '--quiet', 'main')
+  })
+
+  afterEach(() => rmSync(root, { recursive: true, force: true }))
+
+  it('answers yes for a commit in the history of main', async () => {
+    expect(await commitOnBranch(repository, onMain, 'main', env, signal)).toBe(true)
+    expect(await commitOnBranch(repository, onMainTip, 'main', env, signal)).toBe(true)
+    expect(await commitOnBranch(repository, onMain, 'main', env, signal)).toBe(true)
+  })
+
+  it('answers no for a commit that is not in the history of main', async () => {
+    expect(await commitOnBranch(repository, offMain, 'main', env, signal)).toBe(false)
+  })
+
+  it('answers no for a commit the repository does not have at all', async () => {
+    expect(await commitOnBranch(repository, 'b'.repeat(40), 'main', env, signal)).toBe(false)
+  })
+
+  it('answers no for a commit of main when the branch is another one', async () => {
+    expect(await commitOnBranch(repository, onMainTip, 'feature', env, signal)).toBe(false)
+  })
+
+  it('throws when the branch is missing, so the caller refuses', async () => {
+    await expect(commitOnBranch(repository, onMain, 'nope', env, signal)).rejects.toThrow('unable to fetch')
+  })
+
+  it('throws when the branch name is a pattern or a commit', async () => {
+    await expect(commitOnBranch(repository, onMain, 'release/*', env, signal)).rejects.toBeInstanceOf(RefError)
+    await expect(commitOnBranch(repository, onMain, 'a'.repeat(40), env, signal)).rejects.toBeInstanceOf(RefError)
   })
 })

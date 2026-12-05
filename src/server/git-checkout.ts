@@ -1,5 +1,7 @@
 import { execFile } from 'child_process'
-import { mkdir } from 'fs/promises'
+import { mkdir, mkdtemp, rm } from 'fs/promises'
+import { tmpdir } from 'os'
+import { join } from 'path'
 import { promisify } from 'util'
 
 const execFileAsync = promisify(execFile)
@@ -167,6 +169,108 @@ export async function remoteBranch(
   return undefined
 }
 
+// What git says when a commit is not in the repository (its exit code is 128)
+const MISSING_COMMIT = /Not a valid (object|commit) name/
+
+// A failed git command: its exit code and the last line git printed
+class GitFailure extends Error {
+  constructor(
+    message: string,
+    readonly exitCode: number | undefined,
+    readonly reason: string
+  ) {
+    super(message)
+  }
+}
+
+// Runs git for the answer in its exit code. `answer` says which exit codes, with git's last
+// line, are answers; any other failure throws as `git` does.
+async function gitCode(
+  args: string[],
+  env: { [key: string]: string | undefined },
+  signal: AbortSignal,
+  what: string,
+  answer: (code: number, reason: string) => boolean
+): Promise<{ code: number; reason: string }> {
+  try {
+    await git(args, env, signal, what, 'check')
+    return { code: 0, reason: '' }
+  } catch (e) {
+    if (e instanceof GitFailure && e.exitCode !== undefined && answer(e.exitCode, e.reason)) {
+      return { code: e.exitCode, reason: e.reason }
+    }
+    throw e
+  }
+}
+
+/**
+ * Whether `commit` is in the history of `branch` of a repository. The history of the branch is
+ * fetched once, without trees or blobs, into a scratch repository. A commit that is not there
+ * after that fetch is not on the branch. A branch that is missing, or a fetch that fails,
+ * throws: the caller refuses then, it never reads that as "not on the branch".
+ */
+export async function commitOnBranch(
+  repository: string,
+  commit: string,
+  branch: string,
+  env: { [key: string]: string | undefined },
+  signal: AbortSignal
+): Promise<boolean> {
+  assertBranchName(branch)
+  if (!COMMIT.test(commit)) {
+    throw new RefError(`${JSON.stringify(commit.slice(0, 80))} is not a commit hash`)
+  }
+  // a commit the scratch repository lacks must not make git fetch it from a promisor remote
+  const gitEnv = { ...env, GIT_NO_LAZY_FETCH: '1' }
+  const directory = await mkdtemp(join(tmpdir(), 'hammerkit-commit-on-'))
+  const what = `the history of ${repository} at ${branch}`
+  try {
+    await git(['init', '--quiet', '--bare', directory], gitEnv, signal, 'a scratch repository', 'prepare')
+    await git(
+      [
+        '-C',
+        directory,
+        'fetch',
+        '--quiet',
+        '--no-tags',
+        // commits only: the history is enough to tell whether one is in it
+        '--filter=tree:0',
+        '--',
+        repository,
+        `refs/heads/${branch}:refs/hammerkit/branch`,
+      ],
+      gitEnv,
+      signal,
+      `${repository} at ${branch}`
+    )
+    // exit 0: an ancestor, exit 1: not one. Exit 128 with git saying the commit is not there
+    // is not on the branch, once cat-file says the same; any other failure throws
+    const ancestor = await gitCode(
+      ['-C', directory, 'merge-base', '--is-ancestor', commit, 'refs/hammerkit/branch'],
+      gitEnv,
+      signal,
+      what,
+      (code, reason) => code === 0 || code === 1 || (code === 128 && MISSING_COMMIT.test(reason))
+    )
+    if (ancestor.code !== 128) {
+      return ancestor.code === 0
+    }
+    const present = await gitCode(
+      ['-C', directory, 'cat-file', '-e', `${commit}^{commit}`],
+      gitEnv,
+      signal,
+      what,
+      (code, reason) => code === 0 || (code === 128 && MISSING_COMMIT.test(reason))
+    )
+    if (present.code === 0) {
+      throw new Error(`unable to check ${what}: git could not compare ${commit} with the branch`)
+    }
+    return false
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
 // Runs git without a prompt and with the network transports only. Errors say what could
 // not be done (`unable to <action> <what>`) with the last line git printed.
 export async function git(
@@ -221,6 +325,10 @@ export async function git(
         .map((line) => line.trim())
         .filter((line) => line.length > 0)
         .pop() ?? error.message
-    throw new Error(`unable to ${action} ${what}: ${reason}`)
+    throw new GitFailure(
+      `unable to ${action} ${what}: ${reason}`,
+      typeof error.code === 'number' ? error.code : undefined,
+      reason
+    )
   }
 }

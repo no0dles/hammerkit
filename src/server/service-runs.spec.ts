@@ -471,6 +471,34 @@ describe('refuseWake', () => {
   })
 })
 
+describe('refuseWake of an account with commitOn', () => {
+  it('lets the run wake: its commit was checked at submit and stays pinned to it', () => {
+    const pinned = serverConfigSchema.parse({
+      issuers: [{ issuer: ISS, audience: 'hammerkit' }],
+      runs: { env: { allow: ['PATH'] } },
+      secretProviders: { echo: { command: ['echo', '{{ref}}'] } },
+      accounts: { 'shop-dev': { providers: { echo: { env: {} } }, source: ['ref'], commitOn: ['main'] } },
+      entitlements: [
+        {
+          group: { iss: ISS, name: 'dev' },
+          repos: ['github.com/corp/*'],
+          builds: 'run',
+          endpoints: [{ repo: 'github.com/corp/*', level: 'publish' }],
+          accounts: { 'shop-dev': 'use' },
+        },
+      ],
+    })
+    const run = {
+      id: 'run_abc',
+      owner: { iss: ISS, sub: 'alice', groups: ['dev'], claims: {} },
+      accounts: ['shop-dev'],
+      source: { ...source, commit: 'c'.repeat(40) },
+      up: { endpoints: [{ service: 'web', port: 80 }] },
+    } as any
+    expect(refuseWake(pinned, { readable: () => true }, run)).toBeUndefined()
+  })
+})
+
 describe('runsTheSame', () => {
   const endpoints = [{ service: 'web', port: 80, host: 'pr-12-80-abc', url: 'https://pr-12-80-abc.run.corp/' }]
   const run = {
