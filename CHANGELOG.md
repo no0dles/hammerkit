@@ -1,3 +1,10 @@
+# [2.2.0-next.7](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.6...v2.2.0-next.7) (2026-12-05)
+
+
+### Bug Fixes
+
+* **server:** a stopped sandbox run ends and frees its sandbox, also after a restart ([#204](https://github.com/no0dles/hammerkit/issues/204)) ([fd3f7e8](https://github.com/no0dles/hammerkit/commit/fd3f7e8aa26708d74f82aa1e95249cb459c12af9))
+
 # [2.2.0-next.6](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.5...v2.2.0-next.6) (2026-12-05)
 
 
