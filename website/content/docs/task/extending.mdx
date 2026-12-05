@@ -28,7 +28,7 @@ tasks:
       - dist
 ```
 
-### Extend a task
+## Extend a task
 
 Extending `tsc:build` uses all of its properties as a base. If nothing else is defined, the result is an exact copy that runs in the working directory of the current build file.
 
@@ -41,7 +41,7 @@ includes:
   tsc: ./build.tsc.yaml
 ```
 
-### Override properties in an extend
+## Override properties in an extend
 
 An extending task can override any property, whether the base defines it or not. Single
 values such as `image`, `shell`, `cache` and `timeout` are replaced by the extending
@@ -72,7 +72,7 @@ includes:
 Here `build` runs the base's commands against the base's sources plus
 `../../tsconfig.base.json`.
 
-### Container properties without an image
+## Container properties without an image
 
 A task that extends a container task takes the base's image, so it may set `mounts`,
 `volumeSize` and `capAdd` without an `image` of its own:
@@ -97,7 +97,7 @@ A task's `volumeSize`, `capAdd`, `resources`, `secrets`, `account` and `platform
 and are not passed on; set them on the extending task when it needs them, or extend a
 [base](#a-base-that-doesnt-run), which passes them on.
 
-### Image builds
+## Image builds
 
 A task with [`build`](/docs/task/image-builds) extends like any other. `build` is merged key by
 key: a key the task sets replaces the base's, a list such as `tags` or `login` included, and the
@@ -133,7 +133,7 @@ its base may have `image`, `cmds`, `shell`, `args`, `mounts` or `capAdd`:
 `task image-worker has build and cmds, from it or the task it extends`. So a task with `build`
 can't extend a container task, and a container task can't extend one with `build`.
 
-### A base that doesn't run
+## A base that doesn't run
 
 When several tasks share settings but none of them is the natural base, put what they share in
 a task with `abstract: true`. Such a base is there only to be extended:
@@ -207,7 +207,7 @@ tasks:
       tags: ghcr.io/acme/api:main
 ```
 
-### Reset inherited values
+## Reset inherited values
 
 To take nothing from the base for a property, name it in `reset`. The task's own value for
 that property still applies. In this example the dependencies are cleared, so the task runs
@@ -228,7 +228,7 @@ includes:
 It is an error without `extend`. An empty `deps: []` does not clear the base's
 dependencies, because the lists are added together.
 
-### Naming the base task
+## Naming the base task
 
 `extend` uses the same `<prefix>:<task>` addressing as [dependencies](/docs/task/dependencies):
 the part before the colon is the [include](/docs/build-file/includes) (or
