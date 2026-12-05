@@ -207,7 +207,8 @@ export type EditOp =
   | { op: 'write'; path: string; content: string | Buffer; encoding?: 'utf8' | 'base64'; ifHash?: string }
   | { op: 'delete'; path: string; ifHash?: string }
   | { op: 'move'; path: string; to: string; ifHash?: string }
-  | { op: 'patch'; patch: string }
+  // `ifHash`: the sha256 of each file the patch reads, by path, checked before the patch changes any file
+  | { op: 'patch'; patch: string; ifHash?: { [path: string]: string } }
 
 export interface EditedFile {
   path: string
@@ -1496,7 +1497,7 @@ class EditBatch {
 
   async apply(op: EditOp): Promise<void> {
     if (op.op === 'patch') {
-      return this.patch(op.patch)
+      return this.patch(op.patch, op.ifHash)
     }
     const path = checkPath(op.path)
     await this.checkHash(path, op.ifHash)
@@ -1578,8 +1579,13 @@ class EditBatch {
     }
   }
 
-  private async patch(text: string): Promise<void> {
-    for (const file of parsePatch(text)) {
+  private async patch(text: string, ifHash: { [path: string]: string } | undefined): Promise<void> {
+    const files = parsePatch(text)
+    // all the hashes are checked before the first file changes, so a refused patch changes none
+    for (const [path, hash] of Object.entries(ifHash ?? {})) {
+      await this.checkHash(checkPath(path), hash)
+    }
+    for (const file of files) {
       await this.patchFile(file)
     }
   }

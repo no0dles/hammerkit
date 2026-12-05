@@ -489,6 +489,80 @@ describe('sandbox files', () => {
       expect(stale.message).toMatch(/README\.md changed since you read it/)
     })
 
+    it('refuses a patch over a file that changed since it was read, and changes none of its files', async () => {
+      const app = await files.read('src/app.ts', {})
+      const readme = await files.read('README.md', {})
+      writeFileSync(join(work, 'README.md'), 'changed by a run\n')
+      const patch = [
+        '*** Begin Patch',
+        '*** Update File: src/app.ts',
+        '@@',
+        '-  return 1',
+        '+  return 3',
+        '*** Update File: README.md',
+        '@@',
+        '-changed by a run',
+        '+changed by you',
+        '*** End Patch',
+      ].join('\n')
+      const stale = await failure(
+        files.plan([
+          {
+            op: 'patch',
+            patch,
+            ifHash: { 'src/app.ts': app.sha256, 'README.md': readme.sha256 },
+          },
+        ])
+      )
+      expect(stale.status).toBe(412)
+      expect(stale.message).toMatch(/README\.md changed since you read it.*read it again/)
+      expect(readFileSync(join(work, 'src', 'app.ts'), 'utf8')).toContain('return 1')
+      expect(readFileSync(join(work, 'README.md'), 'utf8')).toBe('changed by a run\n')
+    })
+
+    it('applies a patch over the files with the hashes they were read with', async () => {
+      const app = await files.read('src/app.ts', {})
+      const readme = await files.read('README.md', {})
+      const patch = [
+        '*** Begin Patch',
+        '*** Update File: src/app.ts',
+        '@@',
+        '-  return 1',
+        '+  return 3',
+        '*** Update File: README.md',
+        '@@',
+        '-hello world',
+        '+hello sandbox',
+        '*** End Patch',
+      ].join('\n')
+      await (
+        await files.plan([
+          {
+            op: 'patch',
+            patch,
+            ifHash: { 'src/app.ts': app.sha256, 'README.md': readme.sha256.toUpperCase() },
+          },
+        ])
+      ).commit()
+      expect(readFileSync(join(work, 'src', 'app.ts'), 'utf8')).toContain('return 3')
+      expect(readFileSync(join(work, 'README.md'), 'utf8')).toBe('# payments\n\nhello sandbox\n')
+    })
+
+    it('applies a patch without ifHash over a file that changed since it was read', async () => {
+      await files.read('README.md', {})
+      writeFileSync(join(work, 'README.md'), 'changed by a run\n')
+      const patch = [
+        '*** Begin Patch',
+        '*** Update File: README.md',
+        '@@',
+        '-changed by a run',
+        '+kept',
+        '*** End Patch',
+      ]
+      await (await files.plan([{ op: 'patch', patch: patch.join('\n') }])).commit()
+      expect(readFileSync(join(work, 'README.md'), 'utf8')).toBe('kept\n')
+    })
+
     it('applies a git diff and an apply_patch body', async () => {
       const diff = [
         'diff --git a/src/app.ts b/src/app.ts',

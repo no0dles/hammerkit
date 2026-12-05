@@ -35,7 +35,13 @@ const opSchema = z.discriminatedUnion('op', [
     .strict(),
   z.object({ op: z.literal('delete'), path: z.string(), ifHash: hashSchema.optional() }).strict(),
   z.object({ op: z.literal('move'), path: z.string(), to: z.string(), ifHash: hashSchema.optional() }).strict(),
-  z.object({ op: z.literal('patch'), patch: z.string().min(1) }).strict(),
+  z
+    .object({
+      op: z.literal('patch'),
+      patch: z.string().min(1),
+      ifHash: z.record(z.string(), hashSchema).optional(),
+    })
+    .strict(),
 ])
 
 const editsSchema = z.object({ dryRun: z.boolean().optional(), ops: z.array(opSchema).min(1).max(1000) }).strict()

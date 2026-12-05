@@ -1123,6 +1123,63 @@ describe('sandbox client', () => {
     })
   })
 
+  it('refuses a patch over a file that changed since the agent read it, and changes none of its files', async () => {
+    await withSandboxServer('harness-client-if-match-patch', async ({ connection, client }) => {
+      const other = new SandboxClient(connection, client.sandbox, client.build)
+      await client.read('src/app.ts')
+      await client.read('input.txt')
+      await other.writeRaw('input.txt', 'theirs\n')
+      const app = (await other.readRaw('src/app.ts')).toString()
+      const patch = [
+        '*** Begin Patch',
+        '*** Update File: src/app.ts',
+        '@@',
+        '-export const answer = 41',
+        '+export const answer = 42',
+        '*** Update File: input.txt',
+        '@@',
+        '-theirs',
+        '+patched',
+        '*** End Patch',
+      ].join('\n')
+      await expect(client.edit([{ op: 'patch', patch }])).rejects.toMatchObject({
+        status: 412,
+        message: expect.stringMatching(/input\.txt changed since you read it.*read it again/),
+      })
+      expect((await other.readRaw('src/app.ts')).toString()).toBe(app)
+      expect((await other.readRaw('input.txt')).toString()).toBe('theirs\n')
+    })
+  })
+
+  it('sends the hash of each file a patch changes, and applies it after a fresh read', async () => {
+    await withSandboxServer('harness-client-if-match-patch-fresh', async ({ connection, client }) => {
+      const other = new SandboxClient(connection, client.sandbox, client.build)
+      const patch = '*** Begin Patch\n*** Update File: input.txt\n@@\n-theirs\n+patched\n*** End Patch\n'
+      await client.read('input.txt')
+      await other.writeRaw('input.txt', 'theirs\n')
+      await expect(client.edit([{ op: 'patch', patch }])).rejects.toMatchObject({ status: 412 })
+      await client.read('input.txt')
+      await client.edit([{ op: 'patch', patch }])
+      expect((await client.readRaw('input.txt')).toString()).toBe('patched\n')
+    })
+  })
+
+  it('does not send the hash of a file the patch does not change', async () => {
+    await withSandboxServer('harness-client-if-match-patch-untouched', async ({ connection, client }) => {
+      const other = new SandboxClient(connection, client.sandbox, client.build)
+      await client.read('src/app.ts')
+      await client.read('input.txt')
+      // input.txt changed since it was read, but the patch does not touch it
+      await other.writeRaw('input.txt', 'theirs\n')
+      const patch =
+        '*** Begin Patch\n*** Update File: src/app.ts\n@@\n-export const answer = 41\n+export const answer = 42\n*** End Patch\n'
+      await client.edit([{ op: 'patch', patch }])
+      expect((await other.readRaw('src/app.ts')).toString()).toBe(
+        'export const greeting = "hello"\nexport const answer = 42\n'
+      )
+    })
+  })
+
   it('guards a file under the path the server checks, whatever separators the caller used', async () => {
     await withSandboxServer('harness-client-if-match-path', async ({ connection, client }) => {
       const other = new SandboxClient(connection, client.sandbox, client.build)
