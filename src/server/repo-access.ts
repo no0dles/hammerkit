@@ -23,13 +23,45 @@ export interface RepoAccessOptions {
   url?: (repo: string) => string
   // how a ref is resolved to a commit; `git ls-remote` when left out
   resolve?: (repo: string, ref: string, signal: AbortSignal, only?: 'branch') => Promise<string>
-  // whether a commit a ref names is in the history of a branch; `git` when left out
-  onBranch?: (repo: string, ref: string, commit: string, branch: string, signal: AbortSignal) => Promise<boolean>
+  // whether a commit is in the history of a branch; `git` when left out
+  onBranch?: (repo: string, commit: string, branch: string, signal: AbortSignal) => Promise<boolean>
   now?: () => number
 }
 
-// Whether the commit of a run is on a branch, or why that could not be checked
+// Whether the commit of a run is on a branch, or the reason the check failed: a fixed text the
+// caller may read, the detail goes to the log
 export type BranchCheck = boolean | string
+
+export const BRANCH_CHECK_FAILED = 'the branch check failed'
+
+// Branch checks that run at once on the server: each fetches a branch's history
+const BRANCH_CHECKS_AT_ONCE = 2
+
+// Runs at most `max` tasks at once, and the others wait for their turn in order
+function limiter(max: number): <T>(task: () => Promise<T>) => Promise<T> {
+  let running = 0
+  const waiting: Array<() => void> = []
+  return async <T>(task: () => Promise<T>): Promise<T> => {
+    if (running < max) {
+      running++
+    } else {
+      // the slot of a task that ends goes to the next one waiting, so `running` stays the same
+      await new Promise<void>((resolve) => waiting.push(resolve))
+    }
+    try {
+      return await task()
+    } finally {
+      const next = waiting.shift()
+      if (next) {
+        next()
+      } else {
+        running--
+      }
+    }
+  }
+}
+
+const branchChecks = limiter(BRANCH_CHECKS_AT_ONCE)
 
 /**
  * The repositories a server can run code from. What may be read is the operator's
@@ -83,41 +115,55 @@ export class RepoAccess {
   }
 
   /**
-   * The commit a ref points to now, and for each of `branches` whether that commit is on it.
-   * A check that fails says why, as a string: the caller refuses it.
+   * The commit a ref points to now, and for each of `branches` whether that commit is on it. A
+   * check that fails is `BRANCH_CHECK_FAILED`, with its detail in `errors` for the log. Each
+   * branch gets its own timeout, and the checks of the server run a few at once.
    */
   async commitBranches(
     repo: string,
     ref: string,
     branches: string[],
     signal?: AbortSignal
-  ): Promise<{ commit: string; on: { [branch: string]: BranchCheck } }> {
+  ): Promise<{ commit: string; on: { [branch: string]: BranchCheck }; errors: { [branch: string]: string } }> {
     const commit = await this.resolve(repo, ref, signal)
-    const timeout = AbortSignal.timeout(RESOLVE_TIMEOUT_MS)
-    const abort = signal ? AbortSignal.any([signal, timeout]) : timeout
     const on: { [branch: string]: BranchCheck } = Object.create(null)
+    const errors: { [branch: string]: string } = Object.create(null)
     for (const branch of branches) {
-      on[branch] = await this.checkBranch(repo, ref, commit, branch, abort)
+      const checked = await this.checkBranch(repo, commit, branch, signal)
+      if ('error' in checked) {
+        on[branch] = BRANCH_CHECK_FAILED
+        errors[branch] = checked.error
+      } else {
+        on[branch] = checked.on
+      }
     }
-    return { commit, on }
+    return { commit, on, errors }
   }
 
-  private async checkBranch(
+  private checkBranch(
     repo: string,
-    ref: string,
     commit: string,
     branch: string,
-    signal: AbortSignal
-  ): Promise<BranchCheck> {
-    if (this.options.onBranch) {
-      return this.options.onBranch(repo, ref, commit, branch, signal).catch((e) => errorText(e))
-    }
-    const credentials = await this.credentials(repo)
-    try {
-      return await commitOnBranch(this.url(repo), ref, commit, branch, credentials.env, signal)
-    } catch (e) {
-      return errorText(this.scrub(e, credentials.values))
-    }
+    signal?: AbortSignal
+  ): Promise<{ on: boolean } | { error: string }> {
+    return branchChecks(async () => {
+      const timeout = AbortSignal.timeout(RESOLVE_TIMEOUT_MS)
+      const abort = signal ? AbortSignal.any([signal, timeout]) : timeout
+      if (this.options.onBranch) {
+        return this.options.onBranch(repo, commit, branch, abort).then(
+          (on) => ({ on }),
+          (e) => ({ error: errorText(e) })
+        )
+      }
+      let values: string[] = []
+      try {
+        const credentials = await this.credentials(repo)
+        values = credentials.values
+        return { on: await commitOnBranch(this.url(repo), commit, branch, credentials.env, abort) }
+      } catch (e) {
+        return { error: errorText(this.scrub(e, values)) }
+      }
+    })
   }
 
   /**

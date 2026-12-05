@@ -2,7 +2,7 @@ import { tmpdir } from 'os'
 import { environmentMock } from '../executer/environment-mock'
 import { Environment } from '../executer/environment'
 import { getSecretCatalog, serverConfigSchema } from './server-config'
-import { RepoAccess } from './repo-access'
+import { BRANCH_CHECK_FAILED, RepoAccess } from './repo-access'
 import { SandboxPushFailed } from './sandbox-storage'
 
 const config = serverConfigSchema.parse({
@@ -134,12 +134,12 @@ describe('RepoAccess', () => {
     expect(await repos.resolve('github.com/corp/x', 'main')).toBe('github.com/corp/x@main')
   })
 
-  it('checks each branch against the one commit the ref resolved to', async () => {
+  it('checks each branch against the one commit the ref resolved to, and keeps the detail of a failure', async () => {
     const seen: string[] = []
     const repos = new RepoAccess(config, environment, {
       resolve: async () => 'a'.repeat(40),
-      onBranch: async (repo, ref, commit, branch) => {
-        seen.push(`${ref}:${commit}:${branch}`)
+      onBranch: async (repo, commit, branch) => {
+        seen.push(`${commit}:${branch}`)
         if (branch === 'broken') {
           throw new Error('fetch failed')
         }
@@ -147,8 +147,12 @@ describe('RepoAccess', () => {
       },
     })
     const checked = await repos.commitBranches('github.com/corp/x', 'v1', ['main', 'next', 'broken'])
-    expect(checked).toEqual({ commit: 'a'.repeat(40), on: { main: true, next: false, broken: 'fetch failed' } })
-    expect(seen).toEqual([`v1:${'a'.repeat(40)}:main`, `v1:${'a'.repeat(40)}:next`, `v1:${'a'.repeat(40)}:broken`])
+    expect(checked).toEqual({
+      commit: 'a'.repeat(40),
+      on: { main: true, next: false, broken: BRANCH_CHECK_FAILED },
+      errors: { broken: 'fetch failed' },
+    })
+    expect(seen).toEqual([`${'a'.repeat(40)}:main`, `${'a'.repeat(40)}:next`, `${'a'.repeat(40)}:broken`])
   })
 
   it('removes the token from an error', () => {

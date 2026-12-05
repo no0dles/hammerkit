@@ -27,13 +27,14 @@ accounts:
   op-payments-dev: { providers: { echo: { env: {} } } }
   op-payments-ci: { providers: { echo: { env: {} } } }
   op-payments-prod: { providers: { echo: { env: {} } }, source: [ref], refs: [main, "release/*"] }
+  op-payments-registry: { providers: { echo: { env: {} } }, source: [ref], refs: [main, "v*"], commitOn: [main] }
 entitlements:
   - subject: { iss: ISSUER, sub: alice }
     accounts: { op-payments-dev: use, op-payments-ci: use, op-payments-prod: request }
     repos: [github.com/corp/*]
     builds: run
   - subject: { iss: ISSUER, sub: bob }
-    accounts: { op-payments-dev: use, op-payments-ci: use, op-payments-prod: use }
+    accounts: { op-payments-dev: use, op-payments-ci: use, op-payments-prod: use, op-payments-registry: use }
     repos: [github.com/corp/*, gitlab.corp.com/**]
     builds: publish
   - subject: { iss: ISSUER, sub: carol }
@@ -167,6 +168,10 @@ const bundle = {
       '    secrets:',
       '      - { from: "echo:ci", account: op-payments-ci, env: TOKEN }',
       '    cmds: [echo ci]',
+      '  push:',
+      '    secrets:',
+      '      - { from: "echo:registry", account: op-payments-registry, env: TOKEN }',
+      '    cmds: [echo push]',
       '  deploy:',
       '    deps: [build]',
       '    secrets:',
@@ -963,6 +968,164 @@ describe('runs api', () => {
         const bad = await api.submit({ ...request, source: { type: 'ref', repo, ref: 'main' } })
         expect(bad.status).toBe(400)
       }
+    })
+  })
+
+  describe('commitOn of an account', () => {
+    // a run of the registry account, the one with `commitOn: [main]`, submitted by bob
+    const registry = (ref: string) => ({ ...request, tasks: ['push'], source: { type: 'ref', repo: REPO, ref } })
+
+    it('takes a tag whose commit is on main, and pins the commit that was checked', async () => {
+      const checked: string[] = []
+      const repos: RepoAccessOptions = {
+        ...fakeRepos,
+        onBranch: async (_repo, commit, branch) => {
+          checked.push(`${commit}:${branch}`)
+          return branch === 'main'
+        },
+      }
+      await withApi(
+        'runs-api-commit-on-tag',
+        undefined,
+        async (api) => {
+          const taken = await api.submit(registry('v1'), 'bob')
+          expect(taken.status).toBe(202)
+          expect((await taken.json()).source).toEqual({ type: 'ref', repo: REPO, ref: 'v1', commit: COMMIT })
+          expect(checked).toEqual([`${COMMIT}:main`])
+        },
+        '',
+        repos
+      )
+    })
+
+    it('refuses a tag whose commit is not on main, naming the account and the branches', async () => {
+      const repos: RepoAccessOptions = { ...fakeRepos, onBranch: async () => false }
+      await withApi(
+        'runs-api-commit-on-off',
+        undefined,
+        async (api) => {
+          const refused = await api.submit(registry('v1'), 'bob')
+          expect(refused.status).toBe(403)
+          expect((await refused.json()).error).toBe(
+            'the account op-payments-registry is only used by runs from commits on main, this commit is on none of them'
+          )
+          expect((await (await api.call('GET', '/v1/runs')).json()).runs).toEqual([])
+        },
+        '',
+        repos
+      )
+    })
+
+    it('takes a branch run on main', async () => {
+      const repos: RepoAccessOptions = { ...fakeRepos, onBranch: async (_repo, _commit, branch) => branch === 'main' }
+      await withApi(
+        'runs-api-commit-on-branch',
+        undefined,
+        async (api) => {
+          const taken = await api.submit(registry('main'), 'bob')
+          expect(taken.status).toBe(202)
+          expect((await taken.json()).source).toMatchObject({ ref: 'main', commit: COMMIT })
+        },
+        '',
+        repos
+      )
+    })
+
+    it('leaves an account without commitOn as it was, and checks nothing', async () => {
+      const checked: string[] = []
+      const repos: RepoAccessOptions = {
+        ...fakeRepos,
+        onBranch: async (_repo, _commit, branch) => {
+          checked.push(branch)
+          return false
+        },
+      }
+      await withApi(
+        'runs-api-commit-on-none',
+        undefined,
+        async (api) => {
+          const ci = await api.submit(
+            { ...request, tasks: ['ci-secret'], source: { type: 'ref', repo: REPO, ref: 'v1' } },
+            'bob'
+          )
+          expect(ci.status).toBe(202)
+          expect(checked).toEqual([])
+        },
+        '',
+        repos
+      )
+    })
+
+    it('refuses when the check failed, with the fixed text, and logs the detail', async () => {
+      const repos: RepoAccessOptions = {
+        ...fakeRepos,
+        onBranch: async () => {
+          throw new Error('fatal: unable to access the token github-token-value')
+        },
+      }
+      await withApi(
+        'runs-api-commit-on-failed',
+        undefined,
+        async (api) => {
+          const failed = await api.submit(registry('v1'), 'bob')
+          expect(failed.status).toBe(409)
+          expect((await failed.json()).error).toBe(
+            'the commit of the run could not be checked to be on main for the account op-payments-registry: the branch check failed'
+          )
+          expect(api.log.some((line) => line.includes('fatal: unable to access the token'))).toBe(true)
+        },
+        '',
+        repos
+      )
+    })
+
+    it('answers a resolve that says the ref is unknown with 400, and any other failure with 502', async () => {
+      const repos: RepoAccessOptions = {
+        ...fakeRepos,
+        resolve: async (repo, ref, signal, only) => {
+          if (ref === 'broken') {
+            throw new Error('network down')
+          }
+          return (fakeRepos.resolve as NonNullable<RepoAccessOptions['resolve']>)(repo, ref, signal, only)
+        },
+      }
+      await withApi(
+        'runs-api-commit-on-resolve',
+        undefined,
+        async (api) => {
+          const unknown = await api.submit(registry('missing'), 'bob')
+          expect(unknown.status).toBe(400)
+          expect((await unknown.json()).error).toBe('there is no branch or tag missing')
+          const down = await api.submit(registry('broken'), 'bob')
+          expect(down.status).toBe(502)
+          expect((await down.json()).error).toBe('could not resolve broken: network down')
+        },
+        '',
+        repos
+      )
+    })
+
+    it('pins the commit that was checked, even when the ref answers another one afterwards', async () => {
+      let calls = 0
+      const repos: RepoAccessOptions = {
+        ...fakeRepos,
+        resolve: async () => {
+          calls++
+          return calls === 1 ? COMMIT : 'd'.repeat(40)
+        },
+        onBranch: async () => true,
+      }
+      await withApi(
+        'runs-api-commit-on-moved',
+        undefined,
+        async (api) => {
+          const taken = await api.submit(registry('v1'), 'bob')
+          expect(taken.status).toBe(202)
+          expect((await taken.json()).source).toMatchObject({ ref: 'v1', commit: COMMIT })
+        },
+        '',
+        repos
+      )
     })
   })
 

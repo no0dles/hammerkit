@@ -503,6 +503,8 @@ export function refuseWake(config: ServerConfig, repos: Pick<RepoAccess, 'readab
     // an account it may only request is refused, the wake has nobody to approve it
     approvable: () => true,
     readable: (repo) => repos.readable(repo),
+    // the commit was checked at submit and the run stays pinned to it: no second check here
+    commitPinned: true,
   })
   if (decision.type === 'refuse') {
     return `its owner ${run.owner.sub} may no longer run it: ${decision.error.replace(/^you /, 'they ')}`
@@ -883,13 +885,17 @@ async function startRun(
     source: submitted,
     readable: (repo) => repos.readable(repo),
   })
-  let pinned: string | undefined
+  let checkedCommit: string | undefined
   let onBranches: { [branch: string]: boolean | string } | undefined
   if (commitOn.length > 0 && request.source.type === 'ref') {
     try {
       const checked = await repos.commitBranches(request.source.repo, request.source.ref, commitOn)
-      pinned = checked.commit
+      checkedCommit = checked.commit
       onBranches = checked.on
+      // the detail of a failed check, for the log: the run is refused with the fixed text only
+      for (const [branch, detail] of Object.entries(checked.errors)) {
+        log(`commitOn check of ${request.source.repo} at ${checked.commit} on ${branch} failed: ${detail}`)
+      }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
       log(`refuse run iss=${principal.iss} sub=${principal.sub}: ${message}`)
@@ -918,7 +924,7 @@ async function startRun(
   let source: RunSource | undefined
   if (request.source.type === 'ref') {
     try {
-      const commit = pinned ?? (await repos.resolve(request.source.repo, request.source.ref))
+      const commit = checkedCommit ?? (await repos.resolve(request.source.repo, request.source.ref))
       if (request.source.commit && commit !== request.source.commit) {
         const error = retryOf
           ? `${request.source.ref} moved to ${commit} since ${retryOf.id} ran ${request.source.commit}, start a new run from ${request.source.ref}`

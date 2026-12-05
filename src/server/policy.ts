@@ -294,6 +294,9 @@ export interface RunDecisionInput {
   // for a run from a ref whose accounts name `commitOn`: whether its commit is on each of those
   // branches, a string says why that could not be checked; a branch left out was not checked
   onBranches?: { [branch: string]: boolean | string }
+  // a run whose commit was checked when it was submitted and stays pinned to it (a wake of a
+  // sleeping service): its `commitOn` is not checked again
+  commitPinned?: boolean
 }
 
 export type RunDecision =
@@ -305,6 +308,7 @@ export type RunDecision =
 const COMMIT = /^[0-9a-f]{40}([0-9a-f]{24})?$/i
 
 // The branches a run from a ref must have its commit on: the `commitOn` of the accounts it uses.
+// Its gates mirror decideRun's, so the server reads no repository for a run decideRun refuses.
 // Only for a run the entitlements let through, so the server reads no repository for a run it
 // refuses. Empty when no account names branches.
 export function commitOnBranches(
@@ -400,7 +404,7 @@ export function decideRun(input: RunDecisionInput): RunDecision {
       }
     }
     // the config takes `commitOn` only with `source: [ref]`, so this run is from a ref and has a commit
-    if (rules?.commitOn) {
+    if (rules?.commitOn && !input.commitPinned) {
       const problem = commitOnProblem(account, rules.commitOn, input.onBranches)
       if (problem) {
         return { type: 'refuse', ...problem }

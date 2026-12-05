@@ -170,22 +170,21 @@ export async function remoteBranch(
 }
 
 /**
- * Whether `commit` is in the history of `branch` of a repository. The history of the branch
- * and of `ref` (what the run names) is fetched without files into a scratch repository, and
- * the commit is looked for there. A branch that is missing, or a fetch that fails, throws: the
- * caller refuses then, it never reads that as "not on the branch".
+ * Whether `commit` is in the history of `branch` of a repository. The history of the branch is
+ * fetched once, without trees or blobs, into a scratch repository. A commit that is not there
+ * after that fetch is not on the branch. A branch that is missing, or a fetch that fails,
+ * throws: the caller refuses then, it never reads that as "not on the branch".
  */
 export async function commitOnBranch(
   repository: string,
-  ref: string,
   commit: string,
   branch: string,
   env: { [key: string]: string | undefined },
   signal: AbortSignal
 ): Promise<boolean> {
   assertBranchName(branch)
-  if (!isValidRef(ref)) {
-    throw new RefError(`${JSON.stringify(ref.slice(0, 80))} is not a branch, tag or commit`)
+  if (!COMMIT.test(commit)) {
+    throw new RefError(`${JSON.stringify(commit.slice(0, 80))} is not a commit hash`)
   }
   const directory = await mkdtemp(join(tmpdir(), 'hammerkit-commit-on-'))
   try {
@@ -197,12 +196,26 @@ export async function commitOnBranch(
       'fetch',
       '--quiet',
       '--no-tags',
-      '--filter=blob:none',
+      // commits only: the history is enough to tell whether one is in it
+      '--filter=tree:0',
       '--',
       repository,
       `refs/heads/${branch}:refs/hammerkit/branch`,
     ])
-    await run(['-C', directory, 'fetch', '--quiet', '--no-tags', '--filter=blob:none', '--', repository, ref])
+    // exit 128 when the commit is not in the repository: then it is not on the branch
+    const type = await git(
+      ['-C', directory, 'cat-file', '-t', commit],
+      env,
+      signal,
+      `${repository} at ${branch}`,
+      'fetch',
+      {
+        exitCodes: [128],
+      }
+    )
+    if (type.trim() !== 'commit') {
+      return false
+    }
     // the merge-base of the two is the commit itself when it is in the history of the branch;
     // exit 1 (no common history) prints nothing
     const base = await git(

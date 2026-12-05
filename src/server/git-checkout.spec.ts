@@ -195,25 +195,29 @@ describe('commitOnBranch', () => {
   afterEach(() => rmSync(root, { recursive: true, force: true }))
 
   it('answers yes for a tag or a branch whose commit is in the history of main', async () => {
-    expect(await commitOnBranch(repository, 'v1', onMain, 'main', env, signal)).toBe(true)
-    expect(await commitOnBranch(repository, 'main', onMainTip, 'main', env, signal)).toBe(true)
-    expect(await commitOnBranch(repository, 'main', onMain, 'main', env, signal)).toBe(true)
+    expect(await commitOnBranch(repository, onMain, 'main', env, signal)).toBe(true)
+    expect(await commitOnBranch(repository, onMainTip, 'main', env, signal)).toBe(true)
+    expect(await commitOnBranch(repository, onMain, 'main', env, signal)).toBe(true)
   })
 
   it('answers no for a tag whose commit is not in the history of main', async () => {
-    expect(await commitOnBranch(repository, 'v-feature', offMain, 'main', env, signal)).toBe(false)
+    expect(await commitOnBranch(repository, offMain, 'main', env, signal)).toBe(false)
+  })
+
+  it('answers no for a commit the repository does not have at all', async () => {
+    expect(await commitOnBranch(repository, 'b'.repeat(40), 'main', env, signal)).toBe(false)
   })
 
   it('answers no for a commit of main when the branch is another one', async () => {
-    expect(await commitOnBranch(repository, 'main', onMainTip, 'feature', env, signal)).toBe(false)
+    expect(await commitOnBranch(repository, onMainTip, 'feature', env, signal)).toBe(false)
   })
 
   it('throws when the branch is missing, so the caller refuses', async () => {
-    await expect(commitOnBranch(repository, 'v1', onMain, 'nope', env, signal)).rejects.toThrow('unable to fetch')
+    await expect(commitOnBranch(repository, onMain, 'nope', env, signal)).rejects.toThrow('unable to fetch')
   })
 
   it('throws when the branch name is a pattern or a commit', async () => {
-    await expect(commitOnBranch(repository, 'v1', onMain, 'release/*', env, signal)).rejects.toBeInstanceOf(RefError)
-    await expect(commitOnBranch(repository, 'v1', onMain, 'a'.repeat(40), env, signal)).rejects.toBeInstanceOf(RefError)
+    await expect(commitOnBranch(repository, onMain, 'release/*', env, signal)).rejects.toBeInstanceOf(RefError)
+    await expect(commitOnBranch(repository, onMain, 'a'.repeat(40), env, signal)).rejects.toBeInstanceOf(RefError)
   })
 })
