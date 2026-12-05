@@ -1,4 +1,5 @@
 import { Environment } from '../executer/environment'
+import { createLimit } from '../utils/limit'
 import { createSecretRegistry } from '../utils/redact'
 import { fetchProviderValue } from '../secrets/provider-values'
 import { declared, SecretCatalog } from '../secrets/secret-catalog'
@@ -37,31 +38,7 @@ export const BRANCH_CHECK_FAILED = 'the branch check failed'
 // Branch checks that run at once on the server: each fetches a branch's history
 const BRANCH_CHECKS_AT_ONCE = 2
 
-// Runs at most `max` tasks at once, and the others wait for their turn in order
-function limiter(max: number): <T>(task: () => Promise<T>) => Promise<T> {
-  let running = 0
-  const waiting: Array<() => void> = []
-  return async <T>(task: () => Promise<T>): Promise<T> => {
-    if (running < max) {
-      running++
-    } else {
-      // the slot of a task that ends goes to the next one waiting, so `running` stays the same
-      await new Promise<void>((resolve) => waiting.push(resolve))
-    }
-    try {
-      return await task()
-    } finally {
-      const next = waiting.shift()
-      if (next) {
-        next()
-      } else {
-        running--
-      }
-    }
-  }
-}
-
-const branchChecks = limiter(BRANCH_CHECKS_AT_ONCE)
+const branchChecks = createLimit(BRANCH_CHECKS_AT_ONCE)
 
 /**
  * The repositories a server can run code from. What may be read is the operator's

@@ -94,6 +94,7 @@ branches. A commit that is on none of them is refused with `403`. When the check
 made (the branch is missing, or the fetch fails), the run is refused with `409`, and the
 server logs the reason. A check never lets a run through. A run waiting for approval or a
 sleeping service keeps the commit it was checked at, even if the branch is force-pushed later.
+A service run that was asleep before `commitOn` was added to its account wakes without the check.
 `commitOn` takes branch names, not patterns, and is only accepted with `source: [ref]`, as
 `refs` is. The git host should support partial clones (`--filter`): a host that does not
 makes the server fetch the whole history of the branch, which is slower but still checks the

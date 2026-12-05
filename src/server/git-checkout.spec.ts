@@ -194,13 +194,13 @@ describe('commitOnBranch', () => {
 
   afterEach(() => rmSync(root, { recursive: true, force: true }))
 
-  it('answers yes for a tag or a branch whose commit is in the history of main', async () => {
+  it('answers yes for a commit in the history of main', async () => {
     expect(await commitOnBranch(repository, onMain, 'main', env, signal)).toBe(true)
     expect(await commitOnBranch(repository, onMainTip, 'main', env, signal)).toBe(true)
     expect(await commitOnBranch(repository, onMain, 'main', env, signal)).toBe(true)
   })
 
-  it('answers no for a tag whose commit is not in the history of main', async () => {
+  it('answers no for a commit that is not in the history of main', async () => {
     expect(await commitOnBranch(repository, offMain, 'main', env, signal)).toBe(false)
   })
 

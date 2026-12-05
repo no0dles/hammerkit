@@ -365,6 +365,10 @@ describe('decideRun', () => {
       )
     })
 
+    it('takes a run pinned to its commit without checking it again', () => {
+      expect(decideRun(tagged({ commitPinned: true }))).toEqual({ type: 'run' })
+    })
+
     it('leaves an account without commitOn as it was', () => {
       expect(decideRun(base({ grant: grantOf({ dev: 'use' }), accounts: ['dev'] }))).toEqual({ type: 'run' })
     })

@@ -503,8 +503,8 @@ export function refuseWake(config: ServerConfig, repos: Pick<RepoAccess, 'readab
     // an account it may only request is refused, the wake has nobody to approve it
     approvable: () => true,
     readable: (repo) => repos.readable(repo),
-    // the commit was checked at submit and the run stays pinned to it: no second check here
-    commitPinned: true,
+    // a run with a commit was checked at submit and stays pinned to it: no second check here
+    commitPinned: run.source.commit !== undefined,
   })
   if (decision.type === 'refuse') {
     return `its owner ${run.owner.sub} may no longer run it: ${decision.error.replace(/^you /, 'they ')}`
@@ -888,8 +888,11 @@ async function startRun(
   let checkedCommit: string | undefined
   let onBranches: { [branch: string]: boolean | string } | undefined
   if (commitOn.length > 0 && request.source.type === 'ref') {
+    // a caller that hangs up frees its place in the queue of the branch checks
+    const hungUp = new AbortController()
+    res.on('close', () => hungUp.abort())
     try {
-      const checked = await repos.commitBranches(request.source.repo, request.source.ref, commitOn)
+      const checked = await repos.commitBranches(request.source.repo, request.source.ref, commitOn, hungUp.signal)
       checkedCommit = checked.commit
       onBranches = checked.on
       // the detail of a failed check, for the log: the run is refused with the fixed text only

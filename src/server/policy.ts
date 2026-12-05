@@ -308,9 +308,8 @@ export type RunDecision =
 const COMMIT = /^[0-9a-f]{40}([0-9a-f]{24})?$/i
 
 // The branches a run from a ref must have its commit on: the `commitOn` of the accounts it uses.
-// Its gates mirror decideRun's, so the server reads no repository for a run decideRun refuses.
-// Only for a run the entitlements let through, so the server reads no repository for a run it
-// refuses. Empty when no account names branches.
+// Its gates mirror decideRun's, so the server reads no repository for a run it refuses. Empty
+// when no account names branches.
 export function commitOnBranches(
   input: Pick<RunDecisionInput, 'grant' | 'accounts' | 'catalog' | 'source' | 'readable'>
 ): string[] {
