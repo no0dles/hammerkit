@@ -19,6 +19,7 @@ import {
   SubmittedSource,
 } from './policy'
 import { cachePushOf, cacheRegistriesOf } from './cache-push'
+import { runPriorityClass } from './priority-class'
 import { matchesAnyRepo } from './repo'
 import { FileRunStore } from './run-store'
 import {
@@ -1515,6 +1516,19 @@ export async function startServer(
     limits: config.runs.limits,
     maxDuration: parseDuration(config.runs.maxDuration),
     maxLogBytes: config.runs.maxLogBytes,
+    // the pods of a run take the highest class of its owner's entitlements and of its accounts
+    priorityClassOf: (run) =>
+      runPriorityClass(
+        config.backend.type === 'kubernetes' ? config.backend.priorityClasses : undefined,
+        getGrant(config.entitlements, {
+          iss: run.owner.iss,
+          sub: run.owner.sub,
+          groups: run.owner.groups ?? [],
+          claims: run.owner.claims ?? {},
+        }),
+        run.accounts,
+        config.accounts
+      ),
     up: {
       maxTtl: parseDuration(config.runs.up.maxTtl),
       perCaller: config.runs.up.limits.up,

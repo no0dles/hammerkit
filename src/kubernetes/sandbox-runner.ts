@@ -428,6 +428,7 @@ export function buildRunnerPod(options: {
       terminationGracePeriodSeconds: 0,
       nodeSelector: placement.nodeSelector,
       ...(placement.tolerations.length > 0 ? { tolerations: placement.tolerations } : {}),
+      ...(placement.priorityClassName ? { priorityClassName: placement.priorityClassName } : {}),
       affinity: getSandboxAffinity(workspace.label),
       hostAliases: network.hostAliases,
       initContainers: [

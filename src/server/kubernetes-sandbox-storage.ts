@@ -56,7 +56,8 @@ import {
   StoredSandbox,
 } from './sandbox-storage'
 import { SandboxError, SandboxLimits } from './sandboxes'
-import { KubernetesBackend, ServerConfig } from './server-config'
+import { Entitlement, KubernetesBackend, ServerConfig } from './server-config'
+import { sandboxPriorityClass } from './priority-class'
 
 // A sandbox has two claims. One holds its files (in `files/`), which the tasks of runs
 // mount; the other holds its git data, which only the pod of its files mounts, so nothing a
@@ -162,6 +163,7 @@ export class KubernetesSandboxStorage implements SandboxStorage {
   private readonly queues = new Map<string, Promise<unknown>>()
   // per sandbox, the pod that is being taken away: until it is gone no pod of the sandbox starts
   private readonly leaving = new Map<string, Promise<void>>()
+  private readonly entitlements: Entitlement[]
 
   constructor(
     config: ServerConfig & { backend: KubernetesBackend },
@@ -173,6 +175,7 @@ export class KubernetesSandboxStorage implements SandboxStorage {
     instance?: KubernetesInstance
   ) {
     this.backend = config.backend
+    this.entitlements = config.entitlements
     const access = getClusterAccess(config.backend, env)
     this.instance =
       instance ??
@@ -945,6 +948,8 @@ export class KubernetesSandboxStorage implements SandboxStorage {
     // claim a zonal class provisions for this pod is where the tasks can mount it
     const pool = this.backend.pools[0]
     const resources = this.backend.sandboxes.resources
+    // the class of the caller's entitlements, which the sandbox is theirs by
+    const priorityClass = sandboxPriorityClass(this.backend.priorityClasses, this.entitlements, key.owner)
     const pod: V1Pod & KubernetesObjectHeader = {
       apiVersion: 'v1',
       kind: 'Pod',
@@ -968,6 +973,7 @@ export class KubernetesSandboxStorage implements SandboxStorage {
           ...pool.nodeSelector,
         },
         ...(pool.tolerations.length > 0 ? { tolerations: pool.tolerations } : {}),
+        ...(priorityClass ? { priorityClassName: priorityClass } : {}),
         affinity: getSandboxAffinity(names.label),
         securityContext: { seccompProfile: { type: 'RuntimeDefault' } },
         containers: [

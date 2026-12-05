@@ -75,10 +75,13 @@ export function placeOnPool(task: ContainerWorkTask, server: WorkKubernetesServe
 export interface PodPlacement {
   nodeSelector: { [label: string]: string }
   tolerations: V1Toleration[]
+  // the priority class of the run's pods (`backend.priorityClasses`), when it has one: a
+  // kubernetes scheduler preempts lower classes under load for the pods that take it
+  priorityClassName?: string
 }
 
 // Where the pod of a task goes: its pool's nodes, the first pool unless a local task
-// chose another.
+// chose another. Every pod of a run takes its priority class with it.
 export function getPodPlacement(server: WorkKubernetesServer, pool: string | undefined): PodPlacement {
   const chosen = server.pools.find((candidate) => candidate.name === pool) ?? server.pools[0]
   return {
@@ -88,6 +91,7 @@ export function getPodPlacement(server: WorkKubernetesServer, pool: string | und
       ...chosen.nodeSelector,
     },
     tolerations: chosen.tolerations,
+    ...(server.priorityClass ? { priorityClassName: server.priorityClass } : {}),
   }
 }
 

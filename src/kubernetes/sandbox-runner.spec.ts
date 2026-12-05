@@ -182,6 +182,23 @@ describe('the runner of a sandbox', () => {
     expect(getRunnerKey(shell({ cmds: [{ cmd: 'npm test', cwd: '/runs/run_2' }] }), nextRun, nextMounts)).toBe(key)
   })
 
+  it('takes the priority class of the run, and none when it has none', () => {
+    const build = (priorityClass?: string) => {
+      const env = environment()
+      env.server!.priorityClass = priorityClass
+      return buildRunnerPod({
+        task: shell(),
+        kubernetes: env,
+        persistence: persistence(),
+        key: getRunnerKey(shell(), env, persistence()),
+        network: { env: [], hostAliases: [], initContainers: [] },
+        owner: { apiVersion: 'v1', kind: 'Pod', ...files },
+      })
+    }
+    expect(build('hk-high').spec?.priorityClassName).toBe('hk-high')
+    expect(build().spec).not.toHaveProperty('priorityClassName')
+  })
+
   it('is the pod of the task as its Job would have it, owned by the pod of the files', () => {
     const env = environment()
     const key = getRunnerKey(shell(), env, persistence())

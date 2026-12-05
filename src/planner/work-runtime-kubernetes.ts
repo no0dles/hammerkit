@@ -695,6 +695,7 @@ export function kubernetesTaskRuntime(
                         automountServiceAccountToken: false,
                         nodeSelector: placement.nodeSelector,
                         tolerations: placement.tolerations,
+                        ...(placement.priorityClassName ? { priorityClassName: placement.priorityClassName } : {}),
                       }
                     : {}),
                 },

@@ -606,7 +606,13 @@ async function ensureProxy(
         spec: {
           hostAliases,
           automountServiceAccountToken: false,
-          ...(placement ? { nodeSelector: placement.nodeSelector, tolerations: placement.tolerations } : {}),
+          ...(placement
+            ? {
+                nodeSelector: placement.nodeSelector,
+                tolerations: placement.tolerations,
+                ...(placement.priorityClassName ? { priorityClassName: placement.priorityClassName } : {}),
+              }
+            : {}),
           // unprivileged, it still listens on the port of a TCP forward below
           // 1024; a sysctl every Pod Security level allows
           securityContext: { sysctls: [{ name: 'net.ipv4.ip_unprivileged_port_start', value: '0' }] },
