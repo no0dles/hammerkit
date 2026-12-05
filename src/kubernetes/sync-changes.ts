@@ -222,7 +222,7 @@ export function podFolderOf(
 }
 
 // The archive's entries, read whole, in the order they are in
-async function readArchive(archive: Buffer): Promise<TarFile[]> {
+export async function readArchive(archive: Buffer): Promise<TarFile[]> {
   const files: TarFile[] = []
   await new Promise<void>((resolve, reject) => {
     const parser = new Parser({

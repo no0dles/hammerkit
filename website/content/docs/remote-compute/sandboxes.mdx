@@ -363,7 +363,8 @@ what it would change without writing anything.
 `replace`, `write`, `delete` and `move` take `ifHash`, the `sha256` of a read: when the file
 holds something else now, the batch is `412`. A `patch` takes `ifHash` as a map from path to
 `sha256`, one entry for each file the patch reads: when one of them changed, the patch is `412`
-and no file of the batch changes. The harness fills these in from what the agent read. The answer
+and no file of the batch changes. A path the patch does not read is `422`, and the map takes at
+most 1000 files. The harness fills these in from what the agent read. The answer
 lists what changed:
 
 ```json

@@ -202,12 +202,16 @@ export interface PatchAuthor {
   message: string
 }
 
+// the longest path of a file the API takes
+export const MAX_PATH_LENGTH = 4096
+
 export type EditOp =
   | { op: 'replace'; path: string; old_string: string; new_string: string; replace_all?: boolean; ifHash?: string }
   | { op: 'write'; path: string; content: string | Buffer; encoding?: 'utf8' | 'base64'; ifHash?: string }
   | { op: 'delete'; path: string; ifHash?: string }
   | { op: 'move'; path: string; to: string; ifHash?: string }
-  // `ifHash`: the sha256 of each file the patch reads, by path, checked before the patch changes any file
+  // `ifHash`: the sha256 of each file the patch reads, by path, checked before the patch changes any
+  // file; a path the patch does not read is refused
   | { op: 'patch'; patch: string; ifHash?: { [path: string]: string } }
 
 export interface EditedFile {
@@ -263,7 +267,7 @@ export interface SandboxGit {
  * deny list of uploads names (`.git/`, `.env`, keys).
  */
 export function checkPath(path: string): string {
-  if (!isRelativePath(path, 4096)) {
+  if (!isRelativePath(path, MAX_PATH_LENGTH)) {
     throw new SandboxFileError(
       400,
       `${JSON.stringify(path.slice(0, 200))} is not a path in the sandbox: relative, / between names, no . or ..`
@@ -1454,9 +1458,7 @@ class EditBatch {
     if (actual !== ifHash.toLowerCase()) {
       throw new SandboxFileError(
         412,
-        actual
-          ? `${path} changed since you read it (sha256 ${actual}), read it again`
-          : `${path} does not exist any more, read it again`
+        actual ? `${path} changed since you read it, read it again` : `${path} does not exist any more, read it again`
       )
     }
   }
@@ -1581,9 +1583,17 @@ class EditBatch {
 
   private async patch(text: string, ifHash: { [path: string]: string } | undefined): Promise<void> {
     const files = parsePatch(text)
+    // the files the patch reads: a hash is only for one of them
+    const read = new Set(files.flatMap((file) => (file.from === undefined ? [] : [checkPath(file.from)])))
+    const hashes = Object.entries(ifHash ?? {}).map(([path, hash]): [string, string] => [checkPath(path), hash])
+    for (const [path] of hashes) {
+      if (!read.has(path)) {
+        throw new PatchError(`${path} is in ifHash, but the patch does not read it`)
+      }
+    }
     // all the hashes are checked before the first file changes, so a refused patch changes none
-    for (const [path, hash] of Object.entries(ifHash ?? {})) {
-      await this.checkHash(checkPath(path), hash)
+    for (const [path, hash] of hashes) {
+      await this.checkHash(path, hash)
     }
     for (const file of files) {
       await this.patchFile(file)

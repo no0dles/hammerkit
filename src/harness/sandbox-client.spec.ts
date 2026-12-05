@@ -1,4 +1,5 @@
 import { execFileSync } from 'child_process'
+import { createHash } from 'crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { createServer, IncomingMessage, ServerResponse } from 'http'
 import { AddressInfo } from 'net'
@@ -1177,6 +1178,149 @@ describe('sandbox client', () => {
       expect((await other.readRaw('src/app.ts')).toString()).toBe(
         'export const greeting = "hello"\nexport const answer = 42\n'
       )
+    })
+  })
+
+  it('sends the hash of the file a patch renames, with an apply_patch move', async () => {
+    await withSandboxServer('harness-client-if-match-move-patch', async ({ connection, client }) => {
+      const other = new SandboxClient(connection, client.sandbox, client.build)
+      const move =
+        '*** Begin Patch\n*** Update File: input.txt\n*** Move to: moved.txt\n@@\n-theirs\n+moved\n*** End Patch\n'
+      await client.read('input.txt')
+      await other.writeRaw('input.txt', 'theirs\n')
+      await expect(client.edit([{ op: 'patch', patch: move }])).rejects.toMatchObject({ status: 412 })
+      await client.read('input.txt')
+      await client.edit([{ op: 'patch', patch: move }])
+      expect((await client.readRaw('moved.txt')).toString()).toBe('moved\n')
+      expect(await client.stat('input.txt')).toBeUndefined()
+    })
+  })
+
+  it('sends the hash of the file a patch renames, with a git rename', async () => {
+    await withSandboxServer('harness-client-if-match-rename-patch', async ({ connection, client }) => {
+      const other = new SandboxClient(connection, client.sandbox, client.build)
+      const rename = [
+        'diff --git a/input.txt b/renamed.txt',
+        'similarity index 100%',
+        'rename from input.txt',
+        'rename to renamed.txt',
+        '',
+      ].join('\n')
+      await client.read('input.txt')
+      await other.writeRaw('input.txt', 'theirs\n')
+      await expect(client.edit([{ op: 'patch', patch: rename }])).rejects.toMatchObject({ status: 412 })
+      await client.read('input.txt')
+      await client.edit([{ op: 'patch', patch: rename }])
+      expect((await client.readRaw('renamed.txt')).toString()).toBe('theirs\n')
+      expect(await client.stat('input.txt')).toBeUndefined()
+    })
+  })
+
+  it('sends the hash of the file a patch deletes', async () => {
+    await withSandboxServer('harness-client-if-match-delete-patch', async ({ connection, client }) => {
+      const other = new SandboxClient(connection, client.sandbox, client.build)
+      const remove = '*** Begin Patch\n*** Delete File: input.txt\n*** End Patch\n'
+      await client.read('input.txt')
+      await other.writeRaw('input.txt', 'theirs\n')
+      await expect(client.edit([{ op: 'patch', patch: remove }])).rejects.toMatchObject({ status: 412 })
+      expect((await other.readRaw('input.txt')).toString()).toBe('theirs\n')
+      await client.read('input.txt')
+      await client.edit([{ op: 'patch', patch: remove }])
+      expect(await client.stat('input.txt')).toBeUndefined()
+    })
+  })
+
+  it('sends the hash of the source of a patch that copies a file', async () => {
+    await withSandboxServer('harness-client-if-match-copy-patch', async ({ connection, client }) => {
+      const other = new SandboxClient(connection, client.sandbox, client.build)
+      const copy = [
+        'diff --git a/input.txt b/copied.txt',
+        'similarity index 100%',
+        'copy from input.txt',
+        'copy to copied.txt',
+        '',
+      ].join('\n')
+      await client.read('input.txt')
+      await other.writeRaw('input.txt', 'theirs\n')
+      // the copy is made of what the source holds, so a source changed since the read is refused
+      await expect(client.edit([{ op: 'patch', patch: copy }])).rejects.toMatchObject({ status: 412 })
+      await client.read('input.txt')
+      await client.edit([{ op: 'patch', patch: copy }])
+      expect((await client.readRaw('copied.txt')).toString()).toBe('theirs\n')
+      expect((await client.readRaw('input.txt')).toString()).toBe('theirs\n')
+    })
+  })
+
+  it('merges the hashes it reads into a partial ifHash of the caller, and the caller entries win', async () => {
+    await withSandboxServer('harness-client-if-match-merge', async ({ connection, client }) => {
+      const other = new SandboxClient(connection, client.sandbox, client.build)
+      await client.read('src/app.ts')
+      await client.read('input.txt')
+      await other.writeRaw('input.txt', 'theirs\n')
+      const patch =
+        '*** Begin Patch\n*** Update File: input.txt\n@@\n-theirs\n+mine\n*** Update File: src/app.ts\n@@\n-export const answer = 41\n+export const answer = 42\n*** End Patch\n'
+      // the caller names input.txt as it is now: its entry wins over the stale read here
+      const current = createHash('sha256').update('theirs\n').digest('hex')
+      await client.edit([{ op: 'patch', patch, ifHash: { 'input.txt': current } }])
+      expect((await other.readRaw('input.txt')).toString()).toBe('mine\n')
+    })
+  })
+
+  it('keeps the hash read here for a file the caller did not name in its partial ifHash', async () => {
+    await withSandboxServer('harness-client-if-match-merge-read', async ({ connection, client }) => {
+      const other = new SandboxClient(connection, client.sandbox, client.build)
+      await client.read('src/app.ts')
+      await client.read('input.txt')
+      await other.writeRaw('src/app.ts', 'export const greeting = "hello"\nexport const answer = 7\n')
+      const patch =
+        '*** Begin Patch\n*** Update File: input.txt\n@@\n-from-main\n+mine\n*** Update File: src/app.ts\n@@\n-export const answer = 41\n+export const answer = 42\n*** End Patch\n'
+      // the caller names input.txt only: the hash read here for src/app.ts is sent, and it refuses the patch
+      const fromMain = createHash('sha256').update('from-main\n').digest('hex')
+      await expect(client.edit([{ op: 'patch', patch, ifHash: { 'input.txt': fromMain } }])).rejects.toMatchObject({
+        status: 412,
+        message: expect.stringMatching(/src\/app\.ts changed since you read it/),
+      })
+    })
+  })
+
+  it('sends no hash for a file an op before it in the batch changed', async () => {
+    await withSandboxServer('harness-client-if-match-order', async ({ client }) => {
+      await client.read('input.txt')
+      await client.read('src/app.ts')
+      // the hashes of a batch, as the client sends them, without a server
+      const hashesOf = (ops: any[]): any[] => (client as any).withHashes(ops)
+      const patchInput = '*** Begin Patch\n*** Update File: input.txt\n@@\n-x\n+y\n*** End Patch\n'
+      const patchApp = '*** Begin Patch\n*** Update File: src/app.ts\n@@\n-x\n+y\n*** End Patch\n'
+      const hash = createHash('sha256').update('from-main\n').digest('hex')
+
+      // a write of the file, then a patch of it: the patch carries no hash
+      const writeThenPatch = hashesOf([
+        { op: 'write', path: 'input.txt', content: 'x\n' },
+        { op: 'patch', patch: patchInput },
+      ])
+      expect(writeThenPatch[1]).not.toHaveProperty('ifHash')
+
+      // a patch of the file, then a replace of it: the patch carries the hash, the replace none
+      const patchThenReplace = hashesOf([
+        { op: 'patch', patch: patchInput },
+        { op: 'replace', path: 'input.txt', old_string: 'y', new_string: 'z' },
+      ])
+      expect(patchThenReplace[0].ifHash).toEqual({ 'input.txt': hash })
+      expect(patchThenReplace[1]).not.toHaveProperty('ifHash')
+
+      // a patch of the file, then a patch of it again: the second carries no hash
+      const patchTwice = hashesOf([
+        { op: 'patch', patch: patchInput },
+        { op: 'patch', patch: patchInput },
+      ])
+      expect(patchTwice[1]).not.toHaveProperty('ifHash')
+
+      // a patch changes one file, so a write of another file still carries its hash
+      const otherFile = hashesOf([
+        { op: 'patch', patch: patchApp },
+        { op: 'write', path: 'input.txt', content: 'x\n' },
+      ])
+      expect(otherFile[1].ifHash).toBe(hash)
     })
   })
 

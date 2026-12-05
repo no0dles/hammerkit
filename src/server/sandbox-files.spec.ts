@@ -1,4 +1,5 @@
 import { execFileSync } from 'child_process'
+import { createHash } from 'crypto'
 import {
   existsSync,
   lstatSync,
@@ -516,8 +517,54 @@ describe('sandbox files', () => {
       )
       expect(stale.status).toBe(412)
       expect(stale.message).toMatch(/README\.md changed since you read it.*read it again/)
+      // the refusal does not name the hash the file has now
+      expect(stale.message).not.toMatch(/sha256|[0-9a-f]{64}/)
       expect(readFileSync(join(work, 'src', 'app.ts'), 'utf8')).toContain('return 1')
       expect(readFileSync(join(work, 'README.md'), 'utf8')).toBe('changed by a run\n')
+    })
+
+    it('refuses an ifHash of a file the patch does not read, and changes no file', async () => {
+      const app = await files.read('src/app.ts', {})
+      const readme = await files.read('README.md', {})
+      const patch = '*** Begin Patch\n*** Update File: src/app.ts\n@@\n-  return 1\n+  return 3\n*** End Patch'
+      const unread = await failure(
+        files.plan([{ op: 'patch', patch, ifHash: { 'src/app.ts': app.sha256, 'README.md': readme.sha256 } }])
+      )
+      expect(unread).toMatchObject({ status: 422 })
+      expect(unread.message).toMatch(/README\.md is in ifHash, but the patch does not read it/)
+      expect(readFileSync(join(work, 'src', 'app.ts'), 'utf8')).toContain('return 1')
+    })
+
+    it('checks the hash of a file an earlier op of the batch changed', async () => {
+      const readme = await files.read('README.md', {})
+      const patch = '*** Begin Patch\n*** Update File: README.md\n@@\n-new\n+newer\n*** End Patch'
+      // the hash the agent read is not the file's any more: the write before the patch changed it
+      const stale = await failure(
+        files.plan([
+          { op: 'write', path: 'README.md', content: 'new\n' },
+          { op: 'patch', patch, ifHash: { 'README.md': readme.sha256 } },
+        ])
+      )
+      expect(stale.status).toBe(412)
+      expect(stale.message).toMatch(/README\.md changed since you read it/)
+      // the hash of what the write made is the file's, so the patch applies over it
+      const written = createHash('sha256').update('new\n').digest('hex')
+      await (
+        await files.plan([
+          { op: 'write', path: 'README.md', content: 'new\n' },
+          { op: 'patch', patch, ifHash: { 'README.md': written } },
+        ])
+      ).commit()
+      expect(readFileSync(join(work, 'README.md'), 'utf8')).toBe('newer\n')
+    })
+
+    it('refuses a patch over a file that does not exist any more, to be read again', async () => {
+      const readme = await files.read('README.md', {})
+      rmSync(join(work, 'README.md'))
+      const patch = '*** Begin Patch\n*** Update File: README.md\n@@\n-hello world\n+hello sandbox\n*** End Patch'
+      const gone = await failure(files.plan([{ op: 'patch', patch, ifHash: { 'README.md': readme.sha256 } }]))
+      expect(gone.status).toBe(412)
+      expect(gone.message).toMatch(/README\.md does not exist any more, read it again/)
     })
 
     it('applies a patch over the files with the hashes they were read with', async () => {

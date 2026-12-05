@@ -1,7 +1,8 @@
 import { createHash } from 'crypto'
 import { posix, relative, sep, isAbsolute } from 'path'
 import type { FileStat, ReadResult, SearchQuery, SearchResult, TreeQuery, TreeResult } from '../server/sandbox-files'
-import { FilePatch, parsePatch } from '../server/sandbox-patch'
+import type { FilePatch } from '../server/sandbox-patch'
+import { parsePatch } from '../server/sandbox-patch'
 import type { Run, TaskResult } from '../server/runs'
 import type { LogLine, LogPage } from '../server/run-logs'
 import { getTokenSource, isToken } from '../remote/token-source'
@@ -533,7 +534,9 @@ export class SandboxClient {
         for (const key of files.changed) {
           changed.add(key)
         }
-        return op.ifHash === undefined && Object.keys(hashes).length > 0 ? { ...op, ifHash: hashes } : op
+        // the hashes the caller gave win over the ones read here
+        const merged = { ...hashes, ...op.ifHash }
+        return Object.keys(merged).length > 0 ? { ...op, ifHash: merged } : op
       }
       const key = fileKey(op.path)
       if (key === undefined) {
