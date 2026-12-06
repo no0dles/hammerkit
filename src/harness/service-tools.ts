@@ -72,7 +72,15 @@ export function parsePublicPath(value: string): { run: string; service: string; 
   const service = endpoint.slice(first + 1, last)
   const port = endpoint.slice(last + 1)
   const paths = equals < 0 ? [] : value.slice(equals + 1).split(',')
-  if (equals < 0 || first <= 0 || !service || !/^\d+$/.test(port) || paths.some((path) => path === '')) {
+  if (
+    equals < 0 ||
+    first <= 0 ||
+    !service ||
+    !/^\d+$/.test(port) ||
+    Number(port) < 1 ||
+    Number(port) > 65535 ||
+    paths.some((path) => path === '')
+  ) {
     throw new Error(
       `${value} is not a public path, write it as run:service:port=/path,/other, such as preview:web:8080=/mcp`
     )
@@ -128,8 +136,8 @@ export const SERVICE_TOOLS: ServiceTool[] = [
         type: 'string[]',
         description:
           'Paths of an endpoint that need no sign-in of the server, for an app that signs in on its own (an MCP ' +
-          'client, for one), as run:service:port=/path,/other, such as preview:web:8080=/mcp,/.well-known; the run is ' +
-          'the name of this run',
+          'client, for one), as run:service:port=/path,/other, such as preview:web:8080=/mcp,/.well-known, or for a ' +
+          'service of an included file tri-205:preview:preview-management:4200=/mcp; the run is the name of this run',
       },
       ttl: {
         type: 'string',
