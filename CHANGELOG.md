@@ -1,3 +1,10 @@
+# [2.2.0-next.13](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.12...v2.2.0-next.13) (2026-12-06)
+
+
+### Bug Fixes
+
+* **harness:** public paths take a service of an included file ([#214](https://github.com/no0dles/hammerkit/issues/214)) ([cfd4541](https://github.com/no0dles/hammerkit/commit/cfd45410f3af86087f2dc6e80d0202d4887d8d5a))
+
 # [2.2.0-next.12](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.11...v2.2.0-next.12) (2026-12-06)
 
 
