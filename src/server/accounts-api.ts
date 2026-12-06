@@ -1,7 +1,7 @@
 import { IncomingMessage, ServerResponse } from 'http'
 import { send } from './http'
 import { Principal } from './oauth'
-import { getGrant } from './policy'
+import { entryLimitOf, getGrant } from './policy'
 import { ServerConfig } from './server-config'
 
 /**
@@ -26,14 +26,27 @@ export async function handleAccounts(
     return true
   }
   const grant = getGrant(config.entitlements, principal)
+  // an account's entries are listed only when a list limits them: the caller's, else the account's
   const accounts = Object.entries(grant.accounts)
     .sort(([a], [b]) => (a < b ? -1 : 1))
-    .map(([name, level]) => ({ name, level }))
+    .map(([name, level]) => {
+      const limit = entryLimitOf(grant, config.accounts, name)
+      const secrets = limit.caller ?? limit.account
+      return { name, level, ...(secrets ? { secrets } : {}) }
+    })
   if (url.pathname === '/v1/me') {
     log(
       `grant iss=${principal.iss} sub=${principal.sub} accounts=[${accounts
         .map((account) => `${account.name}:${account.level}`)
-        .join(',')}] entitlements=[${grant.matched.join(',')}]`
+        .join(',')}]${
+        // the accounts whose entries are limited, by name only: the patterns are not logged
+        accounts.some((account) => account.secrets)
+          ? ` limited=[${accounts
+              .filter((account) => account.secrets)
+              .map((account) => account.name)
+              .join(',')}]`
+          : ''
+      } entitlements=[${grant.matched.join(',')}]`
     )
     send(res, 200, {
       iss: principal.iss,
@@ -49,11 +62,12 @@ export async function handleAccounts(
     return true
   }
   send(res, 200, {
-    accounts: accounts.map(({ name, level }) => ({
+    accounts: accounts.map(({ name, level, secrets }) => ({
       name,
       ...(config.accounts[name]?.description ? { description: config.accounts[name].description } : {}),
       level,
       sources: config.accounts[name]?.source ?? ['upload', 'ref'],
+      ...(secrets ? { secrets } : {}),
     })),
   })
   return true

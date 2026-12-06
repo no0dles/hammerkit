@@ -98,4 +98,16 @@ describe('provider values', () => {
     expect(calls).toEqual([])
     await expect(fetchProviderValue(binding('p', 'ci'), 'db', hosted)).resolves.toBe('db#1')
   })
+
+  it('refuses an entry a hosted run was not admitted for, before any read', async () => {
+    const hosted: Environment = {
+      ...environment,
+      hosted: { catalog: { providers: {}, accounts: {} }, accounts: ['ci'], entries: { ci: ['p:db'] } },
+    }
+    await expect(fetchProviderValue(binding('p', 'ci'), 'other', hosted)).rejects.toThrow(
+      'the run may not read p:other as ci'
+    )
+    expect(calls).toEqual([])
+    await expect(fetchProviderValue(binding('p', 'ci'), 'db', hosted)).resolves.toBe('db#1')
+  })
 })

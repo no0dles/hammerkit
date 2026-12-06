@@ -211,7 +211,14 @@ export function registerRemoteCommands(
         const connection = getServerConnection(environment, chosen.name, chosen.server)
         const me = await getMe(connection)
         const { body } = await callServer<{
-          accounts: { name: string; description?: string; level: 'use' | 'request'; sources: string[] }[]
+          accounts: {
+            name: string
+            description?: string
+            level: 'use' | 'request'
+            sources: string[]
+            // the entries the account may be read as, only when a list limits them
+            secrets?: string[]
+          }[]
         }>(connection, 'GET', '/v1/accounts')
         environment.stdout.write(`${chosen.name}: ${printable(me.sub)} (${printable(me.iss)})\n`)
         if (body.accounts.length === 0) {
@@ -224,6 +231,9 @@ export function registerRemoteCommands(
               account.description ? `  ${printable(account.description)}` : ''
             }  from ${account.sources.map(printable).join(', ')}\n`
           )
+          if (account.secrets) {
+            environment.stdout.write(`  entries: ${account.secrets.map(printable).join(', ')}\n`)
+          }
         }
         if (me.builds) {
           const may = {

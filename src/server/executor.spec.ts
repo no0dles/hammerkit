@@ -259,6 +259,111 @@ describe('HostExecutor', () => {
     expect(existsSync(runs) ? readdirSync(runs) : []).toEqual([])
   })
 
+  it('refuses a run that would read an entry it was not admitted for, before anything starts', async () => {
+    const hash = await publish({
+      '.hammerkit.yaml': [
+        'tasks:',
+        '  build:',
+        '    secrets:',
+        '      - { from: "echo:x", account: ci, env: TOKEN }',
+        '    cmds: [echo started]',
+        '',
+      ].join('\n'),
+    })
+    const { events, error } = await execute(run(hash, { accounts: ['ci'], entries: { ci: ['echo:other'] } }))
+    expect(error?.message).toBe('the run would read echo:x as ci, which it was not admitted for')
+    expect(events).toEqual([])
+    expect(existsSync(runs) ? readdirSync(runs) : []).toEqual([])
+  })
+
+  it('reads the entries of a secret the run was admitted for', async () => {
+    const hash = await publish({
+      '.hammerkit.yaml': [
+        'tasks:',
+        '  build:',
+        '    secrets:',
+        '      - { from: "echo:the-token-value", account: ci, env: TOKEN }',
+        '    cmds: [echo "token=$TOKEN"]',
+        '',
+      ].join('\n'),
+    })
+    const { events, error } = await execute(run(hash, { accounts: ['ci'], entries: { ci: ['echo:the-token-value'] } }))
+    expect(error).toBeUndefined()
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task', task: 'build', state: 'succeeded' }))
+  })
+
+  it('checks a run submitted without stored entries against the list of its account, before anything starts', async () => {
+    const listed = new HostExecutor({
+      ...options,
+      planning: {
+        ...options.planning,
+        policy: { ...options.planning.policy, accountEntries: { ci: ['echo:allowed-*'] } },
+      },
+    })
+    const execution = (hash: string) => {
+      const events: RunEventData[] = []
+      return listed
+        .execute(run(hash, { accounts: ['ci'] }), { emit: (e) => events.push(e), signal: new AbortController().signal })
+        .then(
+          () => ({ events, error: undefined }),
+          (error: Error) => ({ events, error })
+        )
+    }
+    const outside = await publish({
+      '.hammerkit.yaml': [
+        'tasks:',
+        '  build:',
+        '    secrets:',
+        '      - { from: "echo:x", account: ci, env: TOKEN }',
+        '    cmds: [echo started]',
+        '',
+      ].join('\n'),
+    })
+    const refused = await execution(outside)
+    expect(refused.error?.message).toContain('the account ci does not allow echo:x')
+    expect(refused.events).toEqual([])
+    const inside = await publish({
+      '.hammerkit.yaml': [
+        'tasks:',
+        '  build:',
+        '    secrets:',
+        '      - { from: "echo:allowed-token", account: ci, env: TOKEN }',
+        '    cmds: [echo started]',
+        '',
+      ].join('\n'),
+    })
+    expect((await execution(inside)).error).toBeUndefined()
+  })
+
+  it('checks a run stored without its entries against its owner, as they are now, before anything starts', async () => {
+    const owned = new HostExecutor({
+      ...options,
+      ownerRefusal: (_run, entries) =>
+        entries.ci?.includes('echo:x')
+          ? 'its owner alice may no longer run it: they may not read echo:x as ci'
+          : undefined,
+    })
+    const hash = await publish({
+      '.hammerkit.yaml': [
+        'tasks:',
+        '  build:',
+        '    secrets:',
+        '      - { from: "echo:x", account: ci, env: TOKEN }',
+        '    cmds: [echo started]',
+        '',
+      ].join('\n'),
+    })
+    const events: RunEventData[] = []
+    const error = await owned
+      .execute(run(hash, { accounts: ['ci'] }), { emit: (e) => events.push(e), signal: new AbortController().signal })
+      .then(
+        () => undefined,
+        (e: Error) => e
+      )
+    expect(error?.message).toBe('its owner alice may no longer run it: they may not read echo:x as ci')
+    expect(events).toEqual([])
+  })
+
   it('appends the arguments of the run to the last command of its task', async () => {
     const hash = await publish({ '.hammerkit.yaml': 'tasks:\n  build:\n    cmds: [echo first, cat]\n' })
     const { events, error } = await execute(run(hash, { options: { args: ['input.txt'] } }))

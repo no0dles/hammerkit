@@ -2,7 +2,9 @@ import { IncomingMessage, ServerResponse } from 'http'
 import { z } from 'zod'
 import { readJson, send } from './http'
 import { Principal, quote } from './oauth'
-import { canUse, getGrant } from './policy'
+import { canUse, entriesRefusal, getGrant } from './policy'
+import { refusedByOwner } from './owner-lists'
+import { admittedEntries, entriesOf } from '../secrets/entries'
 import { RUN_ID_PATTERN, Run, RunRegistry } from './runs'
 import { ServerConfig } from './server-config'
 
@@ -53,7 +55,9 @@ export async function handleApprovals(
   }
   const [, id, action] = match
   const grant = getGrant(config.entitlements, principal)
-  const canDecide = (account: string) => canUse(grant, account)
+  // the approver uses the account, and their lists cover the entries the run reads as it
+  const canDecide = (account: string, entries: string[]) =>
+    canUse(grant, account) && entriesRefusal(grant, config.accounts, account, entries) === undefined
 
   if (!id) {
     if (req.method !== 'GET') {
@@ -65,7 +69,10 @@ export async function handleApprovals(
       .filter(
         (run) =>
           !(run.owner.iss === principal.iss && run.owner.sub === principal.sub) &&
-          (run.approvals ?? []).some((approval) => !approval.approvedBy && canDecide(approval.account))
+          (run.approvals ?? []).some(
+            (approval) =>
+              !approval.approvedBy && canDecide(approval.account, entriesOf(admittedEntries(run), approval.account))
+          )
       )
     send(res, 200, { approvals: open.map(toApprovalView) })
     return true
@@ -94,7 +101,10 @@ export async function handleApprovals(
     return true
   }
   const outcome = action === 'approve' ? 'approved' : 'rejected'
-  const result = registry.decide(principal, id, outcome, canDecide, body.data.reason)
+  // a run that no longer fits its owner's lists, as they are now, fails rather than runs
+  const result = registry.decide(principal, id, outcome, canDecide, body.data.reason, (run) =>
+    refusedByOwner(config, run)
+  )
   log(
     `${action} run=${id} iss=${principal.iss} sub=${principal.sub} result=${result.status}${
       body.data.reason ? ` reason=${quote(body.data.reason)}` : ''
@@ -112,6 +122,9 @@ export async function handleApprovals(
       break
     case 'already-approved':
       send(res, 409, { error: 'you approved all you can, the run waits for somebody who uses the other accounts' })
+      break
+    case 'refused':
+      send(res, 409, { error: result.reason })
       break
     default:
       send(res, 404, { error: 'not found' })

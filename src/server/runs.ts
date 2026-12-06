@@ -2,6 +2,7 @@ import { randomBytes } from 'crypto'
 import { displayName, Principal } from './oauth'
 import type { RunOptions } from './run-request'
 import type { TaskPlan } from './plan'
+import { admittedEntries, entriesOf } from '../secrets/entries'
 import { COMMAND_ID_PATTERN, CommandRecord, MAX_OUTPUT_COMMANDS } from '../executer/runner-commands'
 import type { RunStore } from './run-store'
 import { LogIndex } from './run-logs'
@@ -70,6 +71,9 @@ export interface RunSpec {
   // the accounts the run uses: the ones its secrets are read as, derived from the
   // published build file and never requested
   accounts: string[]
+  // per account, the entries (`<provider>:<ref>`) the run reads as it, admitted when the run was
+  // submitted: the executor reads no other (see ./entries). Missing on a run submitted before.
+  entries?: { [account: string]: string[] }
   // what the tasks and services of the run do, with their dependencies, for who
   // decides about it; read from the pinned files when the run was submitted
   plan?: Record<string, TaskPlan>
@@ -488,6 +492,8 @@ export type DecisionResult =
   | { status: 'not-waiting'; state: RunState }
   // an approval of accounts that are all approved already: the run waits for others
   | { status: 'already-approved' }
+  // the run no longer fits its owner's lists (see `refusal` of decide): it failed with the reason
+  | { status: 'refused'; reason: string }
 
 interface Entry {
   run: Run
@@ -556,7 +562,9 @@ interface Entry {
   }
 }
 
-type AccountCheck = (account: string) => boolean
+// Whether the caller may see or decide about a run through an account it waits for, and the entries
+// the run reads as it (an approval counts only for the entries its approver covers)
+type AccountCheck = (account: string, entries: string[]) => boolean
 
 export const RUN_ID_PATTERN = /^run_[A-Za-z0-9_-]{16}$/
 export const SANDBOX_ID_PATTERN = /^sbx_[A-Za-z0-9_-]{16}$/
@@ -1390,7 +1398,10 @@ export class RunRegistry {
     id: string,
     outcome: 'approved' | 'rejected',
     canDecide: AccountCheck,
-    reason?: string
+    reason?: string,
+    // the run is refused, and fails with the reason it gives, when it no longer fits its owner's
+    // lists at the approval (see refuseEntries)
+    refusal?: (run: Run) => string | undefined
   ): DecisionResult {
     const entry = this.entries.get(id)
     if (!entry || !this.mayDecide(entry, canDecide)) {
@@ -1403,12 +1414,19 @@ export class RunRegistry {
       return { status: 'not-waiting', state: entry.run.state }
     }
     const by = { iss: decider.iss, sub: decider.sub }
-    const covered = entry.run.approvals.filter((approval) => !approval.approvedBy && canDecide(approval.account))
+    const covered = entry.run.approvals.filter(
+      (approval) => !approval.approvedBy && this.covers(entry, approval.account, canDecide)
+    )
     if (outcome === 'approved' && covered.length === 0) {
       return { status: 'already-approved' }
     }
+    const reasonNow = outcome === 'approved' ? refusal?.(this.copy(entry.run)) : undefined
+    if (reasonNow) {
+      this.finish(entry, 'failed', reasonNow)
+      return { status: 'refused', reason: reasonNow }
+    }
     const accounts = entry.run.approvals
-      .filter((approval) => canDecide(approval.account))
+      .filter((approval) => this.covers(entry, approval.account, canDecide))
       .map((approval) => approval.account)
     this.record(entry, { type: 'approval', outcome, by, accounts, ...(reason ? { reason } : {}) })
     if (outcome === 'rejected') {
@@ -1615,7 +1633,13 @@ export class RunRegistry {
 
   // Whoever uses an account the run needed approved is to see it and decide.
   private mayDecide(entry: Entry, canDecide: AccountCheck): boolean {
-    return (entry.run.approvals ?? []).some((approval) => canDecide(approval.account))
+    return (entry.run.approvals ?? []).some((approval) => this.covers(entry, approval.account, canDecide))
+  }
+
+  // whether the decider covers an account of the run: the entries the run reads as it are the ones
+  // they must be allowed to read
+  private covers(entry: Entry, account: string, canDecide: AccountCheck): boolean {
+    return canDecide(account, entriesOf(admittedEntries(entry.run), account))
   }
 
   private expire(entry: Entry): void {

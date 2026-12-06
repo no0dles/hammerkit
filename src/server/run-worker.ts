@@ -80,6 +80,8 @@ export const workerInputSchema = z
     options: runOptionsSchema,
     // the accounts the run was admitted for; a secret of any other is refused
     accounts: z.array(z.string()),
+    // the entries of their secrets the run was admitted for, per account; an entry of any other is refused
+    entries: z.record(z.array(z.string())).optional(),
     // the operator's providers and accounts, as the server read them from its config
     catalog: z.custom<SecretCatalog>((value) => typeof value === 'object' && value !== null),
     // the cluster and namespace container tasks and services run in, on a Kubernetes backend
@@ -347,6 +349,7 @@ export function getRunHosted(input: WorkerInput, commands: RunnerCommands): Host
   return {
     catalog: input.catalog,
     accounts: input.accounts,
+    entries: input.entries,
     kubernetes: input.kubernetes,
     capabilityRuntime: input.capabilityRuntime,
     runnerCommands: commands,

@@ -6,7 +6,15 @@ import { Duplex } from 'stream'
 import { AddressInfo } from 'net'
 import { Environment, HostedPolicy } from '../executer/environment'
 import { getVersion } from '../version'
-import { detectPlatform, getSandboxRuntimes, getSecretCatalog, getServerAccounts, ServerConfig } from './server-config'
+import {
+  accountSecretsOf,
+  detectPlatform,
+  getSandboxRuntimes,
+  getSecretCatalog,
+  getServerAccounts,
+  listProviderProblem,
+  ServerConfig,
+} from './server-config'
 import { DiscoveryDocument, DISCOVERY_PATH, SERVER_PROTOCOL } from './discovery'
 import { displayName, Principal, quote, TokenError, TokenVerifier, TokenVerifierOptions } from './oauth'
 import {
@@ -17,6 +25,7 @@ import {
   mayRun,
   sandboxPushBranches,
   SubmittedSource,
+  approverCovers,
 } from './policy'
 import { cachePushOf, cacheRegistriesOf } from './cache-push'
 import { runPriorityClass } from './priority-class'
@@ -47,6 +56,9 @@ import { runPlanningEnvironment } from './run-source-environment'
 import { parseWorkNetwork } from '../planner/work-network'
 import { runEnvironment } from './run-environment'
 import { handleAccounts } from './accounts-api'
+import { EntriesByAccount, entriesText } from '../secrets/entries'
+import { listedEntitlementsProblem } from './server-config'
+import { ownerGrant, ownerRefusalOf, refusedByOwner } from './owner-lists'
 import { RunRequest, runRequestSchema } from './run-request'
 import { getRetryRequest } from './run-retry'
 import { HttpError, readJson, RETRY_HEADER, send } from './http'
@@ -490,12 +502,7 @@ export function refuseWake(config: ServerConfig, repos: Pick<RepoAccess, 'readab
   if (run.source.type !== 'ref') {
     return 'a run from a sandbox does not wake'
   }
-  const grant = getGrant(config.entitlements, {
-    iss: run.owner.iss,
-    sub: run.owner.sub,
-    groups: run.owner.groups ?? [],
-    claims: run.owner.claims ?? {},
-  })
+  const grant = ownerGrant(config, run)
   const decision = decideRun({
     grant,
     accounts: run.accounts,
@@ -513,6 +520,11 @@ export function refuseWake(config: ServerConfig, repos: Pick<RepoAccess, 'readab
   if (decision.type === 'approval') {
     return `its owner ${run.owner.sub} may only request ${decision.accounts.join(', ')} now, start it again`
   }
+  // the entries it reads, checked against the lists its owner has now (the same check as an approval's)
+  const lists = refusedByOwner(config, run)
+  if (lists) {
+    return lists
+  }
   if (run.up?.endpoints.length && endpointLevel(grant, run.source.repo) !== 'publish') {
     return `its owner ${run.owner.sub} may no longer publish endpoints of ${run.source.repo}`
   }
@@ -526,6 +538,7 @@ export function runsTheSame(
   next: {
     definition: string
     accounts: string[]
+    entries?: { [account: string]: string[] }
     request: Pick<RunRequest, 'options'>
     source: Extract<RunSource, { type: 'ref' }>
     up: Pick<ServiceRunSpec, 'services' | 'endpoints' | 'sleepTtl'>
@@ -549,6 +562,7 @@ export function runsTheSame(
     run.source.repo === next.source.repo &&
     run.definition === next.definition &&
     sorted(run.accounts) === sorted(next.accounts) &&
+    entriesText(run.entries ?? {}) === entriesText(next.entries ?? {}) &&
     sorted(run.up.services) === sorted(next.up.services) &&
     endpoints(run.up) === endpoints(next.up) &&
     (run.up.sleepTtl ?? null) === (next.up.sleepTtl ?? null) &&
@@ -914,9 +928,11 @@ async function startRun(
     accounts: planned.accounts,
     catalog: config.accounts,
     source: submitted,
-    approvable: (account) => config.entitlements.some((entitlement) => entitlement.accounts[account] === 'use'),
+    // an approver covers the entries the run reads as the account, or nobody can approve it
+    approvable: (account, entries) => approverCovers(config.entitlements, config.accounts, account, entries, principal),
     readable: (repo) => repos.readable(repo),
     onBranches,
+    entries: planned.entries,
   })
   if (decision.type === 'refuse') {
     log(`refuse run iss=${principal.iss} sub=${principal.sub}: ${decision.error}`)
@@ -979,6 +995,13 @@ async function startRun(
       send(res, 400, { error })
       return
     }
+    // the entries are what the lists are checked for, so they may not change with the commit either
+    if (entriesText(pinned.entries) !== entriesText(planned.entries)) {
+      const error = `the entries the run reads change with its commit (${entriesText(pinned.entries)})`
+      log(`refuse run iss=${principal.iss} sub=${principal.sub}: ${error}`)
+      send(res, 400, { error })
+      return
+    }
     planned = pinned
   }
   const up =
@@ -1012,7 +1035,17 @@ async function startRun(
   // A retry is always a new run, which replaces a run of the same name as a new one would.
   if (up && source?.type === 'ref' && approvals.length === 0 && !retryOf) {
     const named = registry.named(principal, up.name)
-    if (named && runsTheSame(named, { definition: version.hash, accounts: planned.accounts, request, source, up })) {
+    if (
+      named &&
+      runsTheSame(named, {
+        definition: version.hash,
+        accounts: planned.accounts,
+        entries: planned.entries,
+        request,
+        source,
+        up,
+      })
+    ) {
       const from = (registry.logs(principal, named.id)?.index.size ?? 0) + 1
       const moved = registry.move(principal, named.id, {
         source,
@@ -1036,6 +1069,7 @@ async function startRun(
         definition: version.hash,
         tasks: request.tasks,
         accounts: planned.accounts,
+        entries: planned.entries,
         plan: planned.plan,
         source: runSource,
         options: request.options,
@@ -1366,6 +1400,10 @@ export async function startServer(
       // the registries a build file's cache may name: the operator's, see cache-push.ts
       cacheRegistries: cacheRegistriesOf(config),
       reserved: getServerAccounts(config),
+      // the entries an account lists: a build file that reads another one is refused when published
+      accountEntries: Object.fromEntries(
+        Object.entries(config.accounts).flatMap(([name, account]) => (account.secrets ? [[name, account.secrets]] : []))
+      ),
       runtimes: config.runtimes,
       backend: config.backend.type,
       network: parseWorkNetwork(config.runs.network),
@@ -1475,6 +1513,8 @@ export async function startServer(
       syncFailed: (runId: string): void => sandboxSync.failed(runId),
     },
     localTasksOnHost,
+    // what the owner of a run stored without its entries may read now, see RunExecutor
+    ownerRefusal: (run: Run, entries: EntriesByAccount) => ownerRefusalOf(config, run, entries),
     // the registry a trusted run writes its cache to, with the password of this server's environment
     cachePush: (run: Run) => cachePushOf(run, config, environment.processEnvs),
     cacheRegistries: cacheRegistriesOf(config),
@@ -1722,12 +1762,25 @@ export async function startServer(
         if (iss && !config.issuers.some((issuer) => issuer.issuer === iss)) {
           throw new Error(`entitlements.${index}: issuer ${iss} is not accepted by the running server`)
         }
-        for (const account of Object.keys(entitlement.accounts)) {
+        for (const [account, value] of Object.entries(entitlement.accounts)) {
           if (!config.accounts[account] || readers.includes(account)) {
             throw new Error(`entitlements.${index}: the running server has no account ${account} to give`)
           }
+          // the entries a list names are of providers of the running accounts, which a reload keeps
+          const problem = accountSecretsOf(value)
+            ?.map((pattern) => listProviderProblem(pattern, account, config.accounts[account].providers))
+            .find((message) => message !== undefined)
+          if (problem) {
+            throw new Error(`entitlements.${index}: ${problem}`)
+          }
         }
       })
+      // the accounts that run are the ones their entitlements are counted by: a reload that drops a list
+      // of the running config, and names more entitlements on the account, is refused
+      const tooMany = listedEntitlementsProblem(next.entitlements, config.accounts)
+      if (tooMany) {
+        throw new Error(`entitlements: ${tooMany}`)
+      }
       const restart = Object.keys(next).filter(
         (key) =>
           key !== 'entitlements' &&

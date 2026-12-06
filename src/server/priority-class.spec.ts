@@ -1,4 +1,4 @@
-import { getGrant } from './policy'
+import { entriesRefusal, getGrant } from './policy'
 import { highestPriorityClass, runPriorityClass, sandboxPriorityClass } from './priority-class'
 import { entitlementSchema, serverConfigSchema } from './server-config'
 
@@ -17,6 +17,8 @@ describe('priority classes of a server', () => {
     return parsed.success ? [] : parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`)
   }
   const kubernetes = { type: 'kubernetes', priorityClasses: ['hk-high', 'hk-low'] }
+  // an account that reads its secrets in the Job of a task needs the image that reads them
+  const kubernetesWithOp = { ...kubernetes, providers: { op: { image: 'op:2' } } }
 
   it('parses a config without priority classes as it did', () => {
     expect(issues({ backend: { type: 'kubernetes' } })).toEqual([])
@@ -49,6 +51,30 @@ describe('priority classes of a server', () => {
       'entitlements.0.priorityClass: the priority class hk-urgent is not in backend.priorityClasses',
       'accounts.prod.priorityClass: the priority class hk-other is not in backend.priorityClasses',
     ])
+  })
+
+  it('parses an entitlement and an account that take both secrets and a priority class', () => {
+    expect(
+      issues({
+        secretProviders: { op: { command: ['op', 'read', '{{ref}}'] } },
+        backend: kubernetesWithOp,
+        accounts: {
+          prod: {
+            providers: { op: { env: {} } },
+            kubernetes: { serviceAccount: 'prod' },
+            priorityClass: 'hk-high',
+            secrets: ['op:op://payments/*'],
+          },
+        },
+        entitlements: [
+          {
+            subject: { iss: IDP, sub: 'alice' },
+            accounts: { prod: { level: 'use', secrets: ['op:op://payments/stripe-*'] } },
+            priorityClass: 'hk-low',
+          },
+        ],
+      })
+    ).toEqual([])
   })
 
   it('refuses priority classes without a kubernetes backend', () => {
@@ -108,6 +134,37 @@ describe('the priority class of a run', () => {
     expect(sandboxPriorityClass(order, entitlements, { iss: IDP, sub: 'alice' })).toBe('hk-high')
     expect(sandboxPriorityClass(order, entitlements.slice(1), { iss: IDP, sub: 'alice' })).toBe('hk-mid')
     expect(sandboxPriorityClass(order, entitlements, { iss: IDP, sub: 'bob' })).toBeUndefined()
+  })
+
+  it('gives a run with an entitlement and an account that take both secrets and a class both', () => {
+    const config = serverConfigSchema.parse({
+      issuers,
+      secretProviders: { op: { command: ['op', 'read', '{{ref}}'] } },
+      backend: { type: 'kubernetes', priorityClasses: order, providers: { op: { image: 'op:2' } } },
+      accounts: {
+        prod: {
+          providers: { op: { env: {} } },
+          kubernetes: { serviceAccount: 'prod' },
+          priorityClass: 'hk-high',
+          secrets: ['op:op://payments/*'],
+        },
+      },
+      entitlements: [
+        {
+          subject: { iss: IDP, sub: 'alice' },
+          accounts: { prod: { level: 'use', secrets: ['op:op://payments/stripe-*'] } },
+          priorityClass: 'hk-low',
+        },
+      ],
+    })
+    const accounts = config.accounts ?? {}
+    const grant = getGrant(config.entitlements ?? [], alice)
+    // the entitlement's class is listed, the account's class is higher and wins
+    expect(grant.priorityClasses).toEqual(['hk-low'])
+    expect(runPriorityClass(order, grant, ['prod'], accounts)).toBe('hk-high')
+    // the entries the run reads must pass the account's list and the caller's
+    expect(entriesRefusal(grant, accounts, 'prod', ['op:op://payments/stripe-api'])).toBeUndefined()
+    expect(entriesRefusal(grant, accounts, 'prod', ['op:op://payments/other'])).toBeDefined()
   })
 
   it('is none for a caller with no classes', () => {

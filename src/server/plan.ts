@@ -29,6 +29,7 @@ import { exceedsNetwork, formatNetwork, isLimitedNetwork, toNetworkSchema, WorkN
 import { RUN_SOURCE_ENVS } from '../environment/run-source-envs'
 import { requireReadableSecrets } from '../secrets/prefetch-secrets'
 import { parseRegistryReference, RegistryReference } from '../cache/backends/registry/registry-reference'
+import { accountListOf, entryRefusal } from '../secrets/entries'
 
 export class DefinitionError extends Error {}
 
@@ -108,6 +109,9 @@ export interface PlanPolicy {
   readableEnvs?: string[]
   // the accounts that only the server uses, such as the one that reads repositories
   reserved?: string[]
+  // per account that lists the entries it may be read as (`secrets` of the account), those patterns:
+  // a secret of an account that reads another entry is refused, the caller is not known yet
+  accountEntries?: { [account: string]: string[] }
   // what tasks may run on; every runtime when left out
   runtimes?: ('docker' | 'local')[]
   // where tasks run: on a cluster, the secrets of providers are read in the Job of a task
@@ -513,6 +517,14 @@ function findItemPolicyProblems(item: Item, policy: PlanPolicy, root: string): s
             `this server names no endpoints of ${source.provider} in backend.providers.${source.provider}.allow ` +
             'for the egress proxy to let through, so the task keeps an open network'
         )
+      }
+    }
+    if (source.type === 'provider' && policy.accountEntries) {
+      // a publisher may not use the account: the refusal names the entry and the account, not its list
+      const own = accountListOf(policy.accountEntries, source.account)
+      const refusal = entryRefusal({ account: own, caller: null }, source.account, `${source.provider}:${source.ref}`)
+      if (refusal) {
+        problems.push(`${item.name}: the secret ${describeSecret(secret).target}: ${refusal}`)
       }
     }
     if (source.type === 'provider' && policy.reserved?.includes(source.account)) {
