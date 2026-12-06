@@ -1,4 +1,5 @@
 import { getTaskPodSpec } from './work-runtime-kubernetes'
+import { PodPlacement } from '../kubernetes/job-placement'
 import { getJobSecretSpec, splitJobSecrets } from '../kubernetes/job-secrets'
 import { environmentMock } from '../executer/environment-mock'
 import { WorkKubernetesEnvironment, WorkKubernetesServer } from './work-environment'
@@ -54,7 +55,7 @@ const secret: WorkSecret = {
 }
 
 describe('the pod of a task that reads a secret of an account', () => {
-  const pod = (placement: { nodeSelector: { [key: string]: string }; tolerations: [] } | null) => {
+  const pod = (placement: PodPlacement | null) => {
     const { inJob } = splitJobSecrets([secret], server)
     const credentials = { dev: [{ key: 'dev.token', path: 'token' }] }
     const secretSpec = getJobSecretSpec(task, inJob, server, credentials, environmentMock(tmpdir()))
@@ -89,5 +90,21 @@ describe('the pod of a task that reads a secret of an account', () => {
 
   it('leaves the token to a pod that runs off a server', () => {
     expect(pod(null).automountServiceAccountToken).toBeUndefined()
+  })
+
+  it('takes the priority class of its run, with the nodes of its pool', () => {
+    const placement = { nodeSelector: { 'kubernetes.io/os': 'linux', 'kubernetes.io/arch': 'amd64' }, tolerations: [] }
+    expect(pod({ ...placement, priorityClassName: 'hk-high' })).toMatchObject({
+      automountServiceAccountToken: false,
+      nodeSelector: placement.nodeSelector,
+      tolerations: [],
+      priorityClassName: 'hk-high',
+    })
+  })
+
+  it('takes no priority class when its run has none, or when it runs without a server', () => {
+    const placement = { nodeSelector: {}, tolerations: [] }
+    expect(pod(placement)).not.toHaveProperty('priorityClassName')
+    expect(pod(null)).not.toHaveProperty('priorityClassName')
   })
 })

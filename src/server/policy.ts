@@ -175,8 +175,7 @@ export function getGrant(entitlements: Entitlement[], principal: Principal): Gra
       }
     }
   })
-<<<<<<< HEAD
-  return { accounts, entries, repos, builds, sandboxes, endpoints, checks, observe, matched }
+  return { accounts, entries, repos, builds, sandboxes, endpoints, checks, observe, priorityClasses, matched }
 }
 
 // The entries an account may be read as, once an entitlement that names it adds its `secrets`: the
@@ -314,9 +313,6 @@ export function refuseEntries(
     }
   }
   return undefined
-=======
-  return { accounts, repos, builds, sandboxes, endpoints, checks, observe, priorityClasses, matched }
->>>>>>> origin/release/2.2.0
 }
 
 // What the caller may do with the endpoints of service runs of a repository: the higher

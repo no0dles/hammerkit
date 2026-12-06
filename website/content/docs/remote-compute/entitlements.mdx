@@ -221,7 +221,6 @@ longer waiting is `409`. Each call is logged with who decided and the result, an
 decision is an event of the run, so the one who asked sees who approved it.
 `hammerkit remote accounts` shows the caller's levels. The command line has [`remote approvals`, `approve` and `reject`](/docs/cli/remote#approving-runs).
 
-<<<<<<< HEAD
 ### Approvals and entries
 
 An approver covers an account only when their own entries of it hold every entry the run reads as that
@@ -231,7 +230,7 @@ longer fits. A sleeping service is checked the same way when it wakes, and does 
 longer fits. A run stored before its entries were recorded is checked the same way, on the entries its
 plan reads. The rule for who may approve, and the `409`, are described in
 [Limiting the entries](/docs/remote-compute/accounts#limiting-the-entries).
-=======
+
 ## Priority classes
 
 An entitlement can name the PriorityClass of the runs and sandboxes it covers, one of the
@@ -253,7 +252,6 @@ Every entitlement that matches the caller gives its class, even one whose `repos
 any run its owner starts, not only the runs it grants. Give a class only to entitlements whose
 owner may run at that class anywhere on the server. The files pod of a sandbox takes the highest class of the entitlements that name its
 owner as a `subject`. See [priority classes](/docs/remote-compute/backend#priority-classes).
->>>>>>> origin/release/2.2.0
 
 ## Changing entitlements
 

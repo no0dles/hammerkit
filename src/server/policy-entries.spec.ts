@@ -44,6 +44,7 @@ describe('decideRun and the entries an account reads', () => {
     endpoints: [],
     checks: false,
     observe: false,
+    priorityClasses: [],
     matched: [0],
     entries,
   })
@@ -162,6 +163,7 @@ describe('refuseEntries', () => {
     builds: 'run',
     sandboxes: [],
     endpoints: [],
+    priorityClasses: [],
     checks: false,
     observe: false,
     matched: [0],
