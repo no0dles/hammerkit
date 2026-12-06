@@ -165,6 +165,7 @@ backend:
 | `backend.capabilities.allow`        | The capabilities a task may add. A build file with a task that adds another is refused when it is published or proposed (`400`); without `capabilities` the server allows none. |
 | `backend.capabilities.runtimeClass` | `kubernetes` only. The RuntimeClass the pods of tasks that add capabilities run in.                                                                                             |
 | `backend.capabilities.runtime`      | `host` only. The docker runtime the containers of those tasks run in, as named in the daemon's `daemon.json`.                                                                   |
+| `backend.priorityClasses`           | `kubernetes` only. The PriorityClasses of the cluster, highest first, that entitlements and accounts name. See [priority classes](#priority-classes).                           |
 | `sandboxes.capabilities`            | What a run on a [sandbox](/docs/remote-compute/sandboxes) may add, out of `allow`. None by default: a sandbox holds code nobody reviewed.                                       |
 
 Only the containers of tasks that add capabilities run in the sandbox, the others run as before,
@@ -541,6 +542,47 @@ restore from the cache. Size `requests.storage` for the branches that run at onc
 warm.
 After a restart, the server finds the claims it kept before when its first run starts, and
 removes them as they expire. Services keep no claim; theirs go with the run.
+
+### Priority classes
+
+`backend.priorityClasses` lists the PriorityClasses of the cluster, highest first. List only the
+PriorityClasses the operator created for hammerkit. Do not list `system-cluster-critical` or
+`system-node-critical`, which the cluster has for its own pods. The operator creates the listed
+classes; hammerkit never creates or reads them, so the server needs no right to read
+PriorityClasses. An [entitlement](/docs/remote-compute/entitlements) or an
+[account](/docs/remote-compute/accounts) names one with `priorityClass`:
+
+```yaml title="server.yaml"
+backend:
+  type: kubernetes
+  priorityClasses: [hk-deploy, hk-ci, hk-sandbox]
+accounts:
+  prod:
+    priorityClass: hk-deploy
+entitlements:
+  - subject: { iss: https://login.corp, sub: alice }
+    accounts: { prod: use }
+    priorityClass: hk-ci
+```
+
+- The highest class wins: a run takes the highest (by the order of the list) of the classes of the
+  caller's entitlements and of the accounts it uses. Here alice's run on `prod` takes `hk-deploy`.
+- A run takes its class when it first starts, after its approval if it needs one. A run keeps that
+  class when it resumes after a restart or when its services wake, and never changes it mid-run.
+  The one exception: if the operator removes the class from `priorityClasses`, the run drops it and
+  takes none from then on, so its pods are not left waiting for a class that is gone.
+- Only a run recorded before this version, which has no class field, gets its class when it next
+  starts or resumes. A run that started with no class keeps none.
+- Every pod of the run takes the class: the Jobs of tasks, the Deployments of services, the pods
+  that copy files into claims, and the egress proxies. The pods of a sandbox take the highest class
+  of the entitlements of its owner. A run on a sandbox, its runner pod included, takes the run's
+  class.
+- Setting a class needs no extra right: the server creates pods as it does without one, and never
+  reads PriorityClasses.
+- Preemption works at node level only: a pending pod of a higher class evicts lower class pods on a
+  node it can run on. A namespace ResourceQuota still refuses a pod that exceeds it, whatever its class.
+- A class that is not in `priorityClasses` is refused when the config is read, and so is a class on
+  a `host` backend.
 
 ### Pools
 

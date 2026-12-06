@@ -1,7 +1,8 @@
 ---
-title: "Entitlements"
-description: "Who may use or request which service account, run from which repositories and publish which build files."
+title: 'Entitlements'
+description: 'Who may use or request which service account, run from which repositories and publish which build files.'
 ---
+
 An entitlement says which service accounts a caller may use, and what they may do
 with build files. The server matches the validated claims of the token only, never
 anything the caller sends along. Nothing is allowed by default.
@@ -24,27 +25,27 @@ entitlements:
     builds: publish
 ```
 
-| Key | What it does |
-| --- | --- |
-| `subject`, `group` or `claims` | Who the entry is for, exactly one of them, see [Who](#who). |
-| `accounts` | The [service accounts](/docs/remote-compute/accounts) the caller may `use` or `request`, see [Account levels](#account-levels). |
-| `repos` | The repositories the caller may name in a run from a git ref, see [Repositories](#repositories). |
-| `builds` | What the caller may do with build files: `run`, `propose` or `publish`, see [Build file levels](#build-file-levels). |
-| `checks` | `read`: the caller may look up the [checks](/docs/remote-compute/checks) of the repositories of `repos`, and nothing else, for a CI job that only verifies. A `builds` level allows it too. Like the other levels it combines with the `repos` of every entitlement that matches the caller. |
-| `sandboxes` | The repositories the caller may keep [sandboxes](/docs/remote-compute/sandboxes) of, one `repo` (`host/path` pattern) per entry with a `pull` or `push` type per branch pattern (`branches`). A list of its own: `repos` is for runs from a ref. |
-| `endpoints` | The repositories whose [service runs](/docs/remote-compute/service-runs) the caller may open the endpoints of (`open`), or also publish endpoints in their own (`publish`), one `repo` pattern and `level` per entry, see [Who opens an endpoint](/docs/remote-compute/service-runs#who-opens-an-endpoint). |
-| `observe` | `true`: the caller sees every run of the server whole, who started it, what its tasks run and its log, in [`remote status`](/docs/remote-compute/status), `remote runs --all`, `remote logs`, the dashboard and `GET /v1/runs?scope=all`, and the published build files as who has a `builds` level does. It also reads every [sandbox](/docs/remote-compute/sandboxes), its files, search and changes, in the dashboard and through `GET /v1/sandboxes?scope=all`. For operators; it stops, extends and approves nothing, and changes no sandbox. |
+| Key                            | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `subject`, `group` or `claims` | Who the entry is for, exactly one of them, see [Who](#who).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `accounts`                     | The [service accounts](/docs/remote-compute/accounts) the caller may `use` or `request`, see [Account levels](#account-levels).                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `repos`                        | The repositories the caller may name in a run from a git ref, see [Repositories](#repositories).                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `builds`                       | What the caller may do with build files: `run`, `propose` or `publish`, see [Build file levels](#build-file-levels).                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `checks`                       | `read`: the caller may look up the [checks](/docs/remote-compute/checks) of the repositories of `repos`, and nothing else, for a CI job that only verifies. A `builds` level allows it too. Like the other levels it combines with the `repos` of every entitlement that matches the caller.                                                                                                                                                                                                                                                       |
+| `sandboxes`                    | The repositories the caller may keep [sandboxes](/docs/remote-compute/sandboxes) of, one `repo` (`host/path` pattern) per entry with a `pull` or `push` type per branch pattern (`branches`). A list of its own: `repos` is for runs from a ref.                                                                                                                                                                                                                                                                                                   |
+| `endpoints`                    | The repositories whose [service runs](/docs/remote-compute/service-runs) the caller may open the endpoints of (`open`), or also publish endpoints in their own (`publish`), one `repo` pattern and `level` per entry, see [Who opens an endpoint](/docs/remote-compute/service-runs#who-opens-an-endpoint).                                                                                                                                                                                                                                        |
+| `observe`                      | `true`: the caller sees every run of the server whole, who started it, what its tasks run and its log, in [`remote status`](/docs/remote-compute/status), `remote runs --all`, `remote logs`, the dashboard and `GET /v1/runs?scope=all`, and the published build files as who has a `builds` level does. It also reads every [sandbox](/docs/remote-compute/sandboxes), its files, search and changes, in the dashboard and through `GET /v1/sandboxes?scope=all`. For operators; it stops, extends and approves nothing, and changes no sandbox. |
 
 An entry names accounts, a `builds` level, `checks`, `sandboxes`, `endpoints`, `observe` or more of them. `checks`
 needs `repos`.
 
 ## Who
 
-| Who | Matches |
-| --- | --- |
-| `subject: {iss, sub}` | exactly that person or client; an optional `name` is how the dashboard names its runs when its tokens name nobody, such as a service account's without `--include-email` |
-| `group: {iss, name}` | every caller of that issuer whose groups claim lists the name |
-| `claims: {iss, match}` | every token of that issuer whose string claims equal all of `match`, for CI jobs (repository, ref, environment) |
+| Who                    | Matches                                                                                                                                                                  |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `subject: {iss, sub}`  | exactly that person or client; an optional `name` is how the dashboard names its runs when its tokens name nobody, such as a service account's without `--include-email` |
+| `group: {iss, name}`   | every caller of that issuer whose groups claim lists the name                                                                                                            |
+| `claims: {iss, match}` | every token of that issuer whose string claims equal all of `match`, for CI jobs (repository, ref, environment)                                                          |
 
 A caller gets what all entitlements that match give, and nothing when no entry
 matches. Every account that an entitlement names has to be defined under `accounts`,
@@ -54,8 +55,8 @@ a typo stops the server at startup.
 
 `accounts` maps an account to a level:
 
-* `use` runs on the account at once and approves the runs others request on it.
-* `request` lets the caller ask for runs on the account. Such a run waits until
+- `use` runs on the account at once and approves the runs others request on it.
+- `request` lets the caller ask for runs on the account. Such a run waits until
   somebody who may `use` the account approves it, see [Approvals](#approvals).
 
 When several entitlements give a level for the same account, `use` wins. The account that
@@ -92,11 +93,11 @@ caller who matches the first two entitlements above may read `op://payments/stri
 `builds` is what the caller may do with [build files](/docs/remote-compute/build-files), one
 level that includes the lower ones:
 
-| `builds` | May |
-| --- | --- |
-| `run` | start runs of published build files. Without a level nothing runs, an account alone does not allow it. |
+| `builds`  | May                                                                                                                                               |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `run`     | start runs of published build files. Without a level nothing runs, an account alone does not allow it.                                            |
 | `propose` | also send new versions, which somebody who may publish approves, see [Proposing a version](/docs/remote-compute/build-files#proposing-a-version). |
-| `publish` | also publish build files. Who defines the work does not have to be who runs it. |
+| `publish` | also publish build files. Who defines the work does not have to be who runs it.                                                                   |
 
 A build file has no name, a version is the hash of its files, so the config never lists build files.
 
@@ -167,25 +168,25 @@ entitlements:
     accounts: { op-payments-dev: use, op-payments-prod: request }
     builds: run
 approvals:
-  timeout: 1h        # how long a run waits, default: until somebody decides
-  maxWaiting: 100    # runs waiting at the same time, default 100
-  maxWaitingPerProposer: 10   # proposals one proposer has waiting, default 10
+  timeout: 1h # how long a run waits, default: until somebody decides
+  maxWaiting: 100 # runs waiting at the same time, default 100
+  maxWaitingPerProposer: 10 # proposals one proposer has waiting, default 10
 ```
 
-| Key | What it does |
-| --- | --- |
-| `approvals.timeout` | How long a requested run, or a [proposed version](/docs/remote-compute/build-files#proposing-a-version), waits for its decision before it is rejected or expires. Not set by default: a run or a proposal then waits until somebody decides. A duration such as `1h` or `30d` sets one. |
-| `approvals.maxWaiting` | Runs, and separately proposals, that wait at the same time; more are refused with `503`. `100` by default. |
-| `approvals.maxWaitingPerProposer` | Proposals one person (or agent) may have waiting at the same time; more are refused with `503`, and the proposal says how many are waiting. Without a time limit a proposal waits until somebody decides, so this keeps one proposer from filling `maxWaiting`. `10` by default. |
-| `approvals.cooldown` | After a proposal was rejected, how long its proposer can not propose that build file again, and nobody that version. `10m` by default. |
+| Key                               | What it does                                                                                                                                                                                                                                                                            |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `approvals.timeout`               | How long a requested run, or a [proposed version](/docs/remote-compute/build-files#proposing-a-version), waits for its decision before it is rejected or expires. Not set by default: a run or a proposal then waits until somebody decides. A duration such as `1h` or `30d` sets one. |
+| `approvals.maxWaiting`            | Runs, and separately proposals, that wait at the same time; more are refused with `503`. `100` by default.                                                                                                                                                                              |
+| `approvals.maxWaitingPerProposer` | Proposals one person (or agent) may have waiting at the same time; more are refused with `503`, and the proposal says how many are waiting. Without a time limit a proposal waits until somebody decides, so this keeps one proposer from filling `maxWaiting`. `10` by default.        |
+| `approvals.cooldown`              | After a proposal was rejected, how long its proposer can not propose that build file again, and nobody that version. `10m` by default.                                                                                                                                                  |
 
-* The accounts of a run are derived from the secrets of the published, hash-pinned
+- The accounts of a run are derived from the secrets of the published, hash-pinned
   build file, see [Accounts](/docs/remote-compute/accounts). Nothing in the request can change them, so
   every run that reads a production secret as a requester is held, whatever its tasks
   are called or labelled, and whoever may [publish](/docs/remote-compute/build-files) cannot lift it.
-* A run needs an approval for the accounts the caller can only request, the others
+- A run needs an approval for the accounts the caller can only request, the others
   they use. `deploy` waits for `op-payments-prod` while `test` in the same run does not.
-* An approver covers every account they may `use`. A run that waits for accounts A and
+- An approver covers every account they may `use`. A run that waits for accounts A and
   B is released as soon as the approvals cover both: one person who uses both is
   enough, otherwise two approve, one per account. Each account has its entry in the
   run's `approvals`, with who approved it. With a `timeout` they share one expiry: a run
@@ -193,33 +194,34 @@ approvals:
   rejects. Without one, the run waits until somebody covers or rejects it. More than
   `maxWaiting` waiting runs are refused with `503`. A run that waits keeps waiting over a
   restart, with the expiry it had, see [Limits and restarts](/docs/remote-compute/runs#limits-and-restarts).
-* A request for an account that nobody may use is refused at once (`409 nobody can
-  approve <account>`) and not left to expire.
-* A caller approves what they have access to, and nobody approves their own run. A
+- A request for an account that nobody may use is refused at once (`409 nobody can
+approve <account>`) and not left to expire.
+- A caller approves what they have access to, and nobody approves their own run. A
   caller who uses none of the accounts that wait sees nothing of the run. Approvers see
   the published build files, so they can read what they approve, and nothing more.
-* The approver is shown what to decide on: the tasks and services the run executes
+- The approver is shown what to decide on: the tasks and services the run executes
   with their dependencies as `plan` (commands, image, the secrets and the account each
   is read as, mounts, ports and the `flags` to look at first, never a value), the
   accounts, the version, the source and the options. Who uses an account a run needed
   approved may also read that run (`GET /v1/runs/<id>`, its events and its logs) and cancel it;
   `GET /v1/runs` stays the caller's own.
-* What an approval cannot cover is what the code does: pinning commands does not pin the
+- What an approval cannot cover is what the code does: pinning commands does not pin the
   code they run, so an account that matters should also be limited to `source: [ref]`
   and `refs`.
 
-| Call | What it does |
-| --- | --- |
-| `GET /v1/approvals` | The runs waiting for an approval the caller can give, with who asked, the build file version, tasks, accounts, source and options. |
-| `GET /v1/approvals/<id>` | One of them. |
+| Call                              | What it does                                                                                                                                             |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /v1/approvals`               | The runs waiting for an approval the caller can give, with who asked, the build file version, tasks, accounts, source and options.                       |
+| `GET /v1/approvals/<id>`          | One of them.                                                                                                                                             |
 | `POST /v1/approvals/<id>/approve` | Approve the accounts the caller uses; the run is queued when all are covered (`already-approved` is `409`). The body is optional: `{ "reason": "..." }`. |
-| `POST /v1/approvals/<id>/reject` | End the run; the reason (up to 500 characters) becomes its `error`. |
+| `POST /v1/approvals/<id>/reject`  | End the run; the reason (up to 500 characters) becomes its `error`.                                                                                      |
 
 What a caller may not approve does not exist for them (`404`), and a run that is no
 longer waiting is `409`. Each call is logged with who decided and the result, and the
 decision is an event of the run, so the one who asked sees who approved it.
 `hammerkit remote accounts` shows the caller's levels. The command line has [`remote approvals`, `approve` and `reject`](/docs/cli/remote#approving-runs).
 
+<<<<<<< HEAD
 ### Approvals and entries
 
 An approver covers an account only when their own entries of it hold every entry the run reads as that
@@ -229,6 +231,29 @@ longer fits. A sleeping service is checked the same way when it wakes, and does 
 longer fits. A run stored before its entries were recorded is checked the same way, on the entries its
 plan reads. The rule for who may approve, and the `409`, are described in
 [Limiting the entries](/docs/remote-compute/accounts#limiting-the-entries).
+=======
+## Priority classes
+
+An entitlement can name the PriorityClass of the runs and sandboxes it covers, one of the
+`backend.priorityClasses` of a `kubernetes` server:
+
+```yaml title="server.yaml"
+entitlements:
+  - subject: { iss: https://login.corp, sub: alice }
+    builds: run
+    priorityClass: hk-ci
+```
+
+A run takes the highest class of the entitlements that match its owner and of the accounts it uses,
+and its pods take it. The highest is the first of the list, so the order of `priorityClasses`
+decides it.
+
+Every entitlement that matches the caller gives its class, even one whose `repos`, `sandboxes` or
+`accounts` do not cover the run. An entitlement with a higher class therefore raises the class of
+any run its owner starts, not only the runs it grants. Give a class only to entitlements whose
+owner may run at that class anywhere on the server. The files pod of a sandbox takes the highest class of the entitlements that name its
+owner as a `subject`. See [priority classes](/docs/remote-compute/backend#priority-classes).
+>>>>>>> origin/release/2.2.0
 
 ## Changing entitlements
 

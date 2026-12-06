@@ -828,6 +828,8 @@ export class KubernetesExecutor implements RunExecutor {
         // the claims of a service run go with its namespace
         ...(this.keep > 0 && !run.up ? { volumeScope: getVolumeScope(run) } : {}),
         ...(run.up ? { serviceRun: true as const } : {}),
+        // the class of the run's pods (`backend.priorityClasses`), none when it has none
+        ...(run.priorityClass ? { priorityClass: run.priorityClass } : {}),
         ...(openGate ? { openGate } : {}),
         // what the execution before a restart left, its tasks and services take over
         ...(context.resumed ? { resumed: { logs: context.resumed.logs } } : {}),

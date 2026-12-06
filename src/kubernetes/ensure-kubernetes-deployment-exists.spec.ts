@@ -28,7 +28,12 @@ vi.mock('./await-running-state', () => ({
 vi.mock('../planner/service-definition', () => ({ getServiceDefinitionHash: () => 'definition' }))
 vi.mock('./job-placement', async (original) => ({
   ...(await original<typeof import('./job-placement')>()),
-  getPodPlacement: () => ({ nodeSelector: {}, tolerations: [] }),
+  // the nodes and the priority class of the run, as the real placement has them (job-placement.spec.ts)
+  getPodPlacement: (server: { priorityClass?: string }) => ({
+    nodeSelector: {},
+    tolerations: [],
+    ...(server.priorityClass ? { priorityClassName: server.priorityClass } : {}),
+  }),
 }))
 vi.mock('./network-policy', () => ({ getNetworkLabels: () => ({}) }))
 
@@ -50,6 +55,42 @@ const service = {
 } as unknown as WorkItem<ContainerWorkService>
 
 describe('ensureKubernetesDeploymentExists', () => {
+  it('gives the pod of a service the priority class of its run, and none when it has none', async () => {
+    const deployed = async (server: object) => {
+      const created: any[] = []
+      const instance = {
+        objectApi: {
+          read: vi.fn(async () => {
+            throw { code: 404 }
+          }),
+          create: vi.fn(async (spec: any) => {
+            created.push(spec)
+            return { ...spec, status: { availableReplicas: 0 } }
+          }),
+        },
+      } as any
+      const env = {
+        type: 'kubernetes',
+        namespace: 'caller',
+        httpRoutes: [],
+        networkPolicyEnforced: true,
+        server,
+      } as unknown as WorkKubernetesEnvironment
+      await ensureKubernetesDeploymentExists(
+        instance,
+        env,
+        service,
+        { mounts: [], volumes: [], workspace: [] } as any,
+        { env: [], mounts: [], volumes: [] } as any,
+        'state',
+        { env: [], hostAliases: [], initContainers: [] }
+      )
+      return created[0].spec.template.spec
+    }
+    expect(await deployed({ run: 'run_1', priorityClass: 'hk-high' })).toMatchObject({ priorityClassName: 'hk-high' })
+    expect(await deployed({ run: 'run_1' })).not.toHaveProperty('priorityClassName')
+  })
+
   it('selects only the pods of its own run on a server, whose runs share the namespace', async () => {
     const created: any[] = []
     const instance = {

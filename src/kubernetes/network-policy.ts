@@ -567,25 +567,20 @@ export function getProxyReadinessScript(ports: number[]): string {
   )
 }
 
-async function ensureProxy(
-  instance: KubernetesInstance,
-  env: WorkKubernetesEnvironment,
-  item: ContainerItem,
-  network: Extract<WorkNetwork, { type: 'allow' }>,
-  hostAliases: V1HostAlias[],
-  scope: KubernetesNetworkScope,
-  proxy: ProxyIdentity,
-  secretHosts: string[] = []
-): Promise<{ ip: string; reused: boolean }> {
-  const name = proxy.name
-  const labels = { [PROXY_LABEL]: proxy.key }
-  const metadata = {
-    namespace: env.namespace,
-    name,
-    annotations: { 'hammerkit.dev/version': getVersion() },
-    labels: { ...labels, ...getProxyLabels(env, item, proxy) },
-    ...(proxy.owner ? { ownerReferences: [proxy.owner] } : {}),
-  }
+// The Deployment of an egress proxy. On a server the proxy runs on the nodes of the first pool,
+// with the priority class of the run.
+export function buildProxyDeployment(options: {
+  env: WorkKubernetesEnvironment
+  item: ContainerItem
+  network: Extract<WorkNetwork, { type: 'allow' }>
+  hostAliases: V1HostAlias[]
+  name: string
+  labels: { [label: string]: string }
+  metadata: NonNullable<V1Deployment['metadata']> & { name: string; namespace: string }
+  proxy: ProxyIdentity
+  secretHosts: string[]
+}): V1Deployment & KubernetesObjectHeader {
+  const { env, item, network, hostAliases, name, labels, metadata, proxy, secretHosts } = options
   // on a server the proxy runs on the nodes of the first pool
   const placement = env.server ? getPodPlacement(env.server, undefined) : null
   const deployment: V1Deployment & KubernetesObjectHeader = {
@@ -606,7 +601,13 @@ async function ensureProxy(
         spec: {
           hostAliases,
           automountServiceAccountToken: false,
-          ...(placement ? { nodeSelector: placement.nodeSelector, tolerations: placement.tolerations } : {}),
+          ...(placement
+            ? {
+                nodeSelector: placement.nodeSelector,
+                tolerations: placement.tolerations,
+                ...(placement.priorityClassName ? { priorityClassName: placement.priorityClassName } : {}),
+              }
+            : {}),
           // unprivileged, it still listens on the port of a TCP forward below
           // 1024; a sysctl every Pod Security level allows
           securityContext: { sysctls: [{ name: 'net.ipv4.ip_unprivileged_port_start', value: '0' }] },
@@ -645,6 +646,39 @@ async function ensureProxy(
       },
     },
   }
+  return deployment
+}
+
+async function ensureProxy(
+  instance: KubernetesInstance,
+  env: WorkKubernetesEnvironment,
+  item: ContainerItem,
+  network: Extract<WorkNetwork, { type: 'allow' }>,
+  hostAliases: V1HostAlias[],
+  scope: KubernetesNetworkScope,
+  proxy: ProxyIdentity,
+  secretHosts: string[] = []
+): Promise<{ ip: string; reused: boolean }> {
+  const name = proxy.name
+  const labels = { [PROXY_LABEL]: proxy.key }
+  const metadata = {
+    namespace: env.namespace,
+    name,
+    annotations: { 'hammerkit.dev/version': getVersion() },
+    labels: { ...labels, ...getProxyLabels(env, item, proxy) },
+    ...(proxy.owner ? { ownerReferences: [proxy.owner] } : {}),
+  }
+  const deployment = buildProxyDeployment({
+    env,
+    item,
+    network,
+    hostAliases,
+    name,
+    labels,
+    metadata,
+    proxy,
+    secretHosts,
+  })
   const service: V1Service & KubernetesObjectHeader = {
     apiVersion: 'v1',
     kind: 'Service',

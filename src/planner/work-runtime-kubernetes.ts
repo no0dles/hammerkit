@@ -12,7 +12,18 @@ import { kubernetesService } from '../executer/kubernetes-service'
 import { WorkKubernetesEnvironment } from './work-environment'
 import { createKubernetesInstances, KubernetesInstance } from '../kubernetes/kubernetes-instance'
 import { getEnvironmentVariables } from '../environment/replace-env-variables'
-import { V1Container, V1Deployment, V1EnvVar, V1Job, V1Pod, V1PodSpec, V1VolumeMount } from '@kubernetes/client-node'
+import {
+  V1Affinity,
+  V1Container,
+  V1Deployment,
+  V1EnvVar,
+  V1HostAlias,
+  V1Job,
+  V1Pod,
+  V1PodSpec,
+  V1Volume,
+  V1VolumeMount,
+} from '@kubernetes/client-node'
 import { apply, KubernetesObjectHeader, statusCodeOf } from '../kubernetes/apply'
 import { ensureKubernetesServiceExists } from '../kubernetes/ensure-kubernetes-service-exists'
 import {
@@ -79,6 +90,7 @@ import {
   getPodPlacement,
   getPodRuntimeClass,
   getRunLabelValue,
+  PodPlacement,
 } from '../kubernetes/job-placement'
 import {
   ensureKubernetesItemNetwork,
@@ -396,6 +408,35 @@ export function getTaskPodSpec(
  * the command's container gets the proxy variables of a limited network without it. A task that
  * adds capabilities gets them in the sandbox's RuntimeClass only.
  */
+/**
+ * The pod of a task's Job. On a server the pod is the build's: no token of the namespace, the
+ * nodes of its pool, and the priority class of its run (`placement`, null without a server).
+ */
+export function getTaskJobPodSpec(options: {
+  containers: Pick<V1PodSpec, 'initContainers' | 'containers' | 'runtimeClassName'>
+  volumes: V1Volume[]
+  affinity?: V1Affinity
+  hostAliases: V1HostAlias[]
+  placement: PodPlacement | null
+}): V1PodSpec {
+  const { containers, volumes, affinity, hostAliases, placement } = options
+  return {
+    ...containers,
+    volumes,
+    ...(affinity ? { affinity } : {}),
+    hostAliases,
+    restartPolicy: 'Never',
+    ...(placement
+      ? {
+          automountServiceAccountToken: false,
+          nodeSelector: placement.nodeSelector,
+          tolerations: placement.tolerations,
+          ...(placement.priorityClassName ? { priorityClassName: placement.priorityClassName } : {}),
+        }
+      : {}),
+  }
+}
+
 export function getTaskJobContainers(options: {
   task: WorkItem<ContainerWorkTask>
   cmd: WorkCommand
@@ -706,6 +747,7 @@ export function kubernetesTaskRuntime(
                   },
                   labels,
                 },
+<<<<<<< HEAD
                 spec: getTaskPodSpec({
                   task,
                   cmd,
@@ -716,6 +758,20 @@ export function kubernetesTaskRuntime(
                   secretSpec,
                   mounts: persistence.mounts.map((m) => m.mount),
                   kubernetes,
+=======
+                spec: getTaskJobPodSpec({
+                  containers: getTaskJobContainers({
+                    task,
+                    cmd,
+                    container,
+                    envs,
+                    secrets,
+                    network,
+                    secretSpec,
+                    mounts: persistence.mounts.map((m) => m.mount),
+                    kubernetes,
+                  }),
+>>>>>>> origin/release/2.2.0
                   volumes: [
                     ...persistence.volumes,
                     ...persistence.workspace,

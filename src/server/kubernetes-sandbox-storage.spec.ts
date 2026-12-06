@@ -25,13 +25,15 @@ import { getCallerNamespace } from './kubernetes-backend'
 import {
   AnswerReader,
   ConnectionClosedError,
+  getFilesPod,
   getSandboxNames,
   KubernetesSandboxStorage,
 } from './kubernetes-sandbox-storage'
+import { sandboxPriorityClass } from './priority-class'
 import { SandboxFileError } from './sandbox-files'
 import { sandboxPodMain } from './sandbox-pod'
 import { SandboxError, SandboxRegistry } from './sandboxes'
-import { KubernetesBackend, ServerConfig, serverConfigSchema } from './server-config'
+import { entitlementSchema, KubernetesBackend, ServerConfig, serverConfigSchema } from './server-config'
 
 const alice = { iss: 'https://idp.corp', sub: 'alice' }
 const bob = { iss: 'https://idp.corp', sub: 'bob' }
@@ -39,6 +41,32 @@ const REPO = 'git.test/corp/payments'
 // the readyState values of a websocket
 const WS_OPEN = 1
 const WS_CLOSED = 3
+
+describe('the pod of the files of a sandbox', () => {
+  const backend = serverConfigSchema.parse({
+    issuers: [{ issuer: 'https://idp.corp', audience: 'hammerkit' }],
+    backend: { type: 'kubernetes', priorityClasses: ['hk-high', 'hk-low'] },
+  }).backend as KubernetesBackend
+  const order = backend.type === 'kubernetes' ? backend.priorityClasses : undefined
+  const key = { id: 'sbx_gQG2IOLhrECejrl2', owner: alice }
+  const entitlements = [
+    { subject: alice, builds: 'run', priorityClass: 'hk-low' },
+    { subject: bob, builds: 'run' },
+  ].map((entitlement) => entitlementSchema.parse(entitlement))
+
+  it('takes the priority class its owner’s entitlements give, and none when they give none', () => {
+    const owned = getFilesPod(backend, key, 'hammerkit-owner', sandboxPriorityClass(order, entitlements, alice))
+    expect(owned.spec?.priorityClassName).toBe('hk-low')
+    expect(owned.spec?.containers[0].name).toBe('files')
+    const unclassed = getFilesPod(
+      backend,
+      { ...key, owner: bob },
+      'hammerkit-bob',
+      sandboxPriorityClass(order, entitlements, bob)
+    )
+    expect(unclassed.spec).not.toHaveProperty('priorityClassName')
+  })
+})
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync(

@@ -50,6 +50,7 @@ describe('getGrant', () => {
       endpoints: [],
       checks: false,
       observe: false,
+      priorityClasses: [],
       matched: [],
     })
     expect(getGrant([], alice).accounts).toEqual({})
@@ -190,6 +191,7 @@ describe('decideRun', () => {
     builds,
     sandboxes: sandboxes ? [{ repo: 'github.com/corp/*', branches: { main: 'pull' } }] : [],
     endpoints: [],
+    priorityClasses: [],
     matched: [0],
   })
   const base = (over: Partial<RunDecisionInput>): RunDecisionInput => ({
@@ -422,6 +424,7 @@ describe('decideSandbox', () => {
     builds: 'run',
     sandboxes: [{ repo: 'github.com/corp/*', branches: { main: 'pull', 'agent/**': 'push' } }],
     endpoints: [],
+    priorityClasses: [],
     matched: [0],
     ...over,
   })
@@ -517,6 +520,7 @@ describe('sandboxBranchType', () => {
     builds: null,
     sandboxes,
     endpoints: [],
+    priorityClasses: [],
     matched: [0],
   })
 
@@ -546,6 +550,7 @@ describe('sandboxPushBranches', () => {
     builds: null,
     sandboxes,
     endpoints: [],
+    priorityClasses: [],
     matched: [0],
   })
 

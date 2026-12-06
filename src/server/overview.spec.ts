@@ -56,6 +56,7 @@ function grant(extra: Partial<Grant> = {}): Grant {
     builds: 'run',
     sandboxes: [],
     endpoints: [],
+    priorityClasses: [],
     checks: false,
     observe: false,
     matched: [0],

@@ -36,6 +36,9 @@ export interface Grant {
   endpoints: EndpointGrant[]
   // whether an entitlement gives `checks: read` (a builds level includes it)
   checks: boolean
+  // the priority classes of the matched entitlements, in their order; the highest of them and of
+  // the accounts a run uses is its class (runPriorityClass)
+  priorityClasses: string[]
   // whether an entitlement gives `observe`: every run of the server may be seen
   observe: boolean
   // the entitlements that matched, for the log
@@ -124,12 +127,16 @@ export function getGrant(entitlements: Entitlement[], principal: Principal): Gra
   let builds: BuildsLevel | null = null
   let checks = false
   let observe = false
+  const priorityClasses: string[] = []
 
   entitlements.forEach((entitlement, index) => {
     if (!matches(entitlement, principal)) {
       return
     }
     matched.push(index)
+    if (entitlement.priorityClass) {
+      priorityClasses.push(entitlement.priorityClass)
+    }
     checks = checks || entitlement.checks === 'read'
     observe = observe || entitlement.observe === true
     for (const [account, value] of Object.entries(entitlement.accounts)) {
@@ -168,6 +175,7 @@ export function getGrant(entitlements: Entitlement[], principal: Principal): Gra
       }
     }
   })
+<<<<<<< HEAD
   return { accounts, entries, repos, builds, sandboxes, endpoints, checks, observe, matched }
 }
 
@@ -306,6 +314,9 @@ export function refuseEntries(
     }
   }
   return undefined
+=======
+  return { accounts, repos, builds, sandboxes, endpoints, checks, observe, priorityClasses, matched }
+>>>>>>> origin/release/2.2.0
 }
 
 // What the caller may do with the endpoints of service runs of a repository: the higher
