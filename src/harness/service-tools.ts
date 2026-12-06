@@ -60,19 +60,19 @@ export function parseEndpoint(value: string): { service: string; port: number } 
 }
 
 // `preview:web:8080=/mcp,/.well-known` as the server takes a public path of an endpoint: the
-// run it is for, the endpoint, and the paths that need no sign-in
+// run it is for, the endpoint, and the paths that need no sign-in. The service may hold a colon
+// itself, such as `tri-205:preview:preview-management:4200`: the run is up to the first colon,
+// the port after the last one, and the service is what is between.
 export function parsePublicPath(value: string): { run: string; service: string; port: number; paths: string[] } {
   const equals = value.indexOf('=')
-  const [run, service, port, ...rest] = (equals < 0 ? value : value.slice(0, equals)).split(':')
+  const endpoint = equals < 0 ? value : value.slice(0, equals)
+  const first = endpoint.indexOf(':')
+  const last = endpoint.lastIndexOf(':')
+  const run = endpoint.slice(0, first)
+  const service = endpoint.slice(first + 1, last)
+  const port = endpoint.slice(last + 1)
   const paths = equals < 0 ? [] : value.slice(equals + 1).split(',')
-  if (
-    equals < 0 ||
-    !run ||
-    !service ||
-    rest.length > 0 ||
-    !/^\d+$/.test(port ?? '') ||
-    paths.some((path) => path === '')
-  ) {
+  if (equals < 0 || first <= 0 || !service || !/^\d+$/.test(port) || paths.some((path) => path === '')) {
     throw new Error(
       `${value} is not a public path, write it as run:service:port=/path,/other, such as preview:web:8080=/mcp`
     )

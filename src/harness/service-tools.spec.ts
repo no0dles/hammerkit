@@ -14,11 +14,22 @@ describe('parsePublicPath', () => {
     })
   })
 
+  it('reads a service of an included file, which has a colon in its name', () => {
+    expect(parsePublicPath('tri-205:preview:preview-management:4200=/mcp,/.well-known')).toEqual({
+      run: 'tri-205',
+      service: 'preview:preview-management',
+      port: 4200,
+      paths: ['/mcp', '/.well-known'],
+    })
+  })
+
   it('refuses a value without a run, a port or paths', () => {
     expect(() => parsePublicPath('web:8080=/mcp')).toThrow(/is not a public path, write it as run:service:port=/)
     expect(() => parsePublicPath('preview:web:http=/mcp')).toThrow(/is not a public path/)
     expect(() => parsePublicPath('preview:web:8080')).toThrow(/is not a public path/)
     expect(() => parsePublicPath('preview:web:8080=/mcp,')).toThrow(/is not a public path/)
+    expect(() => parsePublicPath('preview::8080=/mcp')).toThrow(/is not a public path/)
+    expect(() => parsePublicPath(':web:8080=/mcp')).toThrow(/is not a public path/)
   })
 })
 
