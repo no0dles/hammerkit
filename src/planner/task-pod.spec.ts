@@ -94,7 +94,12 @@ describe('the pod of a task that reads a secret of an account', () => {
 
   it('takes the priority class of its run, with the nodes of its pool', () => {
     const placement = { nodeSelector: { 'kubernetes.io/os': 'linux', 'kubernetes.io/arch': 'amd64' }, tolerations: [] }
-    expect(pod({ ...placement, priorityClassName: 'hk-high' })).toMatchObject({
+    expect(pod({ ...placement, priorityClassName: 'hk-high' })).toEqual({
+      initContainers: expect.any(Array),
+      containers: expect.any(Array),
+      volumes: expect.any(Array),
+      hostAliases: [],
+      restartPolicy: 'Never',
       automountServiceAccountToken: false,
       nodeSelector: placement.nodeSelector,
       tolerations: [],

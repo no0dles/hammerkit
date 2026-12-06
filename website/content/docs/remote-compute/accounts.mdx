@@ -26,16 +26,16 @@ accounts:
     providers: { gsm: { env: { CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE: /etc/hammerkit/creds/scm-read.json } } }
 ```
 
-| Key | What it does |
-| --- | --- |
-| `description` | Shown to callers in `GET /v1/accounts` and `remote accounts`, up to 200 characters. |
-| `providers` | Per secret provider, the `env` its command runs with when it reads a secret as this account. The provider has to be declared under `secretProviders`. |
-| `secrets` | The entries (`<provider>:<pattern>`, such as `op:op://payments/stripe-*`) the account may be read as. Left out, every entry of its `providers`. See [Limiting the entries](#limiting-the-entries). |
-| `kubernetes` | On a [Kubernetes backend](/docs/remote-compute/backend#secrets-in-the-job), the credential the Job of a task gets to read the account's secrets: a token of a ServiceAccount, the files of a Secret, or both. |
-| `source` | Where the code of a run using the account may come from, see [Restricting the code](#restricting-the-code). |
-| `refs` | The branches or tags such a run may start from. |
-| `commitOn` | The branches whose history the commit of such a run must be in, see [Restricting the code](#restricting-the-code). |
-| `priorityClass` | The PriorityClass of a run that uses the account. A run takes the highest class of its entitlements and its accounts, see [priority classes](/docs/remote-compute/entitlements#priority-classes). |
+| Key             | What it does                                                                                                                                                                                                  |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `description`   | Shown to callers in `GET /v1/accounts` and `remote accounts`, up to 200 characters.                                                                                                                           |
+| `providers`     | Per secret provider, the `env` its command runs with when it reads a secret as this account. The provider has to be declared under `secretProviders`.                                                         |
+| `secrets`       | The entries (`<provider>:<pattern>`, such as `op:op://payments/stripe-*`) the account may be read as. Left out, every entry of its `providers`. See [Limiting the entries](#limiting-the-entries).            |
+| `kubernetes`    | On a [Kubernetes backend](/docs/remote-compute/backend#secrets-in-the-job), the credential the Job of a task gets to read the account's secrets: a token of a ServiceAccount, the files of a Secret, or both. |
+| `source`        | Where the code of a run using the account may come from, see [Restricting the code](#restricting-the-code).                                                                                                   |
+| `refs`          | The branches or tags such a run may start from.                                                                                                                                                               |
+| `commitOn`      | The branches whose history the commit of such a run must be in, see [Restricting the code](#restricting-the-code).                                                                                            |
+| `priorityClass` | The PriorityClass of a run that uses the account. A run takes the highest class of its entitlements and its accounts, see [priority classes](/docs/remote-compute/entitlements#priority-classes).             |
 
 An account name starts with a letter and holds letters, digits, `-` and `_`.
 [Entitlements](/docs/remote-compute/entitlements) say who may `use` or `request` an
