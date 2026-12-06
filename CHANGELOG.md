@@ -1,3 +1,10 @@
+# [2.2.0-next.12](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.11...v2.2.0-next.12) (2026-12-06)
+
+
+### Features
+
+* **server:** limit an account's secrets to single entries ([#212](https://github.com/no0dles/hammerkit/issues/212)) ([6b42b9e](https://github.com/no0dles/hammerkit/commit/6b42b9eef3d426c8154a8c4dd44bde9dba22f968)), closes [#213](https://github.com/no0dles/hammerkit/issues/213)
+
 # [2.2.0-next.11](https://github.com/no0dles/hammerkit/compare/v2.2.0-next.10...v2.2.0-next.11) (2026-12-05)
 
 
