@@ -116,6 +116,44 @@ describe('public paths of a service run', () => {
     )
   })
 
+  it('takes and gives the public paths of a service with a colon in its name, as an included file names it', () => {
+    const service = 'preview:preview-management'
+    const publicPaths = [{ run: 'tri-205', service, port: 4200, paths: ['/mcp', '/.well-known'] }]
+    const request = parse({
+      services: [service],
+      endpoints: [{ service, port: 4200 }],
+      publicPaths,
+    })
+    expect(request.success && request.data.publicPaths).toEqual(publicPaths)
+    expect(
+      toRunEndpoints(
+        [{ service, port: 4200 }],
+        ['tri-205-4200-abc'],
+        (host) => `https://${host}.run.test/`,
+        publicPaths
+      )
+    ).toEqual([
+      {
+        service,
+        port: 4200,
+        host: 'tri-205-4200-abc',
+        url: 'https://tri-205-4200-abc.run.test/',
+        publicPaths: ['/mcp', '/.well-known'],
+      },
+    ])
+    expect(refusePublicPaths({ publicPaths }, 'tri-205')).toBeNull()
+  })
+
+  it('refuses public paths of a service with a colon that the run does not publish', () => {
+    const service = 'preview:preview-management'
+    expect(issue([{ run: 'tri-205', service, port: 4200, paths: ['/mcp'] }], { endpoints: [] })).toBe(
+      'a public path names preview:preview-management:4200, which the run does not publish'
+    )
+    expect(issue([{ run: 'tri-205', service: 'preview', port: 4200, paths: ['/mcp'] }], { endpoints: [] })).toBe(
+      'a public path names preview:4200, which the run does not publish'
+    )
+  })
+
   it('refuses a public path named twice for one endpoint', () => {
     const twice = [
       { run: 'pr-12', service: 'web', port: 80, paths: ['/mcp'] },

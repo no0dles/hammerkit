@@ -921,7 +921,8 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
       new Option(
         '--public-path <run:service:port=paths>',
         'paths of an endpoint that need no sign-in of the server, for an app that signs in on its own, such as ' +
-          'preview:web:8080=/mcp,/.well-known; the run is the --name of this run; may be given more than once'
+          'preview:web:8080=/mcp,/.well-known, or for a service of an included file ' +
+          'tri-205:preview:preview-management:4200=/mcp; the run is the --name of this run; may be given more than once'
       ).argParser(collectOption)
     )
     .addOption(
