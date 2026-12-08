@@ -1,3 +1,4 @@
+import { rm } from 'fs/promises'
 import { createServer as createHttpServer, IncomingMessage, Server, ServerResponse } from 'http'
 import { createServer as createHttpsServer } from 'https'
 import { createSecureContext, SecureContext } from 'tls'
@@ -5,16 +6,36 @@ import { Duplex } from 'stream'
 import { AddressInfo } from 'net'
 import { Environment, HostedPolicy } from '../executer/environment'
 import { getVersion } from '../version'
-import { detectPlatform, getSandboxRuntimes, getSecretCatalog, getServerAccounts, ServerConfig } from './server-config'
+import {
+  accountSecretsOf,
+  detectPlatform,
+  getSandboxRuntimes,
+  getSecretCatalog,
+  getServerAccounts,
+  listProviderProblem,
+  ServerConfig,
+} from './server-config'
 import { DiscoveryDocument, DISCOVERY_PATH, SERVER_PROTOCOL } from './discovery'
 import { displayName, Principal, quote, TokenError, TokenVerifier, TokenVerifierOptions } from './oauth'
-import { canUse, decideRun, endpointLevel, getGrant, mayRun, sandboxPushBranches } from './policy'
+import {
+  commitOnBranches,
+  decideRun,
+  endpointLevel,
+  getGrant,
+  mayRun,
+  sandboxPushBranches,
+  SubmittedSource,
+  approverCovers,
+} from './policy'
+import { cachePushOf, cacheRegistriesOf } from './cache-push'
+import { runPriorityClass } from './priority-class'
 import { matchesAnyRepo } from './repo'
 import { FileRunStore } from './run-store'
 import {
   isFinal,
   RUN_ID_PATTERN,
   RunError,
+  ShuttingDownError,
   RunExecutor,
   Run,
   RunRegistry,
@@ -28,22 +49,29 @@ import { HostExecutor } from './executor'
 import { cachedCapacity, CapacityReader, HostCapacity } from './capacity'
 import { createDockerClient } from '../executer/execute-docker'
 import { getOldestCounted, getTaskStats } from './timings'
+import { parseTaskOrder, sortTasks, TASK_FIELDS, taskSource } from './task-order'
 import { KubernetesExecutor } from './kubernetes-backend'
 import { PlanContext, PlannedRun, planRun, refuseArguments } from './run-plan'
 import { runPlanningEnvironment } from './run-source-environment'
 import { parseWorkNetwork } from '../planner/work-network'
 import { runEnvironment } from './run-environment'
 import { handleAccounts } from './accounts-api'
+import { EntriesByAccount, entriesText } from '../secrets/entries'
+import { listedEntitlementsProblem } from './server-config'
+import { ownerGrant, ownerRefusalOf, refusedByOwner } from './owner-lists'
 import { RunRequest, runRequestSchema } from './run-request'
 import { getRetryRequest } from './run-retry'
-import { HttpError, readJson, send } from './http'
+import { HttpError, readJson, RETRY_HEADER, send } from './http'
 import { DefinitionStore } from './definitions'
 import { handleDefinitions } from './definitions-api'
 import { handleApprovals } from './approvals-api'
 import { handleProposals } from './proposals-api'
 import { ProposalRegistry } from './proposals'
+import { FileProposalStore } from './proposal-store'
 import { SourceStore } from './sources'
 import { handleSources } from './sources-api'
+import { SandboxFollow } from './sandbox-follow'
+import { SandboxSync } from './sandbox-sync'
 import { Sandbox, SandboxError, SandboxRegistry } from './sandboxes'
 import { HostSandboxStorage } from './sandbox-storage'
 import { KubernetesSandboxStorage } from './kubernetes-sandbox-storage'
@@ -67,6 +95,9 @@ import { getHammerkitDirectory } from '../optimizer/get-cache-directory'
 import { join } from 'path'
 import { CheckStore, getCheckRecords } from './checks'
 import { handleChecks } from './checks-api'
+import { ArtifactStore } from './run-artifacts'
+import { handleArtifacts } from './artifacts-api'
+import { accountsOf, findReadableRun } from './run-access'
 import {
   owns,
   FilterRefused,
@@ -78,11 +109,26 @@ import {
   parseRunFilter,
   QueuePlace,
   queuePlace,
+  RUN_FIELDS,
+  RunFilter,
   runActions,
+  runValues,
   toListedRun,
   Viewer,
   visibleCapacity,
+  withoutField,
 } from './overview'
+import {
+  answerPage,
+  countValues,
+  hasText,
+  ListParamError,
+  pageByKey,
+  pageByPosition,
+  parsePage,
+  parseValues,
+  readText,
+} from './paging'
 
 export { DISCOVERY_PATH, SERVER_PROTOCOL } from './discovery'
 export type { DiscoveredIssuer, DiscoveryDocument } from './discovery'
@@ -149,6 +195,12 @@ const MAX_WAIT_MS = 50_000
 
 // how often checks older than `runs.checksKeep` are removed
 const CHECK_SWEEP_MS = 6 * 60 * 60 * 1000
+// how often the outputs of runs that are over their time are removed
+const ARTIFACT_SWEEP_MS = 60 * 60 * 1000
+
+// how long a run or a proposed version waits for its approval, unset: until somebody decides
+const approvalTimeoutOf = (config: ServerConfig): number | undefined =>
+  config.approvals.timeout === undefined ? undefined : parseDuration(config.approvals.timeout)
 
 // Server-sent events: `id` is the sequence number, so a client that lost the
 // connection continues with Last-Event-ID (or ?after=) and misses nothing.
@@ -229,17 +281,41 @@ async function handleRuns(
     if (method === 'GET') {
       // the results of each task are read one run at a time
       const viewer = getViewer(config, principal)
-      let filter
+      let filter, page, values
       try {
         filter = parseRunFilter(url.searchParams, viewer.grant)
+        values = parseValues(url.searchParams, RUN_FIELDS)
+        page = values ? undefined : parsePage(url.searchParams)
       } catch (e) {
         send(res, e instanceof FilterRefused ? 403 : 400, { error: e instanceof Error ? e.message : String(e) })
         return true
       }
       const runs = filter.scope === 'mine' ? registry.list(principal) : registry.all()
-      send(res, 200, {
-        runs: filterRuns(runs, viewer, filter).map((run) => listRun(registry, definitions, viewer, run)),
-      })
+      const list = (run: Run) => listRun(registry, definitions, viewer, run)
+      try {
+        if (values) {
+          // a value of the field is counted over the runs the other filters let through
+          const { of, order } = runValues(values.field)
+          const counted = countValues(filterRuns(runs, viewer, withoutField(filter, values.field)), of, values, order)
+          send(res, 200, answerPage('values', counted))
+        } else if (page) {
+          // newest first, as the registry keeps them
+          const found = filterRuns(runs, viewer, filter)
+          const oldest = found[found.length - 1]?.createdAt
+          const answered = pageByKey(found, page, runKey)
+          send(res, 200, {
+            ...answerPage('runs', { ...answered, items: answered.items.map(list) }),
+            ...(oldest ? { oldest } : {}),
+          })
+        } else {
+          send(res, 200, { runs: filterRuns(runs, viewer, filter).map(list) })
+        }
+      } catch (e) {
+        if (!(e instanceof ListParamError)) {
+          throw e
+        }
+        send(res, 400, { error: e.message })
+      }
     } else if (method === 'POST') {
       await submitRun(
         config,
@@ -331,13 +407,14 @@ async function handleRuns(
       send(res, 400, { error: e instanceof Error ? e.message : String(e) })
       return true
     }
-    // an entitlement with `observe` reads the log of every run
-    const logs =
-      registry.logs(principal, id, accountsOf(config, principal)) ??
-      (getGrant(config.entitlements, principal).observe ? registry.logsOf(id) : undefined)
+    // who may read the run reads its log, an entitlement with `observe` every run's
+    const logs = findReadableRun(config, registry, principal, id) ? registry.logsOf(id) : undefined
     // with the tasks, services and the server's own lines (`hammerkit`) the log has
     logs
-      ? send(res, 200, { ...readLogs(logs.events, logs.index, query, logs.truncated), names: logs.index.names() })
+      ? send(res, 200, {
+          ...readLogs(logs.events, logs.index, query, logs.truncated, logs.lostAfter),
+          names: logs.index.names(),
+        })
       : send(res, 404, { error: 'not found' })
   } else {
     let wait = 0
@@ -369,12 +446,6 @@ async function handleRuns(
     }
   }
   return true
-}
-
-// The accounts the caller uses: who approves a run on them follows and stops it.
-function accountsOf(config: ServerConfig, principal: Principal): (account: string) => boolean {
-  const grant = getGrant(config.entitlements, principal)
-  return (account) => canUse(grant, account)
 }
 
 async function extendRun(
@@ -431,12 +502,7 @@ export function refuseWake(config: ServerConfig, repos: Pick<RepoAccess, 'readab
   if (run.source.type !== 'ref') {
     return 'a run from a sandbox does not wake'
   }
-  const grant = getGrant(config.entitlements, {
-    iss: run.owner.iss,
-    sub: run.owner.sub,
-    groups: run.owner.groups ?? [],
-    claims: run.owner.claims ?? {},
-  })
+  const grant = ownerGrant(config, run)
   const decision = decideRun({
     grant,
     accounts: run.accounts,
@@ -445,12 +511,19 @@ export function refuseWake(config: ServerConfig, repos: Pick<RepoAccess, 'readab
     // an account it may only request is refused, the wake has nobody to approve it
     approvable: () => true,
     readable: (repo) => repos.readable(repo),
+    // a run with a commit was checked at submit and stays pinned to it: no second check here
+    commitPinned: run.source.commit !== undefined,
   })
   if (decision.type === 'refuse') {
     return `its owner ${run.owner.sub} may no longer run it: ${decision.error.replace(/^you /, 'they ')}`
   }
   if (decision.type === 'approval') {
     return `its owner ${run.owner.sub} may only request ${decision.accounts.join(', ')} now, start it again`
+  }
+  // the entries it reads, checked against the lists its owner has now (the same check as an approval's)
+  const lists = refusedByOwner(config, run)
+  if (lists) {
+    return lists
   }
   if (run.up?.endpoints.length && endpointLevel(grant, run.source.repo) !== 'publish') {
     return `its owner ${run.owner.sub} may no longer publish endpoints of ${run.source.repo}`
@@ -465,6 +538,7 @@ export function runsTheSame(
   next: {
     definition: string
     accounts: string[]
+    entries?: { [account: string]: string[] }
     request: Pick<RunRequest, 'options'>
     source: Extract<RunSource, { type: 'ref' }>
     up: Pick<ServiceRunSpec, 'services' | 'endpoints' | 'sleepTtl'>
@@ -488,6 +562,7 @@ export function runsTheSame(
     run.source.repo === next.source.repo &&
     run.definition === next.definition &&
     sorted(run.accounts) === sorted(next.accounts) &&
+    entriesText(run.entries ?? {}) === entriesText(next.entries ?? {}) &&
     sorted(run.up.services) === sorted(next.up.services) &&
     endpoints(run.up) === endpoints(next.up) &&
     (run.up.sleepTtl ?? null) === (next.up.sleepTtl ?? null) &&
@@ -512,12 +587,18 @@ function toRunResponse(
   }
 }
 
+// where a page of runs ends: when the last run was created, and which it is
+const runKey = (run: Run): [string, string] => [run.createdAt, run.id]
+
 function listRun(registry: RunRegistry, definitions: DefinitionStore, viewer: Viewer, run: Run): ListedRun {
   return toListedRun(viewer, run, queuePlace(registry, viewer, run), entryOf(definitions))
 }
 
 // where in its repository the build file of a version is
 const entryOf = (definitions: DefinitionStore) => (definition: string) => definitions.find(definition)?.entry
+
+// a full commit hash, 40 or 64 hex digits: the ref of a run that names its commit
+const FULL_COMMIT = /^[0-9a-f]{40}([0-9a-f]{24})?$/i
 
 async function submitRun(
   config: ServerConfig,
@@ -574,8 +655,7 @@ async function retryRun(
   res: ServerResponse
 ): Promise<void> {
   const viewer = getViewer(config, principal)
-  const run =
-    registry.get(principal, id, accountsOf(config, principal)) ?? (viewer.grant.observe ? registry.peek(id) : undefined)
+  const run = findReadableRun(config, registry, principal, id)
   if (!run) {
     send(res, 404, { error: 'not found' })
     return
@@ -680,6 +760,14 @@ async function startRun(
     send(res, 400, { error: 'sleepTtl: a service run from a sandbox does not sleep, start it from a branch' })
     return
   }
+  // only a Kubernetes backend syncs the changed files of a sandbox into the services; a host
+  // runs them on the sandbox's own files, so a restart would do nothing there
+  if (request.restart?.length && config.backend.type !== 'kubernetes') {
+    send(res, 400, {
+      error: `restart: this server (backend ${config.backend.type}) has no file sync, a host's services run on the sandbox's files`,
+    })
+    return
+  }
   const sleepTtlText = request.source.type === 'ref' ? request.sleepTtl ?? config.runs.up.sleepTtl : undefined
   const sleepTtl = request.services.length > 0 && sleepTtlText ? parseDuration(sleepTtlText) : undefined
   const argued = (request.options.args ?? []).length > 0 ? request.tasks[0] : undefined
@@ -702,12 +790,6 @@ async function startRun(
       })
       return
     }
-  }
-  if (request.services.length > 0 && request.source.type === 'sandbox' && config.backend.type === 'kubernetes') {
-    send(res, 400, {
-      error: 'on a cluster a service run starts from a branch, push the sandbox and start it from there',
-    })
-    return
   }
   const sandbox = request.source.type === 'sandbox' ? sandboxes.registry.get(principal, request.source.id) : undefined
   if (request.source.type === 'sandbox') {
@@ -803,18 +885,54 @@ async function startRun(
     send(res, 403, { error })
     return
   }
+  const submitted: SubmittedSource =
+    request.source.type === 'ref'
+      ? { type: 'ref', repo: request.source.repo, ref: request.source.ref }
+      : sandbox
+        ? { type: 'sandbox', repo: sandbox.repo, branch: sandbox.ref }
+        : { type: 'upload' }
+  // the commit of a run from a ref is looked for on the branches its accounts name in `commitOn`,
+  // here where the repository is, and the run pins that same commit below
+  const commitOn = commitOnBranches({
+    grant,
+    accounts: planned.accounts,
+    catalog: config.accounts,
+    source: submitted,
+    readable: (repo) => repos.readable(repo),
+  })
+  let checkedCommit: string | undefined
+  let onBranches: { [branch: string]: boolean | string } | undefined
+  if (commitOn.length > 0 && request.source.type === 'ref') {
+    // a caller that hangs up frees its place in the queue of the branch checks
+    const hungUp = new AbortController()
+    res.on('close', () => hungUp.abort())
+    try {
+      const checked = await repos.commitBranches(request.source.repo, request.source.ref, commitOn, hungUp.signal)
+      checkedCommit = checked.commit
+      onBranches = checked.on
+      // the detail of a failed check, for the log: the run is refused with the fixed text only
+      for (const [branch, detail] of Object.entries(checked.errors)) {
+        log(`commitOn check of ${request.source.repo} at ${checked.commit} on ${branch} failed: ${detail}`)
+      }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      log(`refuse run iss=${principal.iss} sub=${principal.sub}: ${message}`)
+      send(res, e instanceof RefError ? 400 : 502, {
+        error: e instanceof RefError ? message : `could not resolve ${request.source.ref}: ${message}`,
+      })
+      return
+    }
+  }
   const decision = decideRun({
     grant,
     accounts: planned.accounts,
     catalog: config.accounts,
-    source:
-      request.source.type === 'ref'
-        ? { type: 'ref', repo: request.source.repo, ref: request.source.ref }
-        : sandbox
-          ? { type: 'sandbox', repo: sandbox.repo, branch: sandbox.ref }
-          : { type: 'upload' },
-    approvable: (account) => config.entitlements.some((entitlement) => entitlement.accounts[account] === 'use'),
+    source: submitted,
+    // an approver covers the entries the run reads as the account, or nobody can approve it
+    approvable: (account, entries) => approverCovers(config.entitlements, config.accounts, account, entries, principal),
     readable: (repo) => repos.readable(repo),
+    onBranches,
+    entries: planned.entries,
   })
   if (decision.type === 'refuse') {
     log(`refuse run iss=${principal.iss} sub=${principal.sub}: ${decision.error}`)
@@ -826,7 +944,7 @@ async function startRun(
   let source: RunSource | undefined
   if (request.source.type === 'ref') {
     try {
-      const commit = await repos.resolve(request.source.repo, request.source.ref)
+      const commit = checkedCommit ?? (await repos.resolve(request.source.repo, request.source.ref))
       if (request.source.commit && commit !== request.source.commit) {
         const error = retryOf
           ? `${request.source.ref} moved to ${commit} since ${retryOf.id} ran ${request.source.commit}, start a new run from ${request.source.ref}`
@@ -835,7 +953,21 @@ async function startRun(
         send(res, 409, { error })
         return
       }
-      source = { type: 'ref', repo: request.source.repo, ref: request.source.ref, commit }
+      // a branch at that commit, or a tag or a commit: only a branch's run may write a cache. A
+      // full commit names no branch, whatever the repository says of it.
+      const branch = FULL_COMMIT.test(request.source.ref)
+        ? false
+        : await repos.resolve(request.source.repo, request.source.ref, undefined, 'branch').then(
+            (found) => found === commit,
+            () => false
+          )
+      source = {
+        type: 'ref',
+        repo: request.source.repo,
+        ref: request.source.ref,
+        commit,
+        ...(branch ? { branch: true as const } : {}),
+      }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
       log(`refuse run iss=${principal.iss} sub=${principal.sub}: ${message}`)
@@ -863,6 +995,13 @@ async function startRun(
       send(res, 400, { error })
       return
     }
+    // the entries are what the lists are checked for, so they may not change with the commit either
+    if (entriesText(pinned.entries) !== entriesText(planned.entries)) {
+      const error = `the entries the run reads change with its commit (${entriesText(pinned.entries)})`
+      log(`refuse run iss=${principal.iss} sub=${principal.sub}: ${error}`)
+      send(res, 400, { error })
+      return
+    }
     planned = pinned
   }
   const up =
@@ -878,6 +1017,7 @@ async function startRun(
             endpointUrl,
             request.publicPaths
           ),
+          ...(request.restart?.length ? { restart: request.restart } : {}),
         }
       : undefined
   // a run that may sleep keeps what its owner is entitled by, for the check of a wake
@@ -895,7 +1035,17 @@ async function startRun(
   // A retry is always a new run, which replaces a run of the same name as a new one would.
   if (up && source?.type === 'ref' && approvals.length === 0 && !retryOf) {
     const named = registry.named(principal, up.name)
-    if (named && runsTheSame(named, { definition: version.hash, accounts: planned.accounts, request, source, up })) {
+    if (
+      named &&
+      runsTheSame(named, {
+        definition: version.hash,
+        accounts: planned.accounts,
+        entries: planned.entries,
+        request,
+        source,
+        up,
+      })
+    ) {
       const from = (registry.logs(principal, named.id)?.index.size ?? 0) + 1
       const moved = registry.move(principal, named.id, {
         source,
@@ -919,6 +1069,7 @@ async function startRun(
         definition: version.hash,
         tasks: request.tasks,
         accounts: planned.accounts,
+        entries: planned.entries,
         plan: planned.plan,
         source: runSource,
         options: request.options,
@@ -958,7 +1109,8 @@ async function startRun(
     send(res, 202, toRunResponse(run, queuePlace(registry, getViewer(config, principal), run)))
   } catch (e) {
     if (e instanceof RunError) {
-      send(res, e.status, { error: e.message })
+      // a proxy answers 503 too, also after the server took the request: this one is safe to send again
+      send(res, e.status, { error: e.message }, e instanceof ShuttingDownError ? { [RETRY_HEADER]: 'safe' } : {})
       return
     }
     if (e instanceof SandboxError) {
@@ -1009,8 +1161,10 @@ interface ApiContext {
   planning: PlanContext
   repos: RepoAccess
   checks: CheckStore
+  artifacts: ArtifactStore
   capacity: CapacityReader
   log: (line: string) => void
+  now: () => number
 }
 
 async function handle(
@@ -1079,8 +1233,10 @@ async function handleApi(
     planning,
     repos,
     checks,
+    artifacts,
     capacity,
     log,
+    now,
   } = api
   const path = url.pathname
   if (await handleAccounts(config, log, principal, req, res, url)) {
@@ -1093,6 +1249,9 @@ async function handleApi(
     return
   }
   if (await handleSandboxes(config, sandboxes.registry, repos, log, principal, req, res, url)) {
+    return
+  }
+  if (await handleArtifacts(config, registry, artifacts, log, principal, req, res, url, now)) {
     return
   }
   if (
@@ -1146,21 +1305,51 @@ async function handleApi(
     if (!params.has('scope')) {
       params.set('scope', 'visible')
     }
-    let filter
+    // the text is looked for in the tasks, not in the runs they ran in
+    params.delete('q')
+    let filter: RunFilter, page, values, order
+    const text = readText(url.searchParams)
     try {
       filter = parseRunFilter(params, viewer.grant)
+      values = parseValues(url.searchParams, TASK_FIELDS)
+      page = values ? undefined : parsePage(url.searchParams)
+      order = parseTaskOrder(url.searchParams)
     } catch (e) {
       send(res, e instanceof FilterRefused ? 403 : 400, { error: e instanceof Error ? e.message : String(e) })
       return
     }
-    const runs = filterRuns(registry.all(), viewer, filter).map((run) => toListedRun(viewer, run))
-    const oldest = getOldestCounted(runs)
-    // where in the repository the build file of the last run is, as its version says
-    const tasks = getTaskStats(runs, Date.now()).map((stats) => {
-      const entry = stats.last.definition ? api.definitions.find(stats.last.definition)?.entry : undefined
-      return entry ? { ...stats, last: { ...stats.last, entry } } : stats
-    })
-    send(res, 200, { tasks, ...(oldest ? { oldest } : {}) })
+    const statsOf = (over: typeof filter) => {
+      const runs = filterRuns(registry.all(), viewer, over).map((run) => toListedRun(viewer, run))
+      // where in the repository the build file of the last run is, as its version says
+      const tasks = getTaskStats(runs, Date.now())
+        .map((stats) => {
+          const entry = stats.last.definition ? api.definitions.find(stats.last.definition)?.entry : undefined
+          return entry ? { ...stats, last: { ...stats.last, entry } } : stats
+        })
+        .filter((stats) => !text || hasText([stats.repo, stats.task, stats.last.entry], text))
+      return { runs, tasks }
+    }
+    try {
+      if (values) {
+        const { sources, ...others } = filter
+        void sources
+        const counted = countValues(statsOf(others).tasks, (stats) => [taskSource(stats)], values)
+        send(res, 200, answerPage('values', counted))
+        return
+      }
+      const { runs, tasks } = statsOf(filter)
+      const oldest = getOldestCounted(runs)
+      const sorted = order ? sortTasks(tasks, order) : tasks
+      send(res, 200, {
+        ...(page ? answerPage('tasks', pageByPosition(sorted, page)) : { tasks: sorted }),
+        ...(oldest ? { oldest } : {}),
+      })
+    } catch (e) {
+      if (!(e instanceof ListParamError)) {
+        throw e
+      }
+      send(res, 400, { error: e.message })
+    }
     return
   }
   if (await handleApprovals(config, registry, log, principal, req, res, url)) {
@@ -1193,7 +1382,8 @@ export async function startServer(
   if (config.runtimes.includes('local') && config.backend.type === 'host') {
     log(
       'warning: the local runtime is allowed, local tasks run as the user of this server and read all it can read; ' +
-        'an account is then an approval class, not a credential boundary'
+        'an account is then an approval class, not a credential boundary, and the server keeps no outputs of its runs ' +
+        '(remote artifacts)'
     )
   }
   // build files are read, planned and run as the server's runs see the world: the
@@ -1207,7 +1397,13 @@ export async function startServer(
     },
     policy: {
       envs: config.runs.env.allow,
+      // the registries a build file's cache may name: the operator's, see cache-push.ts
+      cacheRegistries: cacheRegistriesOf(config),
       reserved: getServerAccounts(config),
+      // the entries an account lists: a build file that reads another one is refused when published
+      accountEntries: Object.fromEntries(
+        Object.entries(config.accounts).flatMap(([name, account]) => (account.secrets ? [[name, account.secrets]] : []))
+      ),
       runtimes: config.runtimes,
       backend: config.backend.type,
       network: parseWorkNetwork(config.runs.network),
@@ -1290,6 +1486,18 @@ export async function startServer(
   if (config.backend.type === 'host' || config.entitlements.some((entitlement) => entitlement.sandboxes?.length)) {
     await sandboxes.registry.load()
   }
+  // a local task of a host runs as the user of this server: what it can write is never served
+  const localTasksOnHost = config.backend.type === 'host' && config.runtimes.includes('local')
+  // a service run from a sandbox on a cluster gets the changed files of the sandbox into its
+  // services, batched (SandboxFollow), as the files that changed since the services last got theirs
+  // the folder a server before the direct sync staged the changes in is no longer used
+  await rm(join(storage, 'sandboxes', 'sync'), { recursive: true, force: true })
+  const sandboxSync: SandboxSync = new SandboxSync({
+    files: (owner, id) => sandboxes.registry.files(owner, id),
+    upOn: (id) => registry.upOn(id),
+    send: (run, changes) => registry.syncFiles(run, changes),
+    log,
+  })
   const executorOptions = {
     definitions,
     planning,
@@ -1297,7 +1505,19 @@ export async function startServer(
     directory: join(storage, 'runs'),
     cache: join(storage, 'cache'),
     worker: options.worker,
-    sandboxes: { ...sandboxes, network: config.sandboxes.network },
+    sandboxes: {
+      ...sandboxes,
+      network: config.sandboxes.network,
+      started: async (run: Run): Promise<void> => sandboxSync.started(run),
+      ended: async (run: Run): Promise<void> => sandboxSync.forget(run.id),
+      syncFailed: (runId: string): void => sandboxSync.failed(runId),
+    },
+    localTasksOnHost,
+    // what the owner of a run stored without its entries may read now, see RunExecutor
+    ownerRefusal: (run: Run, entries: EntriesByAccount) => ownerRefusalOf(config, run, entries),
+    // the registry a trusted run writes its cache to, with the password of this server's environment
+    cachePush: (run: Run) => cachePushOf(run, config, environment.processEnvs),
+    cacheRegistries: cacheRegistriesOf(config),
     ...(config.backend.type === 'host' && config.backend.capabilities
       ? { capabilityRuntime: config.backend.capabilities.runtime }
       : {}),
@@ -1322,15 +1542,36 @@ export async function startServer(
   void sweepChecks()
   const sweeping = setInterval(sweepChecks, CHECK_SWEEP_MS)
   sweeping.unref()
+  const artifacts = new ArtifactStore(join(storage, 'artifacts'), {
+    keep: parseDuration(config.runs.artifacts.keep),
+    total: parseSize(config.runs.artifacts.total),
+    localTasksOnHost,
+  })
   const registry = new RunRegistry({
     executor,
     maxConcurrent: config.runs.maxConcurrent,
     keep: config.runs.keep,
     maxWaiting: config.approvals.maxWaiting,
-    approvalTimeout: parseDuration(config.approvals.timeout),
+    approvalTimeout: approvalTimeoutOf(config),
     limits: config.runs.limits,
     maxDuration: parseDuration(config.runs.maxDuration),
     maxLogBytes: config.runs.maxLogBytes,
+    // a class a run stored is kept while the backend still lists it
+    priorityClassListed: (name) =>
+      config.backend.type === 'kubernetes' && (config.backend.priorityClasses ?? []).includes(name),
+    // the pods of a run take the highest class of its owner's entitlements and of its accounts
+    priorityClassOf: (run) =>
+      runPriorityClass(
+        config.backend.type === 'kubernetes' ? config.backend.priorityClasses : undefined,
+        getGrant(config.entitlements, {
+          iss: run.owner.iss,
+          sub: run.owner.sub,
+          groups: run.owner.groups ?? [],
+          claims: run.owner.claims ?? {},
+        }),
+        run.accounts,
+        config.accounts
+      ),
     up: {
       maxTtl: parseDuration(config.runs.up.maxTtl),
       perCaller: config.runs.up.limits.up,
@@ -1348,17 +1589,50 @@ export async function startServer(
           .then(() => log(`checks run=${run.id} passed=[${passed.map((record) => record.task).join(',')}]`))
           .catch((e) => log(`the checks of run ${run.id} were not kept: ${e instanceof Error ? e.message : e}`))
       }
+      // what the run kept counts against the total of all runs from now
+      void sweepArtifacts()
+    },
+    artifacts: {
+      directoryOf: (id) => artifacts.directoryOf(id),
+      maxBytes: parseSize(config.runs.artifacts.maxBytes),
     },
     log,
   })
-  // the executor hears which service runs sleep with their volumes kept, and removes what it
-  // kept for any other (RunExecutor.restored)
+  const now = options.now ?? Date.now
+  // what is over its time goes within the hour, what is over the total when a run ends
+  const sweepArtifacts = () =>
+    artifacts
+      .sweep((id) => registry.peek(id), now())
+      .then((removed) => {
+        if (removed.length > 0) {
+          log(`removed the outputs of ${removed.length} runs: ${removed.join(', ')}`)
+        }
+      })
+      .catch((e) => log(`the outputs of old runs could not be removed: ${e instanceof Error ? e.message : e}`))
+  const sweepingArtifacts = setInterval(sweepArtifacts, ARTIFACT_SWEEP_MS)
+  sweepingArtifacts.unref()
+  // the runs the server before stopped resume, and the executor hears which service runs sleep
+  // with their volumes kept and which runs resume, and removes what it kept for any other
+  // (RunExecutor.restored)
   await registry.restore()
+  void sweepArtifacts()
   const proposals = new ProposalRegistry({
     maxWaiting: config.approvals.maxWaiting,
-    timeout: parseDuration(config.approvals.timeout),
+    maxWaitingPerProposer: config.approvals.maxWaitingPerProposer,
+    timeout: approvalTimeoutOf(config),
     cooldown: parseDuration(config.approvals.cooldown),
+    store: new FileProposalStore(join(storage, 'proposals')),
+    // what waited reads its files again, as a proposal does (no fetch from git). The principal
+    // { iss: 'restart', sub: 'restart' } is a placeholder: prepare only reads the files, and
+    // nothing is recorded as its doing
+    prepare: (bundle) =>
+      definitions
+        .prepare(bundle, { iss: 'restart', sub: 'restart' }, { noRemote: 'proposal' })
+        .then(({ version }) => version),
+    log,
   })
+  // take back what waited when the server last stopped, with its cooldowns
+  await proposals.restore()
   const login = config.endpoints?.login
   const gateway = config.endpoints
     ? new EndpointGateway(config, registry, {
@@ -1389,14 +1663,23 @@ export async function startServer(
     planning,
     repos,
     checks,
+    artifacts,
     capacity,
     log,
+    now,
   }
   await gateway?.load()
   sandboxes.registry.useRuns({
     holder: (id) => registry.holder(id),
     stop: (id) => registry.stopSandbox(id, 'the sandbox was deleted'),
   })
+  // A service run from a sandbox follows the files of the sandbox: a burst of edits or runs that
+  // wrote is synced once, when the sandbox has been quiet for a moment (SandboxFollow)
+  const follower = new SandboxFollow({
+    follow: (id) => sandboxSync.follow(id),
+    log: (line) => log(`follow ${line}`),
+  })
+  sandboxes.registry.onChange((id) => follower.changed(id))
   const listener = (req: IncomingMessage, res: ServerResponse) => {
     handle(api, verifier, req, res).catch((e) => {
       if (e instanceof HttpError) {
@@ -1479,12 +1762,25 @@ export async function startServer(
         if (iss && !config.issuers.some((issuer) => issuer.issuer === iss)) {
           throw new Error(`entitlements.${index}: issuer ${iss} is not accepted by the running server`)
         }
-        for (const account of Object.keys(entitlement.accounts)) {
+        for (const [account, value] of Object.entries(entitlement.accounts)) {
           if (!config.accounts[account] || readers.includes(account)) {
             throw new Error(`entitlements.${index}: the running server has no account ${account} to give`)
           }
+          // the entries a list names are of providers of the running accounts, which a reload keeps
+          const problem = accountSecretsOf(value)
+            ?.map((pattern) => listProviderProblem(pattern, account, config.accounts[account].providers))
+            .find((message) => message !== undefined)
+          if (problem) {
+            throw new Error(`entitlements.${index}: ${problem}`)
+          }
         }
       })
+      // the accounts that run are the ones their entitlements are counted by: a reload that drops a list
+      // of the running config, and names more entitlements on the account, is refused
+      const tooMany = listedEntitlementsProblem(next.entitlements, config.accounts)
+      if (tooMany) {
+        throw new Error(`entitlements: ${tooMany}`)
+      }
       const restart = Object.keys(next).filter(
         (key) =>
           key !== 'entitlements' &&
@@ -1501,7 +1797,11 @@ export async function startServer(
     },
     close: async () => {
       clearInterval(sweeping)
+      clearInterval(sweepingArtifacts)
       proposals.close()
+      await proposals.flush()
+      follower.close()
+      sandboxSync.close()
       await registry.close()
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()))

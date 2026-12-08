@@ -1,8 +1,9 @@
-import { join } from 'path'
-import { hostname } from 'os'
-import { writeFileSync } from 'fs'
+import { dirname, join } from 'path'
+import { hostname, tmpdir } from 'os'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
+import { packArchive } from '../utils/tar'
 import { execFileSync } from 'child_process'
-import { createServer } from 'http'
+import { createServer, IncomingMessage, ServerResponse } from 'http'
 import { AddressInfo } from 'net'
 import { createTestCase } from '../testing/test-case'
 import { memoryStream } from '../testing/test-streams'
@@ -10,10 +11,17 @@ import { runProgram } from '../run-program'
 import { createTestKey, signToken, startTestIssuer, TestDeviceFlow } from '../testing/test-issuer'
 import { readServerConfig } from '../server/server-config'
 import { startServer } from '../server/server'
+import { DISCOVERY_PATH } from '../server/discovery'
 import { COMMIT, REPO, fakeRepos } from '../testing/repos'
 import { RunExecutor } from '../server/runs'
 import { HOST_ENV_ALLOW } from '../testing/host-env'
-import { describeApproval, describeListedRun, describePlan, describeRunEnd } from './remote-work-commands'
+import {
+  describeApproval,
+  describeListedRun,
+  describePlan,
+  describeRunEnd,
+  keptProjectOutputs,
+} from './remote-work-commands'
 
 const HK = 'hammerkit'
 
@@ -32,6 +40,13 @@ includes:
   more: ./more.yaml
 `
 
+// the build of the artifacts tests in containers: a server that runs no local task keeps outputs
+const containerBuildFile = `tasks:
+  build:
+    image: node:22
+    cmds: [echo build]
+`
+
 interface Harness {
   run: (...args: string[]) => Promise<string>
   as: (sub: string) => void
@@ -48,9 +63,20 @@ interface Harness {
   abort: () => void
   // somebody at a terminal answers what the command asks, in turn; returns what was asked
   answer: (...answers: string[]) => string[]
+  // ctrl-c at the next question: the command is stopped and the prompt answers nothing
+  stopAtPrompt: () => void
 }
 
-async function withHarness(name: string, fn: (h: Harness) => Promise<void>) {
+// What a harness's server allows, and what its build file runs: local tasks run as the user of
+// the server, so a server that allows them on its host keeps no outputs (remote artifacts).
+// `serverLines` adds lines to the end of the server's config, given the issuer of the sign-ins
+interface HarnessPolicy {
+  runtimes?: string
+  buildFile?: string
+  serverLines?: (issuer: string) => string[]
+}
+
+async function withHarness(name: string, fn: (h: Harness) => Promise<void>, policy: HarnessPolicy = {}) {
   const key = createTestKey('ES256', 'k1')
   let who = 'bob'
   const flow: TestDeviceFlow = { clientId: 'hammerkit-cli', interval: 0, token: () => '' }
@@ -60,7 +86,7 @@ async function withHarness(name: string, fn: (h: Harness) => Promise<void>) {
   flow.token = () => token(who)
   try {
     await createTestCase(name, {
-      '.hammerkit.yaml': buildFile,
+      '.hammerkit.yaml': policy.buildFile ?? buildFile,
       'more.yaml': 'tasks:\n  lint:\n    cmds: [echo]\n',
       'web.yaml': 'services:\n  web:\n    image: nginx\n    ports: [8080:80]\n',
     }).setup(async (cwd, environment) => {
@@ -69,7 +95,7 @@ async function withHarness(name: string, fn: (h: Harness) => Promise<void>) {
         serverFile,
         [
           `runs: { env: { allow: ${JSON.stringify(HOST_ENV_ALLOW)} } }`,
-          'runtimes: [docker, local]',
+          `runtimes: [${policy.runtimes ?? 'docker, local'}]`,
           'listen: { port: 0 }',
           `storage: { directory: ${JSON.stringify(join(cwd, 'server-data'))} }`,
           'issuers:',
@@ -105,6 +131,7 @@ async function withHarness(name: string, fn: (h: Harness) => Promise<void>) {
           `  - subject: { iss: "${idp.url}", sub: agent }`,
           '    repos: [github.com/corp/payments]',
           '    builds: propose',
+          ...(policy.serverLines?.(idp.url) ?? []),
           '',
         ].join('\n')
       )
@@ -126,6 +153,10 @@ async function withHarness(name: string, fn: (h: Harness) => Promise<void>) {
             return
           }
           executed.push(run.tasks.join(','))
+          if (context.artifacts) {
+            // each task keeps a report and a screenshot, as a run's process keeps what tasks export
+            await keepReports(context.artifacts.directory, run.tasks)
+          }
           for (const task of run.tasks) {
             context.emit({ type: 'task', task, state: 'running' })
             const at = run.source.type === 'ref' ? `${run.source.ref}@${run.source.commit}` : run.source.type
@@ -190,6 +221,12 @@ async function withHarness(name: string, fn: (h: Harness) => Promise<void>) {
             }
             return asked
           },
+          stopAtPrompt: () => {
+            environment.prompt = async () => {
+              environment.abortCtrl.abort()
+              return undefined
+            }
+          },
         })
       } finally {
         await server.close()
@@ -197,6 +234,34 @@ async function withHarness(name: string, fn: (h: Harness) => Promise<void>) {
     })
   } finally {
     await idp.close()
+  }
+}
+
+// What a run's process keeps (keepArtifacts): per task its reports and screenshots, each a
+// gzipped tar of its paths in the project
+async function keepReports(directory: string, tasks: string[]): Promise<void> {
+  const tree = mkdtempSync(join(tmpdir(), 'hammerkit-reports-'))
+  try {
+    mkdirSync(directory, { recursive: true })
+    const outputs: { task: string; path: string; file: string; bytes: number }[] = []
+    for (const task of tasks) {
+      // a task's name can hold what a Windows path can not (`more:lint`), so its folder is named
+      // without it, as reference-parser does
+      const folder = task.replace(/:/g, '-')
+      for (const [path, file] of [
+        [`app/${folder}/reports`, 'summary.txt'],
+        [`app/${folder}/screenshots`, 'tour/home.png'],
+      ]) {
+        mkdirSync(dirname(join(tree, path, file)), { recursive: true })
+        writeFileSync(join(tree, path, file), `${task} ${file}`)
+        const name = `${outputs.length}.tgz`
+        await packArchive({ cwd: tree, file: join(directory, name), gzip: true, portable: true }, [path])
+        outputs.push({ task, path, file: name, bytes: statSync(join(directory, name)).size })
+      }
+    }
+    writeFileSync(join(directory, 'artifacts.json'), JSON.stringify({ outputs, left: [] }))
+  } finally {
+    rmSync(tree, { recursive: true, force: true })
   }
 }
 
@@ -423,7 +488,8 @@ describe('remote run', () => {
       expect(waiting).toBeDefined()
       expect((await h.call('bob', 'POST', `/v1/approvals/${waiting?.id}/approve`, {})).status).toBe(200)
       const out = await running
-      expect(out).toContain(`waiting until somebody who uses op-payments-prod approves it, before `)
+      // no approvals.timeout is set on this server: the approval has no time limit
+      expect(out).toContain(`waiting until somebody who uses op-payments-prod approves it, with no time limit: `)
       expect(out).toContain(`: hammerkit remote approve ${waiting?.id}`)
       expect(out).toContain(`\ndeploy main@${COMMIT}`)
       expect(out).toMatch(/succeeded$/m)
@@ -614,8 +680,7 @@ describe('remote run', () => {
         )
       }
       // Ctrl-C at the question: the prompt answers nothing and the command is stopped
-      h.answer()
-      h.abort()
+      h.stopAtPrompt()
       await expect(h.run('remote', 'run', 'build', '--server', 'build', ...from)).rejects.toThrow(
         'stopped, nothing was published'
       )
@@ -709,6 +774,49 @@ describe('remote up', () => {
       expect(h.executed).toEqual(['up web'])
     })
   })
+
+  it('prints the endpoints of a run that sleeps after it moved, which a request wakes', async () => {
+    await withHarness(
+      'remote-up-asleep',
+      async (h) => {
+        await h.run('remote', 'login', 'build')
+        const args = ['--file', 'web.yaml', 'remote', 'up', 'web', '--server', 'build', '--publish', ...from]
+        const up = [...args, '--name', 'pr-1', '--sleep-ttl', '1s', '--endpoint', 'web:80']
+        const first = await h.run(...up)
+        const endpoint = /^ {2}web:80 {2}(https?:\/\/pr-1-80-[0-9a-f]{12}\.run\.example\.com\S*)$/m
+        const url = first.match(endpoint)?.[1]
+        expect(url).toBeDefined()
+        const id = first.match(/^(run_[\w-]+) is up until/m)?.[1] as string
+        for (let at = Date.now(); ; ) {
+          const run = await h.call('bob', 'GET', `/v1/runs/${id}`)
+          if (run.body.state === 'asleep') {
+            break
+          }
+          expect(Date.now() - at).toBeLessThan(10_000)
+          await new Promise((resolve) => setTimeout(resolve, 50))
+        }
+
+        // the run moves while it sleeps: its addresses stay, as the first up printed them
+        const moved = await h.run(...up)
+        expect(moved).toContain(`${id} on build (asleep) moves to main at ${COMMIT}\n`)
+        expect(moved).toMatch(
+          new RegExp(`^${id} sleeps, at ${COMMIT} when it wakes, until \\S+, a request to an endpoint wakes it$`, 'm')
+        )
+        expect(moved.match(endpoint)?.[1]).toBe(url)
+        expect(moved).toContain(
+          `extend it with: hammerkit remote extend ${id} 8h, stop it with: hammerkit remote stop ${id}\n`
+        )
+      },
+      // bob may publish endpoints of the repository, which the server publishes below run.example.com
+      {
+        serverLines: (issuer) => [
+          `  - subject: { iss: "${issuer}", sub: bob }`,
+          '    endpoints: [{ repo: github.com/corp/payments, level: publish }]',
+          'endpoints: { domain: run.example.com }',
+        ],
+      }
+    )
+  })
 })
 
 describe('remote logs and runs', () => {
@@ -768,7 +876,8 @@ describe('remote logs and runs', () => {
       expect(status).toContain('build: signed in as bob\n')
       expect(status).toContain('places: 0 of 4 taken (runs.maxConcurrent)\nqueue: empty\n')
       expect(status).toContain('waiting for an approval: 1 of at most 100\n')
-      expect(status).toContain(`  ${waiting.id}  deploy of alice  needs op-payments-prod until `)
+      // no approvals.timeout is set: the run has no time limit
+      expect(status).toContain(`  ${waiting.id}  deploy of alice  needs op-payments-prod with no time limit\n`)
       expect(status).toContain('service runs: 0 of 20 places taken on the server\n')
       expect(status).toMatch(/your limits:\n {2}running {3}0 of 2 {4}-\n {2}queued {4}0 of 20 {3}-\n/)
 
@@ -804,6 +913,124 @@ describe('remote logs and runs', () => {
         '--follow prints the whole log, leave --tail out'
       )
       expect(await h.run('remote', 'runs')).toBe('build: you have no runs it still keeps\n')
+    })
+  })
+})
+
+describe('keptProjectOutputs', () => {
+  const output = (path: string) => ({ id: 0, task: 'build', path, bytes: 1 })
+
+  it('keeps the outputs a server names as paths in the project', () => {
+    expect(keptProjectOutputs([output('app/build/reports'), output('a.png')])).toEqual([
+      output('app/build/reports'),
+      output('a.png'),
+    ])
+  })
+
+  it('drops an output whose path is not a path in the project, whatever the server says', () => {
+    const bad = ['/etc/passwd', 'C:/Windows', 'app\\x', '../secret', 'app/../../x', 'app//x', 'app/\0x', '']
+    for (const path of bad) {
+      expect(keptProjectOutputs([output('app/ok'), output(path)]), JSON.stringify(path)).toEqual([output('app/ok')])
+    }
+  })
+})
+
+describe('remote artifacts', () => {
+  const from = ['--repo', REPO, '--ref', 'main']
+
+  it('lists what a failed run kept, and downloads it by its paths in the project, all or some', async () => {
+    await withHarness(
+      'remote-artifacts',
+      async (h) => {
+        await h.run('remote', 'login', 'build')
+        await h.run('remote', 'use', 'build')
+        await h.run('remote', 'publish')
+        await h.run('remote', 'run', 'build', ...from, '--', '3').catch(() => undefined)
+        const [failed] = (await h.call('bob', 'GET', '/v1/runs')).body.runs
+        expect(failed.state).toBe('failed')
+
+        const listed = await h.run('remote', 'artifacts', failed.id)
+        expect(listed).toMatch(
+          new RegExp(
+            [
+              `^${failed.id} on build kept 2 outputs, until \\S+:`,
+              ' {2}build {2}app/build/reports {6}\\d+B',
+              ' {2}build {2}app/build/screenshots {2}\\d+B',
+              `download them with: hammerkit remote artifacts ${failed.id} --out <dir>`,
+              '$',
+            ].join('\n')
+          )
+        )
+
+        const all = join(h.cwd, 'all')
+        expect(await h.run('remote', 'artifacts', failed.id, '--out', all)).toBe(
+          `app/build/reports of build -> ${join(all, 'app/build/reports')}\n` +
+            `app/build/screenshots of build -> ${join(all, 'app/build/screenshots')}\n`
+        )
+        expect(readFileSync(join(all, 'app/build/reports/summary.txt'), 'utf8')).toBe('build summary.txt')
+        expect(readFileSync(join(all, 'app/build/screenshots/tour/home.png'), 'utf8')).toBe('build tour/home.png')
+
+        // the files below a path of an output only, and only the outputs of a task
+        const some = join(h.cwd, 'some')
+        expect(
+          await h.run(
+            'remote',
+            'artifacts',
+            failed.id,
+            '--task',
+            'build',
+            '--path',
+            './app/build/screenshots/tour/',
+            '--out',
+            some
+          )
+        ).toBe(`app/build/screenshots/tour of build -> ${join(some, 'app/build/screenshots/tour')}\n`)
+        expect(readFileSync(join(some, 'app/build/screenshots/tour/home.png'), 'utf8')).toBe('build tour/home.png')
+        expect(existsSync(join(some, 'app/build/reports'))).toBe(false)
+
+        await expect(h.run('remote', 'artifacts', failed.id, '--path', 'app/other', '--out', some)).rejects.toThrow(
+          'the run kept nothing at or below app/other, it kept app/build/reports and app/build/screenshots'
+        )
+        await expect(h.run('remote', 'artifacts', failed.id, '--task', 'lint')).rejects.toThrow(
+          'the run kept nothing of lint, it kept app/build/reports and app/build/screenshots'
+        )
+        await expect(h.run('remote', 'artifacts', failed.id, '--path', '../etc')).rejects.toThrow(
+          '--path is a path in the project, such as app/cypress/screenshots'
+        )
+      },
+      { runtimes: 'docker', buildFile: containerBuildFile }
+    )
+  })
+
+  it('says why a server whose local tasks run as its user keeps no outputs', async () => {
+    await withHarness('remote-artifacts-local-host', async (h) => {
+      await h.run('remote', 'login', 'build')
+      await h.run('remote', 'use', 'build')
+      await h.run('remote', 'publish')
+      await h.run('remote', 'run', 'build', ...from, '--', '3').catch(() => undefined)
+      const [failed] = (await h.call('bob', 'GET', '/v1/runs')).body.runs
+      const listed = await h.run('remote', 'artifacts', failed.id)
+      expect(listed).toContain(`${failed.id} on build kept no outputs: this server runs local tasks as its own user`)
+      expect(listed).not.toContain('kept 2 outputs')
+    })
+  })
+
+  it('says when there is no such run, or it is not over yet', async () => {
+    await withHarness('remote-artifacts-missing', async (h) => {
+      await h.run('remote', 'login', 'build')
+      await h.run('remote', 'use', 'build')
+      await expect(h.run('remote', 'artifacts', 'run_aaaaaaaaaaaaaaaa')).rejects.toThrow(
+        'build keeps no run run_aaaaaaaaaaaaaaaa you may see, list them with: hammerkit remote runs'
+      )
+      await expect(h.run('remote', 'artifacts', 'nope')).rejects.toThrow('nope is not a run id (run_...)')
+      await h.run('remote', 'publish')
+      // alice's run waits for bob's approval
+      h.as('alice')
+      await h.run('remote', 'login', 'build')
+      const waiting = await submit(h, 'alice', 'deploy')
+      await expect(h.run('remote', 'artifacts', waiting.id)).rejects.toThrow(
+        'the run is awaiting-approval, what it keeps is there once it ended'
+      )
     })
   })
 })
@@ -1202,15 +1429,18 @@ describe('remote verify', () => {
   // a stand-in server that answers lookups as `answer` says, to see what the command makes of it
   async function withLookups(
     name: string,
-    answer: (keys: { task: string; key: string }[]) => unknown[],
+    // the checks, or a refusal with its status
+    answer: (keys: { task: string; key: string }[]) => unknown[] | { status: number; error: string },
     fn: (run: (...args: string[]) => Promise<{ ok: boolean; out: string; exitCode?: number }>) => Promise<void>
   ) {
     const server = createServer((req, res) => {
       let body = ''
       req.on('data', (chunk) => (body += chunk))
       req.on('end', () => {
-        res.setHeader('content-type', 'application/json')
-        res.end(JSON.stringify({ checks: answer(JSON.parse(body).keys) }))
+        const answered = answer(JSON.parse(body).keys)
+        const refused = !Array.isArray(answered)
+        res.writeHead(refused ? answered.status : 200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(refused ? { error: answered.error } : { checks: answered }))
       })
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -1284,6 +1514,36 @@ describe('remote verify', () => {
     )
   })
 
+  it('looks the checks up again when the server restarts, and says what it refused as before', async () => {
+    let asked = 0
+    await withLookups(
+      'remote-verify-restart',
+      (keys) =>
+        ++asked === 1
+          ? { status: 503, error: 'no healthy upstream' }
+          : keys.map(({ task, key }) => ({ task, key, passed: { ...passed, task } })),
+      async (run) => {
+        const verified = await run('remote', 'verify', 'test', '--server', 'build', '--repo', REPO)
+        expect(verified.ok).toBe(true)
+        expect(asked).toBe(2)
+      }
+    )
+    for (const [status, said] of [
+      [401, /http:\/\/127\.0\.0\.1:\d+ did not accept the token/],
+      [403, /http:\/\/127\.0\.0\.1:\d+ answered 403: you may not look up checks of this repository/],
+    ] as const) {
+      await withLookups(
+        `remote-verify-refused-${status}`,
+        () => ({ status, error: 'you may not look up checks of this repository' }),
+        async (run) => {
+          const refused = await run('remote', 'verify', 'test', '--server', 'build', '--repo', REPO)
+          expect(refused.ok).toBe(false)
+          expect(refused.out).toMatch(said)
+        }
+      )
+    }
+  })
+
   it('fails a task the answer leaves out, or answers for another key', async () => {
     await withLookups(
       'remote-verify-short',
@@ -1301,5 +1561,111 @@ describe('remote verify', () => {
         expect((await run('remote', 'verify', 'test', '--server', 'build', '--repo', REPO)).ok).toBe(false)
       }
     )
+  })
+})
+
+// the issuer a server names in its discovery document, as `remote add --issuer` takes it
+async function issuerOf(url: string): Promise<string> {
+  const document = (await (await fetch(`${url}${DISCOVERY_PATH}`)).json()) as { issuers: { issuer: string }[] }
+  return document.issuers[0].issuer
+}
+
+// A server in front of the harness's server: what `answer` takes is answered there, the rest is
+// forwarded to the server, so one answer of a server can fail while the others work.
+async function withFront(
+  upstream: string,
+  answer: (path: string, req: IncomingMessage, res: ServerResponse) => boolean,
+  fn: (url: string) => Promise<void>
+): Promise<void> {
+  const front = createServer(async (req, res) => {
+    const path = req.url ?? '/'
+    if (answer(path, req, res)) {
+      return
+    }
+    const authorization = req.headers.authorization
+    const response = await fetch(`${upstream}${path}`, {
+      method: req.method,
+      headers: authorization ? { authorization } : {},
+      redirect: 'manual',
+    })
+    res.writeHead(response.status, { 'content-type': response.headers.get('content-type') ?? 'application/json' })
+    res.end(await response.text())
+  })
+  await new Promise<void>((resolve) => front.listen(0, '127.0.0.1', resolve))
+  try {
+    await fn(`http://127.0.0.1:${(front.address() as AddressInfo).port}`)
+  } finally {
+    front.closeAllConnections()
+    await new Promise((resolve) => front.close(resolve))
+  }
+}
+
+describe('remote commands when one answer of a server fails', () => {
+  it('prints the overview when the capacity can not be read, without waiting for it', async () => {
+    await withHarness('remote-status-capacity', async (h) => {
+      h.env({ HAMMERKIT_TOKEN: h.token('bob') })
+      await withFront(
+        h.url,
+        (path, req) => {
+          if (!path.startsWith('/v1/capacity')) {
+            return false
+          }
+          // the connection breaks, as it does when the server restarts
+          req.socket.destroy()
+          return true
+        },
+        async (url) => {
+          await h.run('remote', 'add', 'front', url, '--issuer', await issuerOf(h.url))
+          const started = Date.now()
+          const out = await h.run('remote', 'status', 'front')
+          expect(Date.now() - started).toBeLessThan(10_000)
+          expect(out).toContain('front')
+        }
+      )
+    })
+  })
+
+  it('keeps the sign-in when the server can not say who it is, and drops it when the server refuses it', async () => {
+    await withHarness('remote-login-me', async (h) => {
+      const savedNames = (): string[] => {
+        const path = join(h.cwd, 'credentials.json')
+        return existsSync(path) ? Object.keys(JSON.parse(readFileSync(path, 'utf8'))) : []
+      }
+      const issuer = await issuerOf(h.url)
+      for (const [status, kept, said] of [
+        [500, true, 'answered 500'],
+        [401, false, 'did not accept the token'],
+      ] as const) {
+        const name = `front-${status}`
+        await withFront(
+          h.url,
+          (path, req, res) => {
+            if (path !== '/v1/me') {
+              return false
+            }
+            res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'not now' }))
+            return true
+          },
+          async (url) => {
+            await h.run('remote', 'add', name, url, '--issuer', issuer)
+            await expect(h.run('remote', 'login', name)).rejects.toThrow(said)
+            expect(savedNames().includes(name)).toBe(kept)
+          }
+        )
+      }
+    })
+  })
+
+  it('answers a repeated yank and unyank as the server does, so a retry of either is harmless', async () => {
+    await withHarness('remote-repeat-yank', async (h) => {
+      await h.run('remote', 'login', 'build')
+      const hash = /sha256:[0-9a-f]{64}/.exec(await h.run('remote', 'publish', 'build'))?.[0] as string
+      const yanked = await h.run('remote', 'yank', hash, 'build', '--reason', 'leaks')
+      expect(await h.run('remote', 'yank', hash, 'build', '--reason', 'leaks')).toBe(yanked)
+      expect((await h.call('bob', 'GET', `/v1/definitions/${hash}`)).body.yanked.reason).toBe('leaks')
+      const unyanked = await h.run('remote', 'unyank', hash, 'build')
+      expect(await h.run('remote', 'unyank', hash, 'build')).toBe(unyanked)
+      expect((await h.call('bob', 'GET', `/v1/definitions/${hash}`)).body.yanked).toBeUndefined()
+    })
   })
 })

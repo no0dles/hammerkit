@@ -1,7 +1,8 @@
 ---
-title: "Backend"
-description: "Where the tasks of a run execute: this machine, or Jobs on a Kubernetes cluster, and which runtimes tasks may use."
+title: 'Backend'
+description: 'Where the tasks of a run execute: this machine, or Jobs on a Kubernetes cluster, and which runtimes tasks may use.'
 ---
+
 `backend` says where the tasks of runs execute. `host` is this machine, with the same engine
 as `hammerkit run`. `kubernetes` runs them as Jobs on a cluster, see [Kubernetes](#kubernetes).
 `runtimes` says which runtimes of the engine tasks may use.
@@ -9,15 +10,15 @@ as `hammerkit run`. `kubernetes` runs them as Jobs on a cluster, see [Kubernetes
 ```yaml title="server.yaml"
 backend:
   type: host
-  platform: { os: macos, arch: arm64 }   # detected when left out
-runtimes: [docker]   # what tasks may run on, docker by default
+  platform: { os: macos, arch: arm64 } # detected when left out
+runtimes: [docker] # what tasks may run on, docker by default
 ```
 
-| Key | What it does |
-| --- | --- |
-| `backend.type` | `host` (this machine, the default) or `kubernetes` (a cluster). |
+| Key                | What it does                                                                                                                                                                                                      |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `backend.type`     | `host` (this machine, the default) or `kubernetes` (a cluster).                                                                                                                                                   |
 | `backend.platform` | `host` only. What the machine offers: `os` is `linux`, `macos` or `windows`, `arch` is `amd64` or `arm64`. Detected when left out. Clients read it from the [discovery document](/docs/remote-compute#discovery). |
-| `runtimes` | What tasks may run on, see [Runtimes](#runtimes). |
+| `runtimes`         | What tasks may run on, see [Runtimes](#runtimes).                                                                                                                                                                 |
 
 ## Runtimes
 
@@ -145,10 +146,10 @@ sandbox with a kernel of its own:
 backend:
   type: kubernetes
   capabilities:
-    allow: [SYS_ADMIN]       # what a build file may add
-    runtimeClass: gvisor     # the sandbox the pods of those tasks run in
+    allow: [SYS_ADMIN] # what a build file may add
+    runtimeClass: gvisor # the sandbox the pods of those tasks run in
 sandboxes:
-  capabilities: [SYS_ADMIN]  # runs on sandboxes add none unless named here
+  capabilities: [SYS_ADMIN] # runs on sandboxes add none unless named here
 ```
 
 ```yaml title="server.yaml"
@@ -156,15 +157,16 @@ backend:
   type: host
   capabilities:
     allow: [SYS_ADMIN]
-    runtime: runsc           # a runtime of the docker daemon: gVisor's
+    runtime: runsc # a runtime of the docker daemon: gVisor's
 ```
 
-| Key | What it does |
-| --- | --- |
-| `backend.capabilities.allow` | The capabilities a task may add. A build file with a task that adds another is refused when it is published or proposed (`400`); without `capabilities` the server allows none. |
-| `backend.capabilities.runtimeClass` | `kubernetes` only. The RuntimeClass the pods of tasks that add capabilities run in. |
-| `backend.capabilities.runtime` | `host` only. The docker runtime the containers of those tasks run in, as named in the daemon's `daemon.json`. |
-| `sandboxes.capabilities` | What a run on a [sandbox](/docs/remote-compute/sandboxes) may add, out of `allow`. None by default: a sandbox holds code nobody reviewed. |
+| Key                                 | What it does                                                                                                                                                                    |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `backend.capabilities.allow`        | The capabilities a task may add. A build file with a task that adds another is refused when it is published or proposed (`400`); without `capabilities` the server allows none. |
+| `backend.capabilities.runtimeClass` | `kubernetes` only. The RuntimeClass the pods of tasks that add capabilities run in.                                                                                             |
+| `backend.capabilities.runtime`      | `host` only. The docker runtime the containers of those tasks run in, as named in the daemon's `daemon.json`.                                                                   |
+| `backend.priorityClasses`           | `kubernetes` only. The PriorityClasses of the cluster, highest first, that entitlements and accounts name. See [priority classes](#priority-classes).                           |
+| `sandboxes.capabilities`            | What a run on a [sandbox](/docs/remote-compute/sandboxes) may add, out of `allow`. None by default: a sandbox holds code nobody reviewed.                                       |
 
 Only the containers of tasks that add capabilities run in the sandbox, the others run as before,
 and such a task never runs in the [runner of a sandbox](#sandboxes). The sandbox has to be one:
@@ -202,7 +204,12 @@ spec:
   matchConstraints:
     namespaceSelector: { matchLabels: { hammerkit.dev/managed: 'true' } }
     resourceRules:
-      - { apiGroups: [''], apiVersions: ['*'], operations: [CREATE, UPDATE], resources: [pods, pods/ephemeralcontainers] }
+      - {
+          apiGroups: [''],
+          apiVersions: ['*'],
+          operations: [CREATE, UPDATE],
+          resources: [pods, pods/ephemeralcontainers],
+        }
   variables:
     - name: sandboxed
       expression: "object.spec.?runtimeClassName.orValue('') == 'gvisor'"
@@ -219,13 +226,13 @@ spec:
     - name: sysctls
       expression: "['kernel.shm_rmid_forced', 'net.ipv4.ip_local_port_range', 'net.ipv4.ip_unprivileged_port_start', 'net.ipv4.tcp_syncookies', 'net.ipv4.ping_group_range', 'net.ipv4.ip_local_reserved_ports', 'net.ipv4.tcp_keepalive_time', 'net.ipv4.tcp_fin_timeout', 'net.ipv4.tcp_keepalive_intvl', 'net.ipv4.tcp_keepalive_probes', 'net.ipv4.tcp_rmem', 'net.ipv4.tcp_wmem']"
   validations:
-    - expression: "variables.sandboxed || variables.contexts.all(s, s.?capabilities.?add.orValue([]).all(a, a in variables.baseline))"
+    - expression: 'variables.sandboxed || variables.contexts.all(s, s.?capabilities.?add.orValue([]).all(a, a in variables.baseline))'
       message: capabilities beyond baseline are added in the RuntimeClass gvisor only
-    - expression: "!variables.contexts.exists(s, s.?privileged.orValue(false))"
+    - expression: '!variables.contexts.exists(s, s.?privileged.orValue(false))'
       message: no privileged containers
-    - expression: "!object.spec.?hostNetwork.orValue(false) && !object.spec.?hostPID.orValue(false) && !object.spec.?hostIPC.orValue(false)"
+    - expression: '!object.spec.?hostNetwork.orValue(false) && !object.spec.?hostPID.orValue(false) && !object.spec.?hostIPC.orValue(false)'
       message: no host namespaces
-    - expression: "!object.spec.?volumes.orValue([]).exists(v, has(v.hostPath))"
+    - expression: '!object.spec.?volumes.orValue([]).exists(v, has(v.hostPath))'
       message: no hostPath volumes
     - expression: >-
         !object.spec.containers.exists(c, c.?ports.orValue([]).exists(p, p.?hostPort.orValue(0) != 0))
@@ -249,7 +256,7 @@ spec:
         && variables.contexts.all(s, s.?seLinuxOptions.?type.orValue('') in variables.seLinuxTypes
           && s.?seLinuxOptions.?user.orValue('') == '' && s.?seLinuxOptions.?role.orValue('') == '')
       message: no SELinux options beyond the container types
-    - expression: "object.spec.?securityContext.?sysctls.orValue([]).all(s, s.name in variables.sysctls)"
+    - expression: 'object.spec.?securityContext.?sysctls.orValue([]).all(s, s.name in variables.sysctls)'
       message: only the safe sysctls
     - expression: >-
         !object.spec.?securityContext.?windowsOptions.?hostProcess.orValue(false)
@@ -302,20 +309,18 @@ Dockerfile with BuildKit in gVisor, pushed with a token of a service account.
 
 ## Kubernetes
 
-<Callout type="warn">
-Experimental, like the server. Linux nodes only.
-</Callout>
+<Callout type="warn">Experimental, like the server. Linux nodes only.</Callout>
 
 ```yaml title="server.yaml"
 backend:
   type: kubernetes
-  namespace: hammerkit              # the server's own; the namespace of its pod when left out
+  namespace: hammerkit # the server's own; the namespace of its pod when left out
   # kubeconfig: /etc/hammerkit/kubeconfig   # with context, for a cluster the server is not in
   # context: prod
-  storageClass: standard-rwo        # of the claims of tasks; the cluster's default when left out
-  volumeSize: 1Gi                   # default, of a task's claim that states no volumeSize
-  maxVolumeSize: 50Gi               # the most a task may state; 10Gi (or volumeSize, if more) when left out
-  keepVolumes: 15m                  # default; how long a task's claim stays for the next run, false for not at all
+  storageClass: standard-rwo # of the claims of tasks; the cluster's default when left out
+  volumeSize: 1Gi # default, of a task's claim that states no volumeSize
+  maxVolumeSize: 50Gi # the most a task may state; 10Gi (or volumeSize, if more) when left out
+  keepVolumes: 15m # default; how long a task's claim stays for the next run, false for not at all
   pools:
     - name: builds
       platform: { os: linux, arch: amd64 }
@@ -325,12 +330,13 @@ backend:
   providers:
     gsm: { image: gcr.io/google.com/cloudsdktool/google-cloud-cli:slim }
   quota: { requests.cpu: '8', requests.memory: 16Gi, persistentvolumeclaims: '20', requests.storage: 100Gi }
+  # maxQuota: { requests.cpu: '24', requests.memory: 48Gi }   # borrowed while the nodes have room
   defaultResources: { requests: { cpu: 250m, memory: 256Mi } }
   sandboxes: { size: 4Gi, storageClass: sandboxes }
   # runRole: hammerkit-runs           # the ClusterRole the server binds in each caller's namespace
   # deniedEgress: [169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fe80::/10, fc00::/7]
-  allowedEgress: [10.20.0.15/32]     # an internal registry open tasks may reach anyway
-  networkPolicy: enforced            # the network plugin enforces NetworkPolicy; limited tasks need it
+  allowedEgress: [10.20.0.15/32] # an internal registry open tasks may reach anyway
+  networkPolicy: enforced # the network plugin enforces NetworkPolicy; limited tasks need it
   # openNetworkGate: false             # what open pods wait to no longer reach, see Namespaces
 ```
 
@@ -338,23 +344,24 @@ The server runs as before (it checks the code out, plans the run with the engine
 of its own and keeps the cache), but every container task of a run becomes a Job and every
 service a Deployment, in a namespace of the caller.
 
-| Key | What it does |
-| --- | --- |
-| `namespace` | The server's own namespace, where the [credentials of the accounts](#secrets-in-the-job) are. Found on its own when the server runs in a pod. |
-| `kubeconfig`, `context` | The cluster, for a server outside of it. Without them the server uses its default kubeconfig, else the cluster it runs in. |
-| `namespacePrefix` | A caller's namespace is this and the first 16 hex digits of the sha-256 of their issuer and subject, `hammerkit-` by default. Two servers on one cluster need a prefix each. |
-| `storageClass` | The storage class of the claims tasks get. |
-| `volumeSize`, `maxVolumeSize` | The size of a task's or service's claim when it states no [`volumeSize`](/docs/task/kubernetes#claims) (`1Gi`), and the most one may state: `10Gi` when left out, or `volumeSize` if that is more, since a build file states its own. A task over it fails before its pods start. Each claim counts as its size in a `requests.storage` quota, which bounds what a caller's claims take together. |
-| `keepVolumes` | How long the claim of a task stays after the run that mounted it last (`15m`), see [Kept claims](#kept-claims). `false` removes it at the end of the run. |
-| `pools` | Where pods are placed, see [Pools](#pools). One `linux`/`amd64` pool when left out. |
-| `providers` | Per secret provider, the image its command runs in. Every provider an account reads needs one. |
-| `quota` | The `ResourceQuota` of each caller's namespace, as Kubernetes writes it (`requests.cpu`, `limits.memory`, `pods`, `persistentvolumeclaims`, `requests.storage`). |
-| `defaultResources` | `requests` and `limits` (`cpu`, `memory`) for containers without [`resources`](/docs/task#resources), as a `LimitRange`, so they are admitted under a quota that limits compute. |
-| `sandboxes` | Where [sandboxes](/docs/remote-compute/sandboxes#on-kubernetes) are kept: two claims per sandbox in its caller's namespace, their size and storage class, and the image and resources of the pod that reads and edits its files. |
-| `runRole` | The ClusterRole the server binds to itself in each caller's namespace, `hammerkit-runs` by default, see [What the server may do](#what-the-server-may-do). |
-| `deniedEgress` | Address ranges a pod of a run with an open network, or an egress proxy, may not connect to. By default the link-local ranges, where the clouds' metadata endpoints hand out the node's identity (`169.254.0.0/16`, `fe80::/10`), and the private ones (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`), where the cluster's nodes, pods and services and the networks behind it are. So `open` means the internet. A cluster with pod or service ranges outside of them (GKE's `34.118.224.0/20`) adds those. |
-| `openNetworkGate` | With `networkPolicy: enforced`, what a pod with an open network waits to no longer reach before it starts: `{ host, port }`, an IPv4 address inside `deniedEgress` that answers without the policy, by default the metadata endpoint `169.254.169.254:80`, or `false` for no wait. See [Namespaces](#namespaces). |
-| `allowedEgress` | Addresses inside `deniedEgress` they may reach anyway, such as an internal registry, a package mirror, the secret manager a provider reads in a Job, or the database of an `allow` [TCP forward](/docs/task/network). None by default. The pods of the caller's own namespace and DNS are reachable without it. |
+| Key                           | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `namespace`                   | The server's own namespace, where the [credentials of the accounts](#secrets-in-the-job) are. Found on its own when the server runs in a pod.                                                                                                                                                                                                                                                                                                                                                                                               |
+| `kubeconfig`, `context`       | The cluster, for a server outside of it. Without them the server uses its default kubeconfig, else the cluster it runs in.                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `namespacePrefix`             | A caller's namespace is this and the first 16 hex digits of the sha-256 of their issuer and subject, `hammerkit-` by default. Two servers on one cluster need a prefix each.                                                                                                                                                                                                                                                                                                                                                                |
+| `storageClass`                | The storage class of the claims tasks get.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `volumeSize`, `maxVolumeSize` | The size of a task's or service's claim when it states no [`volumeSize`](/docs/task/kubernetes#claims) (`1Gi`), and the most one may state: `10Gi` when left out, or `volumeSize` if that is more, since a build file states its own. A task over it fails before its pods start. Each claim counts as its size in a `requests.storage` quota, which bounds what a caller's claims take together.                                                                                                                                           |
+| `keepVolumes`                 | How long the claim of a task stays after the run that mounted it last (`15m`), see [Kept claims](#kept-claims). `false` removes it at the end of the run.                                                                                                                                                                                                                                                                                                                                                                                   |
+| `pools`                       | Where pods are placed, see [Pools](#pools). One `linux`/`amd64` pool when left out.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `providers`                   | Per secret provider, the image its command runs in. Every provider an account reads needs one.                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `quota`                       | The `ResourceQuota` of each caller's namespace, as Kubernetes writes it (`requests.cpu`, `limits.memory`, `pods`, `persistentvolumeclaims`, `requests.storage`).                                                                                                                                                                                                                                                                                                                                                                            |
+| `maxQuota`                    | How far a caller's `quota` of CPU and memory rises while the nodes have room no other caller needs, see [Borrowed quota](#borrowed-quota). Off when left out. Its keys are keys of `quota` (`requests.cpu`, `cpu`, `limits.cpu` and the same of `memory`), each at least its value in `quota`, and a `limits` key comes with the requests key of its resource.                                                                                                                                                                              |
+| `defaultResources`            | `requests` and `limits` (`cpu`, `memory`) for containers without [`resources`](/docs/task#resources), as a `LimitRange`, so they are admitted under a quota that limits compute.                                                                                                                                                                                                                                                                                                                                                            |
+| `sandboxes`                   | Where [sandboxes](/docs/remote-compute/sandboxes#on-kubernetes) are kept: two claims per sandbox in its caller's namespace, their size and storage class, and the image and resources of the pod that reads and edits its files.                                                                                                                                                                                                                                                                                                            |
+| `runRole`                     | The ClusterRole the server binds to itself in each caller's namespace, `hammerkit-runs` by default, see [What the server may do](#what-the-server-may-do).                                                                                                                                                                                                                                                                                                                                                                                  |
+| `deniedEgress`                | Address ranges a pod of a run with an open network, or an egress proxy, may not connect to. By default the link-local ranges, where the clouds' metadata endpoints hand out the node's identity (`169.254.0.0/16`, `fe80::/10`), and the private ones (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`), where the cluster's nodes, pods and services and the networks behind it are. So `open` means the internet. A cluster with pod or service ranges outside of them (GKE's `34.118.224.0/20`) adds those. |
+| `openNetworkGate`             | With `networkPolicy: enforced`, what a pod with an open network waits to no longer reach before it starts: `{ host, port }`, an IPv4 address inside `deniedEgress` that answers without the policy, by default the metadata endpoint `169.254.169.254:80`, or `false` for no wait. See [Namespaces](#namespaces).                                                                                                                                                                                                                           |
+| `allowedEgress`               | Addresses inside `deniedEgress` they may reach anyway, such as an internal registry, a package mirror, the secret manager a provider reads in a Job, or the database of an `allow` [TCP forward](/docs/task/network). None by default. The pods of the caller's own namespace and DNS are reachable without it.                                                                                                                                                                                                                             |
 
 ### Namespaces
 
@@ -372,6 +379,8 @@ make. When a run starts the server puts in it, replacing what was there:
 - a `NetworkPolicy` that lets nothing into or out of the pods that copy files into and out of
   claims (labelled `hammerkit.dev/transfer`), which the server reaches through the API only;
 - `quota` and `defaultResources`; removing one from the config removes it from the namespace.
+  With `maxQuota`, the server makes the quota with `quota` and changes it only as described in
+  [Borrowed quota](#borrowed-quota).
 
 The server does that again for each run, but not within 5 minutes of the last time for the
 same namespace: a namespace that was deleted and made anew, or a server that restarted, gets
@@ -415,9 +424,12 @@ of the cluster.
 What a run makes there carries the label `hammerkit.dev/run` and is deleted when the run ends,
 whether it succeeded or not, and the end of the run waits until its pods and claims are gone:
 an idle caller costs nothing on the cluster but the [claims it keeps](#kept-claims) for a while.
-What a run left because the server stopped before its end is deleted when the caller's next run
-starts: the first run of the caller after the server started, or after a run whose objects could
-not all be deleted.
+A run that was running when the server stopped keeps what it made: its Jobs, pods and services stay
+while the server is down, and the run resumes with them when the server starts again, see
+[Limits and restarts](/docs/remote-compute/runs#limits-and-restarts). A run that is cancelled before it
+executes again has its objects deleted then. What a run left otherwise is deleted when the caller's next
+run starts: the first run of the caller after the server started, or after a run whose objects could
+not all be deleted. That cleanup leaves the objects of the runs that are about to resume.
 
 The runs of one caller execute side by side in their namespace, up to
 [`runs.limits.running`](/docs/remote-compute/runs#limits-and-restarts), as the runs of
@@ -426,12 +438,15 @@ for each other. On a server the Jobs, Deployments, Services, Secrets and claims 
 named after its cache id (its first 32 characters) and the run (the first 8 digits of its
 `hammerkit.dev/run` label), and found by both labels, so two runs of the same task have their
 own objects and the end of one never removes what the other uses. Kept claims are named after
-the source they are kept for instead. Two runs that share [kept claims](#kept-claims) execute
-one after the other: runs of the same branch or tag of a repository, checks of the same
-repository and runs from a commit hash of it, runs of the same sandbox, or the uploads of one
-caller (a source of type `upload`), whose kept claims are the caller's. The second waits in the
-queue, without counting against `runs.maxDuration`. Runs of two branches have kept claims of
-their own and go side by side.
+the source they are kept for and the task instead. Two runs that share a
+[kept claim](#kept-claims) execute one after the other: runs of one source with a container
+task in common, as the run itself or as a dependency of one of its tasks. A source is the same
+branch or tag of a repository, the checks of a repository and its runs from a commit hash, one
+sandbox, or the uploads of one caller (a source of type `upload`), whose kept claims are the
+caller's. The second waits in the queue, without counting against `runs.maxDuration`. Two runs
+of one branch with no container task in common go side by side (`deploy-api` and `deploy-web`,
+each with its own `image-*` task), and so does a run without a container task, which mounts no
+kept claim. Runs of two branches have kept claims of their own and go side by side.
 With `keepVolumes: false` nothing is shared and even the runs of one branch run side by side.
 
 The runs of a caller share the quota of the namespace, so size it for `runs.limits.running`
@@ -460,6 +475,34 @@ and its policies and quota at the start of a run, removing what a stopped server
 objects of a run that does not execute) and removing kept claims that expired. These take a
 moment at the start of a run, not the whole run.
 
+### Borrowed quota
+
+`quota` is what each caller is promised. With `maxQuota`, a caller may use more while the nodes
+have room that no other caller is promised: the server raises the CPU and memory of its quota
+up to `maxQuota`, and lowers it again toward `quota` when another caller needs the room.
+
+The room is what the schedulable nodes of the [pools](#pools) can allocate. While a run of a
+caller executes, the caller is promised its `quota`, and a service run that is up its quota
+(`runs.up.quota`, else `quota`). What is left is split evenly among the callers with a run
+executing, each up to its `maxQuota`; a caller alone gets all of it. Its `limits` rise by the
+same part of the way to `maxQuota` as its requests. The server works this out again only when a
+run of a caller or a service run starts or ends, from which of them execute and what the nodes
+hold, so the same runs give the same quotas and nothing changes in between. It lowers the
+quotas of the others before it raises one, and puts a caller back to `quota` when its last run
+ended.
+
+A caller under its share always gets up to `quota`: borrowing never takes from it. The server
+never evicts or preempts a pod. A lowered quota holds back only the pods a caller creates next:
+those that run go on, and the next ones wait for room under the quota as above, so a borrower
+gives back what it borrowed as its pods end. A pod that waits for room while only services of
+its run hold the namespace still fails after 10 minutes.
+
+Without `list` on nodes (see [What the server may do](#what-the-server-may-do)) the server can't
+tell the room: callers stay at `quota`, and its log says why once. Pods outside of the server's
+namespaces that request room on the nodes are not counted, so leave the nodes of the pools to
+the server or keep `maxQuota` below what they hold. [`remote capacity`](/docs/remote-compute/status#capacity)
+shows a caller's quota while it borrows, with its share.
+
 ### Kept claims
 
 The claim of a container task stays after the run for `keepVolumes` (`15m`), and each run
@@ -481,20 +524,65 @@ mounts only those of the same sandbox, never what a run of the repository or of 
 kept. The approved runs of a sandbox share claims of their own, per sandbox: they never mount
 what the sandbox's runs that needed no approval kept, as their cache is apart from theirs. The first run of a new branch finds none and restores the cached outputs, as without
 kept claims; each active branch takes claims of its own until they expire. Its name carries a
-hash of the source, and its label `hammerkit.dev/volume-scope` the source.
+hash of the source and the task's name, and its label `hammerkit.dev/volume-scope` the source.
+So only the runs of the source that have the task, or a task that depends on it, mount it, and
+those go one at a time (see [Namespaces](#namespaces)): a task finds in it what the last run
+left. Two tasks of the same definition under two names have a claim each.
 
 The disk they take is bounded by the time and the quota of the namespace: the server removes
 a claim once it expired, and when a claim of a run does not fit a `requests.storage` or
 `persistentvolumeclaims` quota, the kept claims the run does not use make room: those of the
-caller's other sources that their last run released, and those of its own a task no longer has
-(one renamed or changed). The claims a run of another source mounts while it executes stay, and
-the sweep of expired claims leaves all claims of a source while one of its runs executes. Room
+caller's other sources that their last run released, and those of its own source a task of the
+run does not have (one renamed or changed, or another run's) that were released. The claims
+another run mounts while it executes stay, of its own source too, and the sweep of expired
+claims leaves all claims of a source while one of its runs that mounts kept claims executes. Room
 for a claim is made differently: a run of one branch may remove the released claims of another
 branch that runs at the same time but has not mounted them yet, and that run's tasks then
 restore from the cache. Size `requests.storage` for the branches that run at once to keep them
 warm.
 After a restart, the server finds the claims it kept before when its first run starts, and
 removes them as they expire. Services keep no claim; theirs go with the run.
+
+### Priority classes
+
+`backend.priorityClasses` lists the PriorityClasses of the cluster, highest first. List only the
+PriorityClasses the operator created for hammerkit. Do not list `system-cluster-critical` or
+`system-node-critical`, which the cluster has for its own pods. The operator creates the listed
+classes; hammerkit never creates or reads them, so the server needs no right to read
+PriorityClasses. An [entitlement](/docs/remote-compute/entitlements) or an
+[account](/docs/remote-compute/accounts) names one with `priorityClass`:
+
+```yaml title="server.yaml"
+backend:
+  type: kubernetes
+  priorityClasses: [hk-deploy, hk-ci, hk-sandbox]
+accounts:
+  prod:
+    priorityClass: hk-deploy
+entitlements:
+  - subject: { iss: https://login.corp, sub: alice }
+    accounts: { prod: use }
+    priorityClass: hk-ci
+```
+
+- The highest class wins: a run takes the highest (by the order of the list) of the classes of the
+  caller's entitlements and of the accounts it uses. Here alice's run on `prod` takes `hk-deploy`.
+- A run takes its class when it first starts, after its approval if it needs one. A run keeps that
+  class when it resumes after a restart or when its services wake, and never changes it mid-run.
+  The one exception: if the operator removes the class from `priorityClasses`, the run drops it and
+  takes none from then on, so its pods are not left waiting for a class that is gone.
+- Only a run recorded before this version, which has no class field, gets its class when it next
+  starts or resumes. A run that started with no class keeps none.
+- Every pod of the run takes the class: the Jobs of tasks, the Deployments of services, the pods
+  that copy files into claims, and the egress proxies. The pods of a sandbox take the highest class
+  of the entitlements of its owner. A run on a sandbox, its runner pod included, takes the run's
+  class.
+- Setting a class needs no extra right: the server creates pods as it does without one, and never
+  reads PriorityClasses.
+- Preemption works at node level only: a pending pod of a higher class evicts lower class pods on a
+  node it can run on. A namespace ResourceQuota still refuses a pod that exceeds it, whatever its class.
+- A class that is not in `priorityClasses` is refused when the config is read, and so is a class on
+  a `host` backend.
 
 ### Pools
 
@@ -514,6 +602,13 @@ in the provider's image, which runs the provider's command with the provider's a
 `env` and writes the value into a volume in memory. The task's container mounts only that
 volume: a `path:` secret is the file, an `env:` secret is set before the command runs.
 
+The entries an account may be read as ([`secrets`](/docs/remote-compute/accounts#limiting-the-entries))
+hold here too, for the same reason: the server builds an init container only for an entry the run was
+admitted for, and refuses the others before any credential is copied. The task's pod has no token of the
+namespace (`automountServiceAccountToken: false`), so its command can not reach the credentials Secret,
+and only the init containers mount the account's volume. `runRole` binds the server's own ServiceAccount
+only, so nothing else in a caller's namespace reads them either.
+
 The credential of an account is set under `accounts.<name>.kubernetes` and is put at
 `/var/run/hammerkit/account/` in the init containers of that account only:
 
@@ -523,16 +618,16 @@ accounts:
     providers:
       gsm: { env: { CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE: /var/run/hammerkit/account/gcp.json } }
     kubernetes:
-      serviceAccount: payments-dev    # a ServiceAccount in backend.namespace
+      serviceAccount: payments-dev # a ServiceAccount in backend.namespace
       audience: //iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/hk/providers/cluster
       secret: payments-dev-federation # a Secret in backend.namespace, each key a file
 ```
 
-| Key | What it does |
-| --- | --- |
+| Key              | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `serviceAccount` | A ServiceAccount of the server's namespace. Right before each Job of the task, the server asks for a token of it (an hour, for `audience`) and puts it at `token`; the Secret that carries it is deleted when the Job is done. A cloud that trusts the cluster's issuer for that ServiceAccount (GCP workload identity federation, AWS `AssumeRoleWithWebIdentity`, Azure federated credentials) exchanges it for the account's credentials. Short-lived, and one trust binding per account whoever the caller is. |
-| `audience` | The audience of that token; the cluster's default when left out. |
-| `secret` | A Secret of the server's namespace, each key a file of the directory: the federation config that points at `token`, or a key file where nothing else works (long-lived, so the second choice). |
+| `audience`       | The audience of that token; the cluster's default when left out.                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `secret`         | A Secret of the server's namespace, each key a file of the directory: the federation config that points at `token`, or a key file where nothing else works (long-lived, so the second choice).                                                                                                                                                                                                                                                                                                                     |
 
 #### Secrets of a task with a limited network
 
@@ -639,7 +734,9 @@ A task of a run on a sandbox that mounts all of its files and nothing else runs 
 [sandboxes](/docs/remote-compute/sandboxes#on-kubernetes)). The pod of the files owns it, so
 it goes with that pod after `sandboxes.idle`, and so does its `NetworkPolicy`, which outlives
 the runner while the pod of the files stays. The runner carries no `hammerkit.dev/run` label:
-the end of a run leaves it, and removing what a stopped server left skips it. It counts
+the end of a run leaves it, and removing what a stopped server left skips it. A command in it
+writes its output to the sandbox's files and runs on when the server restarts, see
+[sandboxes](/docs/remote-compute/sandboxes#on-kubernetes). It counts
 against the quota like a task's pod, so a namespace with sandboxes needs room for one runner
 per active sandbox besides the runs. It has the security context, resources and placement of
 the task's Job, but no token and no service links, and an init container of
@@ -663,20 +760,21 @@ gets what the cluster said of its pods (a failed image pull, a pod no node takes
 `runRole` without it still works, and the log says the events could not be read. `list` on
 `pods.metrics.k8s.io` and, across the cluster, on nodes and `nodes.metrics.k8s.io` are only
 for what [`remote capacity`](/docs/remote-compute/status#capacity) and the dashboard show of
-the CPU and memory in use; without them, they say what they could not read.
+the CPU and memory in use; without them, they say what they could not read. `list` on nodes is
+also what [`maxQuota`](#borrowed-quota) needs to lend room.
 
 ```yaml title="rbac.yaml"
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: { name: hammerkit-server }
 rules:
-  - { apiGroups: [''], resources: [namespaces], verbs: [get, list, create, delete] }   # list: with sandboxes or service runs, delete: service runs
+  - { apiGroups: [''], resources: [namespaces], verbs: [get, list, create, delete] } # list: with sandboxes or service runs, delete: service runs
   - { apiGroups: [rbac.authorization.k8s.io], resources: [rolebindings], verbs: [get, create, update] }
   - apiGroups: [rbac.authorization.k8s.io]
     resources: [clusterroles]
     verbs: [bind]
     resourceNames: [hammerkit-runs]
-  # optional, for the capacity: the nodes, what they have and use
+  # optional, for the capacity and maxQuota: the nodes, what they have and use
   - { apiGroups: [''], resources: [nodes], verbs: [list] }
   - { apiGroups: [metrics.k8s.io], resources: [nodes], verbs: [list] }
 ---
@@ -689,8 +787,8 @@ rules:
   - apiGroups: ['']
     resources: [pods, pods/exec, pods/log, persistentvolumeclaims, secrets, services]
     verbs: [get, list, create, patch, delete, deletecollection]
-  - { apiGroups: [''], resources: [events], verbs: [list] }   # what the cluster said of a run that failed
-  - { apiGroups: [metrics.k8s.io], resources: [pods], verbs: [list] }   # what the pods of runs use, for the capacity
+  - { apiGroups: [''], resources: [events], verbs: [list] } # what the cluster said of a run that failed
+  - { apiGroups: [metrics.k8s.io], resources: [pods], verbs: [list] } # what the pods of runs use, for the capacity
   - apiGroups: [batch]
     resources: [jobs, jobs/status]
     verbs: [get, list, create, patch, delete, deletecollection]
@@ -707,6 +805,7 @@ rules:
   - { apiGroups: [''], resources: [secrets], verbs: [get], resourceNames: [payments-dev-federation] }
   - { apiGroups: [''], resources: [serviceaccounts/token], verbs: [create], resourceNames: [payments-dev] }
 ```
+
 Bind `hammerkit-server` with a ClusterRoleBinding and `hammerkit-accounts` with a RoleBinding to
 the server's ServiceAccount; do not bind `hammerkit-runs` yourself. Making RoleBindings across the
 cluster still lets the server bind `hammerkit-runs` in a namespace it did not make. To rule that
@@ -721,7 +820,12 @@ metadata: { name: hammerkit-managed-namespaces }
 spec:
   matchConstraints:
     resourceRules:
-      - { apiGroups: [rbac.authorization.k8s.io], apiVersions: ['*'], operations: [CREATE, UPDATE], resources: [rolebindings] }
+      - {
+          apiGroups: [rbac.authorization.k8s.io],
+          apiVersions: ['*'],
+          operations: [CREATE, UPDATE],
+          resources: [rolebindings],
+        }
   matchConditions:
     - { name: server, expression: "request.userInfo.username == 'system:serviceaccount:hammerkit:hammerkit'" }
   validations:
@@ -757,6 +861,6 @@ namespaces to `hammerkit-server` and the second policy. Without them a service r
 ends, but its namespace stays: the server removes what runs in it, and says in its log and
 in the run's what its ClusterRole needs.
 
-Not yet: Windows nodes, holding a pod with an open network back until the policy of its namespace holds, a cache in a registry or a bucket, a limited network for a task
+Not yet: Windows nodes, holding a pod with an open network back until the policy of its namespace holds, a cache in a bucket, a limited network for a task
 that reads a provider's secret, and failing a task early whose pod can not start (an image that
 can not be pulled, no node for its pool).

@@ -20,7 +20,7 @@ jobs:
         # is the separator-sensitive platform we most need to cover. ubuntu and
         # macOS instead run the integration suite (the integration jobs below),
         # which is a superset of the unit suite plus the full container/k8s path;
-        # the ubuntu runs are the coverage reports uploaded to Codacy.
+        # the ubuntu runs produce the coverage reports, kept as CI artifacts.
         os: [windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
@@ -255,6 +255,20 @@ jobs:
       - name: Install npm packages on the runner
         if: steps.plan.outputs.hit != 'true'
         run: npm ci --no-audit --no-fund
+      # sandbox-runner-scripts.spec.ts runs the scripts of a sandbox's runner under the busybox
+      # the runner has: the one of its tools image (RUNNER_TOOLS_IMAGE, transfer-tools.ts)
+      - name: Copy the busybox of the runner
+        if: matrix.suite == 'docker' && steps.plan.outputs.hit != 'true'
+        run: |
+          # in the checkout (temp is ignored), where the task of the unit specs has it as a
+          # source; relative, as the task has the checkout at another path
+          busybox=temp/busybox
+          mkdir -p temp
+          id=$(docker create busybox:1.37.0-musl@sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092)
+          docker cp "$id:/bin/busybox" "$busybox"
+          docker rm "$id"
+          "$busybox" sleep 0.01
+          echo "HAMMERKIT_TEST_BUSYBOX=$busybox" >> "$GITHUB_ENV"
       # Inside the task, the docker suite runs its unit specs (two files at a time)
       # next to the specs that use Docker (one file at a time, they share one
       # daemon); the kubernetes suite runs two spec files at a time on the
@@ -267,8 +281,8 @@ jobs:
         uses: ./.github/actions/hammerkit-push
         with:
           tasks: ${{ matrix.suite == 'docker' && 'test:docker:unit test:docker:containers' || 'test:kubernetes' }}
-      # The coverage job below merges the reports of both suites.
-      # docker has two reports (docker-unit and docker), kubernetes one
+      # The reports are kept as artifacts: docker has two (docker-unit and docker),
+      # kubernetes one. Nothing in this workflow reads them.
       - name: Keep the coverage reports
         uses: actions/upload-artifact@v5
         with:
@@ -283,13 +297,12 @@ jobs:
             logs
             temp
 
-  # The single coverage source for Codacy, and the one check that stands for the
-  # integration suite (the name is unchanged from when it was a single job, so a
-  # required check keeps working). It runs on every push, PRs included, so coverage
-  # shows up on PRs. Together the two suites run every spec: the docker suite runs
+  # The one check that stands for the integration suites (the name is unchanged from
+  # when it was a single job, so a required check keeps working). It runs on every
+  # push, PRs included. Together the two suites run every spec: the docker suite runs
   # the unit specs (in unit mode, a report of their own) and the specs that need at
-  # most Docker, the kubernetes suite the cluster path. Codacy gets all three reports
-  # in one upload.
+  # most Docker, the kubernetes suite the cluster path. Their coverage reports are
+  # kept as artifacts by linux-integration.
   integration-result:
     name: integration (ubuntu-latest)
     needs: linux-integration
@@ -301,15 +314,3 @@ jobs:
         run: |
           echo "::error::the integration suites finished as ${{ needs.linux-integration.result }}"
           exit 1
-      - name: Download the coverage reports
-        uses: actions/download-artifact@v5
-        with:
-          pattern: coverage-*
-          path: coverage
-          merge-multiple: true
-      - name: Upload coverage
-        continue-on-error: true
-        uses: codacy/codacy-coverage-reporter-action@master
-        with:
-          project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
-          coverage-reports: coverage/docker-unit/lcov.info,coverage/docker/lcov.info,coverage/kubernetes/lcov.info

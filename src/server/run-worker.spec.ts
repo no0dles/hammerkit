@@ -1,6 +1,7 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
-import { join } from 'path'
+import { basename, join, relative, sep } from 'path'
+import { extract } from 'tar'
 import { PassThrough, Writable } from 'stream'
 import { createTestCase } from '../testing/test-case'
 import { memoryStream } from '../testing/test-streams'
@@ -8,8 +9,13 @@ import { runProgram } from '../run-program'
 import {
   describeFailures,
   failedTasks,
+  getLogEvent,
   getRunNetwork,
+  getRunnerCommands,
   readInput,
+  cleanupTimeoutMs,
+  removeCommandsOfRun,
+  workerInputSchema,
   WorkerMessage,
   taskCauses,
   taskCommands,
@@ -21,6 +27,12 @@ import { WorkTree } from '../planner/work-tree'
 import { limitNetwork, parseWorkNetwork } from '../planner/work-network'
 import { NetworkSchema } from '../schema/network-schema'
 import { hostEnvs } from '../testing/host-env'
+import { removeRunCommands } from '../kubernetes/sandbox-runner'
+
+vi.mock('../kubernetes/sandbox-runner', async (original) => ({
+  ...(await original<typeof import('../kubernetes/sandbox-runner')>()),
+  removeRunCommands: vi.fn(async () => undefined),
+}))
 
 function sink(): { stream: Writable; messages: () => WorkerMessage[] } {
   const chunks: string[] = []
@@ -296,6 +308,319 @@ describe('workerMain', () => {
   it('says when the build file has no such task', async () => {
     const messages = await run({ ...base, tasks: ['nope'], entry: join(directory, '.hammerkit.yaml') })
     expect(messages[messages.length - 1]).toMatchObject({ kind: 'result', ok: false })
+  })
+
+  // Windows runs local tasks through PowerShell, with no portable way in this fixture to write
+  // files and pass on an exit code, and a host with local tasks keeps no outputs anyway: the
+  // Linux runs cover these
+  describe.skipIf(process.platform === 'win32')('artifacts', () => {
+    let artifacts: string
+
+    beforeEach(() => {
+      artifacts = join(directory, '..', `${basename(directory)}-artifacts`)
+      // a test that writes screenshots and videos, and its cache, and ends with this code: a node
+      // script, as a shell command (mkdir -p, echo >) does not run the same on every platform
+      writeFileSync(
+        join(directory, 'make.js'),
+        [
+          "const { mkdirSync, writeFileSync } = require('fs')",
+          "mkdirSync('app/screenshots/tour', { recursive: true })",
+          "mkdirSync('app/videos', { recursive: true })",
+          "mkdirSync('app/.cache', { recursive: true })",
+          "writeFileSync('app/screenshots/tour/home.png', 'shot')",
+          "writeFileSync('app/videos/tour.mp4', 'film')",
+          "writeFileSync('app/.cache/data', 'cached')",
+          'process.exit(Number(process.argv[2]))',
+          '',
+        ].join('\n')
+      )
+      // the node of the test by its path: a Windows runner's PATH has no node, and PowerShell runs
+      // a quoted path only behind `&` (as executor.spec's meet does)
+      const node = `${process.platform === 'win32' ? '& ' : ''}'${process.execPath}'`
+      const e2e = (name: string, code: number) => [
+        `  ${name}:`,
+        '    generates:',
+        '      - { path: app/screenshots, export: always }',
+        '      - { path: app/videos, export: true }',
+        '      - app/.cache',
+        '    cmds:',
+        `      - ${JSON.stringify(`${node} make.js ${code}`)}`,
+      ]
+      writeFileSync(
+        join(directory, '.hammerkit.yaml'),
+        ['tasks:', ...e2e('e2e', 0), ...e2e('e2e-failing', 3), ''].join('\n')
+      )
+    })
+
+    afterEach(() => rmSync(artifacts, { recursive: true, force: true }))
+
+    // the files of each archive the run kept, by the path they are kept at, with their content
+    async function readKept(): Promise<{ manifest: any; files: Record<string, string> }> {
+      const manifest = JSON.parse(readFileSync(join(artifacts, 'artifacts.json'), 'utf8'))
+      const files: Record<string, string> = {}
+      for (const output of manifest.outputs) {
+        const into = mkdtempSync(join(tmpdir(), 'hammerkit-worker-kept-'))
+        try {
+          await extract({ file: join(artifacts, output.file), cwd: into })
+          for (const file of readdirSync(into, { recursive: true, withFileTypes: true })) {
+            if (file.isFile()) {
+              const path = join(file.parentPath, file.name)
+              files[relative(into, path).split(sep).join('/')] = readFileSync(path, 'utf8').trim()
+            }
+          }
+        } finally {
+          rmSync(into, { recursive: true, force: true })
+        }
+      }
+      return { manifest, files }
+    }
+
+    it('keeps what the tasks export, by its path in the project, and nothing they only generate', async () => {
+      const messages = await run({
+        ...base,
+        tasks: ['e2e'],
+        entry: join(directory, '.hammerkit.yaml'),
+        artifacts: { directory: artifacts, maxBytes: 1024 * 1024 },
+      })
+      expect(messages[messages.length - 1]).toEqual({ kind: 'result', ok: true })
+      const { manifest, files } = await readKept()
+      expect(manifest.outputs).toEqual([
+        { task: 'e2e', path: 'app/screenshots', file: expect.any(String), bytes: expect.any(Number) },
+        { task: 'e2e', path: 'app/videos', file: expect.any(String), bytes: expect.any(Number) },
+      ])
+      expect(manifest.left).toEqual([])
+      expect(files).toEqual({ 'app/screenshots/tour/home.png': 'shot', 'app/videos/tour.mp4': 'film' })
+    })
+
+    it('keeps of a task that failed what it exports always, and still says how the run ended', async () => {
+      const messages = await run({
+        ...base,
+        tasks: ['e2e-failing'],
+        entry: join(directory, '.hammerkit.yaml'),
+        artifacts: { directory: artifacts, maxBytes: 1024 * 1024 },
+      })
+      expect(messages[messages.length - 1]).toEqual({ kind: 'result', ok: false, error: 'e2e-failing failed' })
+      const { manifest, files } = await readKept()
+      expect(manifest.outputs.map((output: any) => output.path)).toEqual(['app/screenshots'])
+      expect(files).toEqual({ 'app/screenshots/tour/home.png': 'shot' })
+    })
+
+    it('leaves out an output that takes the run over its limit, and says so', async () => {
+      await run({
+        ...base,
+        tasks: ['e2e'],
+        entry: join(directory, '.hammerkit.yaml'),
+        // an archive of one small file is more than 10 bytes
+        artifacts: { directory: artifacts, maxBytes: 10 },
+      })
+      const { manifest } = await readKept()
+      expect(manifest.outputs).toEqual([])
+      expect(manifest.left).toEqual([
+        { task: 'e2e', path: 'app/screenshots', reason: expect.stringMatching(/^more than the 10B a run keeps/) },
+        { task: 'e2e', path: 'app/videos', reason: expect.stringMatching(/^more than the 10B a run keeps/) },
+      ])
+    })
+
+    it('keeps nothing without being asked to', async () => {
+      await run({ ...base, tasks: ['e2e'], entry: join(directory, '.hammerkit.yaml') })
+      expect(existsSync(artifacts)).toBe(false)
+    })
+  })
+})
+
+describe('getLogEvent', () => {
+  const context = { type: 'task' as const, name: 'lib:build' }
+  const date = new Date()
+
+  it('passes on where the log of a pod got to with a line of it', () => {
+    const cursor = { container: 'containerd://abc', at: '2026-11-22T10:00:00.000000000', count: 1 }
+    expect(getLogEvent({ type: 'console', console: 'stdout', message: 'hello', date, context, cursor })).toEqual({
+      type: 'log',
+      task: 'lib:build',
+      stream: 'stdout',
+      text: 'hello',
+      cursor,
+    })
+    expect(getLogEvent({ type: 'console', console: 'stderr', message: 'oops', date, context })).toEqual({
+      type: 'log',
+      task: 'lib:build',
+      stream: 'stderr',
+      text: 'oops',
+    })
+  })
+
+  it('says what went wrong, and nothing of the rest of the status', () => {
+    expect(getLogEvent({ type: 'status', level: 'warn', message: 'slow', date, context })).toEqual({
+      type: 'log',
+      task: 'lib:build',
+      stream: 'stderr',
+      text: 'slow',
+    })
+    expect(getLogEvent({ type: 'status', level: 'info', message: 'done', date, context })).toBeUndefined()
+  })
+})
+
+describe('getRunnerCommands', () => {
+  const record = { task: 'shell', step: 0, execution: 1, stdout: 4, stderr: 1 }
+
+  it('hands the commands in a runner what the run started before, and reports how far the log holds them', () => {
+    const events: unknown[] = []
+    const outputs = { ['a'.repeat(24)]: record }
+    const commands = getRunnerCommands({ resumed: { outputs } }, (event) => events.push(event))
+    expect(commands.resumed).toEqual(outputs)
+    // the task goes on with the execution it was at
+    expect(commands.executions.get('shell')).toBe(1)
+    commands.reached?.('b'.repeat(24), { ...record, stdout: 7, done: true })
+    expect(events).toEqual([{ type: 'output', command: 'b'.repeat(24), ...record, stdout: 7, done: true }])
+    // a run that did not resume starts its commands
+    const fresh = getRunnerCommands({}, () => undefined)
+    expect(fresh.resumed).toBeUndefined()
+    expect(fresh.executions.size).toBe(0)
+  })
+
+  it('takes the commands of a run that resumed as the registry keeps them only', () => {
+    const input = { entry: 'x', tasks: [], options: {}, accounts: [], catalog: { providers: {}, accounts: {} } }
+    const parses = (outputs: unknown) => workerInputSchema.safeParse({ ...input, resumed: { outputs } }).success
+    expect(parses({ ['a'.repeat(24)]: record })).toBe(true)
+    expect(parses({ ['a'.repeat(24)]: { ...record, stdout: -1 } })).toBe(false)
+    expect(parses({ ['a'.repeat(24)]: { ...record, stdout: 1.5 } })).toBe(false)
+    expect(parses({ ['a'.repeat(24)]: { stdout: 1, stderr: 0 } })).toBe(false)
+    // not the name of a command's directory
+    expect(parses({ '../x': record })).toBe(false)
+    expect(
+      parses(Object.fromEntries(Array.from({ length: 1001 }, (_, i) => [i.toString(16).padStart(24, '0'), record])))
+    ).toBe(false)
+  })
+})
+
+describe('removeCommandsOfRun', () => {
+  const kubernetes = {
+    type: 'kubernetes' as const,
+    namespace: 'caller',
+    httpRoutes: [],
+    networkPolicyEnforced: true,
+    server: {
+      run: 'run_1',
+      namespace: 'hammerkit',
+      pools: [],
+      providers: {},
+      accounts: {},
+      workspace: { root: '/runs/run_1', claim: 'c', subPath: 'files', label: 'abc', runner: true as const },
+    },
+  }
+  const record = { task: 'shell', step: 0, execution: 0, stdout: 0, stderr: 0 }
+  const outputs = { ['a'.repeat(24)]: record }
+  const base = {
+    entry: join(tmpdir(), 'nowhere', '.hammerkit.yaml'),
+    tasks: ['nope'],
+    options: {},
+    accounts: [],
+    catalog: { providers: {}, accounts: {} },
+    kubernetes,
+    resumed: { outputs },
+  }
+
+  beforeEach(() => vi.mocked(removeRunCommands).mockClear())
+
+  it('kills and removes the commands of a run that ended, cleaning up after them', async () => {
+    const events: unknown[] = []
+    await removeCommandsOfRun(
+      { kubernetes },
+      getRunnerCommands({ resumed: { outputs } }, () => undefined),
+      (e) => events.push(e)
+    )
+    expect(removeRunCommands).toHaveBeenCalledWith(expect.anything(), 'caller', 'abc', 'run_1', { clean: true })
+    // nothing to remove of a run that started none
+    vi.mocked(removeRunCommands).mockClear()
+    await removeCommandsOfRun(
+      { kubernetes },
+      getRunnerCommands({}, () => undefined),
+      () => undefined
+    )
+    expect(removeRunCommands).not.toHaveBeenCalled()
+  })
+
+  it('says what it could not remove, and the run ends as it did', async () => {
+    vi.mocked(removeRunCommands).mockRejectedValueOnce(new Error('the runner did not answer'))
+    const events: any[] = []
+    await removeCommandsOfRun(
+      { kubernetes },
+      getRunnerCommands({ resumed: { outputs } }, () => undefined),
+      (e) => events.push(e)
+    )
+    expect(events).toEqual([
+      expect.objectContaining({
+        type: 'log',
+        stream: 'stderr',
+        text: 'what the commands of the run left in the sandbox could not be removed: the runner did not answer',
+      }),
+    ])
+  })
+
+  it('removes them when the run ends while the server is there, and leaves them when the server went', async () => {
+    const ended = async (serverStays: boolean) => {
+      const stdin = new PassThrough()
+      stdin.write(`${JSON.stringify(base)}\n`)
+      if (!serverStays) {
+        // the server is gone (killed): the next one resumes the run and takes its commands up
+        stdin.end()
+      }
+      const out = sink()
+      await workerMain(stdin, out.stream, hostEnvs(), tmpdir(), new AbortController())
+      stdin.end()
+      return out.messages()
+    }
+    const stays = await ended(true)
+    expect(stays[stays.length - 1]).toMatchObject({ kind: 'result', ok: false })
+    expect(removeRunCommands).toHaveBeenCalledTimes(1)
+    vi.mocked(removeRunCommands).mockClear()
+    const gone = await ended(false)
+    expect(gone[gone.length - 1]).toMatchObject({ kind: 'result', ok: false })
+    expect(removeRunCommands).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['never settles', () => new Promise<void>(() => undefined)],
+    ['settles', () => Promise.resolve()],
+  ])('ends the run when it is cancelled and its commands are removed, which %s', async (_name, removal) => {
+    // the cleanup after a cancel waits on the cluster, which may not answer
+    vi.mocked(removeRunCommands).mockImplementationOnce(removal as any)
+    const stdin = new PassThrough()
+    stdin.write(`${JSON.stringify({ ...base, cleanupTimeoutMs: 1000 })}\n`)
+    stdin.write('cancel\n')
+    const out = sink()
+    const ended = workerMain(stdin, out.stream, hostEnvs(), tmpdir(), new AbortController()).then(() => 'ended')
+    const outcome = await Promise.race([ended, new Promise((resolve) => setTimeout(() => resolve('hung'), 5000))])
+    stdin.end()
+    expect(outcome).toBe('ended')
+  })
+
+  it('reads the cleanup limit of the environment as a plain integer from 1 s to 10 min, else 60 s', () => {
+    expect(cleanupTimeoutMs(undefined)).toBe(60_000)
+    expect(cleanupTimeoutMs('')).toBe(60_000)
+    expect(cleanupTimeoutMs('abc')).toBe(60_000)
+    expect(cleanupTimeoutMs('1.5')).toBe(60_000)
+    expect(cleanupTimeoutMs('999')).toBe(60_000)
+    expect(cleanupTimeoutMs('600001')).toBe(60_000)
+    expect(cleanupTimeoutMs('1000')).toBe(1000)
+    expect(cleanupTimeoutMs('600000')).toBe(600_000)
+  })
+
+  it('says that the cluster did not answer in time, and does not wait for it longer', async () => {
+    vi.mocked(removeRunCommands).mockImplementationOnce(() => new Promise(() => undefined))
+    const events: any[] = []
+    await removeCommandsOfRun(
+      { kubernetes, cleanupTimeoutMs: 50 },
+      getRunnerCommands({ resumed: { outputs } }, () => undefined),
+      (e) => events.push(e)
+    )
+    expect(events).toEqual([
+      expect.objectContaining({
+        type: 'log',
+        stream: 'stderr',
+        text: 'what the commands of the run left in the sandbox could not be removed: the cluster did not answer in 50 ms',
+      }),
+    ])
   })
 })
 

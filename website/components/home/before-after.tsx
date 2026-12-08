@@ -627,7 +627,7 @@ const tiles: Record<State, { look: string; icon?: LucideIcon; spin?: boolean }> 
   verified: { look: 'bg-emerald-400 text-zinc-950', icon: ShieldCheck },
   serving: { look: 'bg-sky-400/70 text-zinc-950', icon: Radio },
   asleep: { look: 'bg-sky-400/15 text-sky-200/70', icon: Moon },
-  ended: { look: 'bg-white/[0.04] text-white/35', icon: TimerOff },
+  ended: { look: 'bg-white/[0.04] text-white/65', icon: TimerOff },
   denied: { look: 'bg-red-400/15 text-red-300', icon: Lock },
 };
 
@@ -640,7 +640,7 @@ const tagTones: Record<Tag['tone'], string> = {
 const toneText: Record<Tag['tone'], string> = {
   warn: 'text-amber-300/90',
   good: 'text-emerald-300/90',
-  plain: 'text-white/45',
+  plain: 'text-white/65',
 };
 const serviceWords: Partial<Record<State, string>> = { serving: 'up', asleep: 'asleep', ended: 'ended' };
 
@@ -674,7 +674,7 @@ function Tile({
   const { look, icon: Icon, spin } = tiles[state];
   const TagIcon = task.tag ? tagIcons[task.tag.icon] : undefined;
   return (
-    <div className={`flex flex-col items-center gap-1 ${wide ? 'min-w-9' : 'w-9'}`}>
+    <div className={`flex flex-col items-center gap-1 ${wide ? 'min-w-14' : 'w-14'}`}>
       <div className="relative">
         <div
           data-link={link}
@@ -701,27 +701,27 @@ function Tile({
           </span>
         )}
       </div>
-      <span className="whitespace-nowrap text-[9px] text-white/45">{task.name}</span>
-      {state === 'denied' && <span className="-mt-1 whitespace-nowrap text-[8px] text-red-300/90">no access</span>}
+      <span className="whitespace-nowrap text-xs text-white/65">{task.name}</span>
+      {state === 'denied' && <span className="-mt-1 whitespace-nowrap text-xs text-red-300/90">no access</span>}
       {state === 'fail' && task.note && (
-        <span className="-mt-1 whitespace-nowrap text-[8px] text-red-300/90">{task.note}</span>
+        <span className="-mt-1 whitespace-nowrap text-xs text-red-300/90">{task.note}</span>
       )}
       {(task.result === 'serve' || task.result === 'hold') && serviceWords[state] && (
         <span
-          className={`-mt-1 whitespace-nowrap text-[8px] ${state === 'serving' ? 'text-sky-300/90' : 'text-white/45'}`}
+          className={`-mt-1 whitespace-nowrap text-xs ${state === 'serving' ? 'text-sky-300/90' : 'text-white/65'}`}
         >
           {serviceWords[state]}
         </span>
       )}
       {task.tag?.text && (
-        <span className={`-mt-1 whitespace-nowrap text-[8px] ${toneText[task.tag.tone]}`}>{task.tag.text}</span>
+        <span className={`-mt-1 whitespace-nowrap text-xs ${toneText[task.tag.tone]}`}>{task.tag.text}</span>
       )}
     </div>
   );
 }
 
 const subTones: Record<Tone, string> = {
-  plain: 'text-white/40',
+  plain: 'text-white/65',
   warn: 'text-amber-300/90',
   good: 'text-emerald-300/90',
   image: 'text-emerald-300/90',
@@ -751,7 +751,7 @@ function Tiles({ lane, index, t }: { lane: Lane; index: number; t: number }) {
         className={`mt-4 inline-flex flex-col rounded-lg border border-dashed px-2 pb-1.5 ${toneBorder[boundary.tone]}`}
       >
         <span
-          className={`-mt-2 mb-1 w-max whitespace-nowrap bg-zinc-950 px-1 text-[9px] leading-4 ${
+          className={`-mt-2 mb-1 w-max whitespace-nowrap bg-zinc-950 px-1 text-xs leading-4 ${
             toneText[boundary.tone]
           }`}
         >
@@ -775,10 +775,10 @@ function LaneView({ lane, index, t, timer }: { lane: Lane; index: number; t: num
       <div className="flex items-baseline justify-between gap-2">
         <span className="truncate text-white/80">{lane.label}</span>
         {timer && (
-          <span className="shrink-0 tabular-nums text-white/45">{minutes(elapsed(metered(spansOf(lane)), t))}</span>
+          <span className="shrink-0 tabular-nums text-white/65">{minutes(elapsed(metered(spansOf(lane)), t))}</span>
         )}
       </div>
-      <div className="flex h-3.5 items-center justify-between gap-2 text-[10px]">
+      <div className="flex h-4 items-center justify-between gap-2 text-xs">
         <span className={`flex items-center gap-1 truncate ${lane.sub ? subTones[lane.sub.tone] : ''}`}>
           {lane.sub?.tone === 'image' && <Container className="size-2.5 shrink-0" />}
           {lane.sub?.text}
@@ -885,22 +885,22 @@ function SecretLines({ panel, lines, t }: { panel: Panel; lines: Record<string, 
 function SecretVault({ secrets }: { secrets: NonNullable<Panel['secrets']> }) {
   return (
     <div className="flex w-[5.75rem] shrink-0 flex-col gap-1.5 self-center">
-      <div className="flex items-start gap-1 text-[10px] leading-tight text-emerald-300/80">
+      <div className="flex items-start gap-1 text-xs leading-tight text-emerald-300/80">
         <Server className="mt-px size-3 shrink-0" />
         hammerkit server
       </div>
       <div data-vault className="rounded-lg px-1.5 py-1.5 ring-1 ring-white/15">
-        <div className="flex items-center gap-1 text-[10px] text-white/70">
+        <div className="flex items-center gap-1 text-xs text-white/70">
           <Vault className="size-3" />
           vault
         </div>
-        <div className="mb-1.5 text-[8px] text-white/40">1Password · GSM</div>
+        <div className="mb-1.5 text-xs text-white/65">1Password · GSM</div>
         <div className="flex flex-col gap-1.5">
           {secrets.map((secret) => (
             <span
               key={secret.id}
               data-secret={secret.id}
-              className="flex items-center gap-1 whitespace-nowrap rounded-md bg-emerald-400/10 px-1 py-0.5 text-[9px] text-emerald-200 ring-1 ring-emerald-400/30"
+              className="flex items-center gap-1 whitespace-nowrap rounded-md bg-emerald-400/10 px-1 py-0.5 text-xs text-emerald-200 ring-1 ring-emerald-400/30"
             >
               <KeyRound className="size-2.5 shrink-0" />
               {secret.label}
@@ -1010,7 +1010,7 @@ function CpuChart({ cpu, t, hammerkit }: { cpu: Cpu; t: number; hammerkit: boole
           )}
         </svg>
         <span
-          className="absolute left-0 text-[9px] leading-none text-white/35"
+          className="absolute left-0 text-xs leading-none text-white/65"
           style={{ top: (y(max) / height) * px - 11 }}
         >
           {max} vCPU
@@ -1019,7 +1019,7 @@ function CpuChart({ cpu, t, hammerkit }: { cpu: Cpu; t: number; hammerkit: boole
           t >= burst.at ? (
             <span
               key={burst.label}
-              className="absolute -translate-x-1/2 text-[9px] leading-none text-white/60"
+              className="absolute -translate-x-1/2 text-xs leading-none text-white/60"
               style={{
                 left: `${(x(burst.at + burst.dur / 2) / width) * 100}%`,
                 top: (y(burst.level) / height) * px - 12,
@@ -1030,7 +1030,7 @@ function CpuChart({ cpu, t, hammerkit }: { cpu: Cpu; t: number; hammerkit: boole
           ) : null
         )}
       </div>
-      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-white/50">
+      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-white/65">
         {cpu.reserved !== undefined && (
           <span className="flex items-center gap-1.5">
             <span className="h-2.5 w-3 border-t-2 border-amber-300/80 bg-amber-300/10" />
@@ -1072,11 +1072,11 @@ function Column({
       className="relative isolate flex min-w-0 flex-col py-5 first:pt-0 last:pb-0 sm:px-4 sm:py-0 sm:first:pl-0 sm:last:pr-0"
     >
       {panel.secrets && <SecretLines panel={panel} lines={lines} t={t} />}
-      <div className={`font-sans text-xs font-semibold ${hammerkit ? 'text-emerald-300' : 'text-white/50'}`}>
+      <div className={`font-sans text-xs font-semibold ${hammerkit ? 'text-emerald-300' : 'text-white/65'}`}>
         {titleOf(panel, index)}
       </div>
       {scene.totals && (
-        <div className="mt-1 leading-snug tabular-nums text-white/45">
+        <div className="mt-1 leading-snug tabular-nums text-white/65">
           time {minutes(waited(panel, t))}
           {scene.totals !== 'time' && (
             <>
@@ -1088,9 +1088,9 @@ function Column({
       )}
       {hubRow && (
         <div
-          className={`mt-2 h-4 items-center gap-1 text-[10px] transition-colors duration-300 ${
+          className={`mt-2 h-5 items-center gap-1 text-xs transition-colors duration-300 ${
             hub ? 'flex' : 'hidden sm:flex'
-          } ${active ? 'text-emerald-200' : used ? 'text-emerald-300/80' : 'text-white/35'}`}
+          } ${active ? 'text-emerald-200' : used ? 'text-emerald-300/80' : 'text-white/65'}`}
         >
           {hub && (
             <>
@@ -1193,8 +1193,8 @@ export function BeforeAfter({ scene: key }: { scene: FeatureKey }) {
   const hubRow = panels.some((panel) => panel.hub);
 
   return (
-    <div ref={ref} className="min-w-0 rounded-2xl bg-zinc-950 p-5 text-left font-mono text-[11px] text-white shadow-xl">
-      <div className="mb-5 flex items-center justify-between gap-2 text-white/40">
+    <div ref={ref} className="min-w-0 rounded-2xl bg-zinc-950 p-5 text-left font-mono text-xs text-white shadow-xl">
+      <div className="mb-5 flex items-center justify-between gap-2 text-white/65">
         <p aria-hidden>› {scene.note}</p>
         {!reducedMotion && (
           <button

@@ -1,4 +1,4 @@
-import { spawn } from 'child_process'
+import { ChildProcess, spawn } from 'child_process'
 import { createHash } from 'crypto'
 import { isCheckRun } from './checks'
 import { existsSync } from 'fs'
@@ -10,18 +10,31 @@ import { SecretCatalog } from '../secrets/secret-catalog'
 import { DefinitionStore } from './definitions'
 import { checkoutRef, git } from './git-checkout'
 import { RepoAccess } from './repo-access'
-import { Run, RunContext, RunExecutor, RunPhaseName } from './runs'
-import { PlanContext, planRun, refuseArguments } from './run-plan'
+import {
+  CLOSE_TIMEOUT,
+  EndpointTarget,
+  isDetached,
+  Run,
+  RunContext,
+  RunEventData,
+  RunExecutor,
+  RunPhaseName,
+} from './runs'
+import { PlanContext, PlannedRun, planRun, refuseArguments } from './run-plan'
 import { PlanPolicy } from './plan'
+import { accountListOf, EntriesByAccount, entriesOf, entryRefusal } from '../secrets/entries'
+import { FileChanges } from '../runtime/runtime'
 import { SandboxRegistry } from './sandboxes'
 import { SandboxAttachment, SandboxClaim } from './sandbox-storage'
 import { NetworkSchema } from '../schema/network-schema'
-import { WorkerInput, WorkerMessage } from './run-worker'
+import { cleanupTimeoutMs, WorkerInput, WorkerMessage } from './run-worker'
 import { WorkKubernetesEnvironment } from '../planner/work-environment'
 import { toNetworkSchema } from '../planner/work-network'
 import Dockerode from 'dockerode'
 import { createDockerClient } from '../executer/execute-docker'
 import { runPlanningEnvironment, withRunSource } from './run-source-environment'
+import type { CachePushCredential } from '../cache/backends/registry/push-credentials'
+import { ARTIFACTS_MANIFEST, ArtifactsManifest, LOCAL_TASKS_REFUSAL, refuseArtifacts } from './run-artifacts'
 
 // `.git` as a file system may read it: any case, and a name Windows reads without its
 // trailing dots and spaces, or by its short name
@@ -31,8 +44,19 @@ function isGitDirectory(segment: string): boolean {
 }
 
 // A cancelled run gets this long to stop its tasks and remove its containers, after that
-// its process is killed
+// its process is killed. A server without a store waits for it on close (CLOSE_TIMEOUT in
+// runs.ts bounds only a server that detaches its runs)
 const STOP_GRACE_MS = 15_000
+
+// A run the server leaves to the next one gets this long to stop its tasks on this machine: the
+// rest of what CLOSE_TIMEOUT gives it is for its execution to end (its directory, its volumes)
+const DETACH_GRACE_MS = CLOSE_TIMEOUT - 5_000
+
+// The worker's output is read until its stdio closes. After its exit that comes at once, unless a
+// process of the run keeps the stdio open: it gets this long, then the wait ends with what the
+// worker said. A worker that said its result and does not exit gets killed after RESULT_EXIT_MS.
+const STDIO_CLOSE_MS = 2_000
+const RESULT_EXIT_MS = 10_000
 
 // what is kept of the error output of a process that died without saying why
 const MAX_STDERR = 2 * 1024
@@ -46,10 +70,50 @@ export function defaultWorker(): string[] | undefined {
   return existsSync(entry) ? [process.execPath, entry, 'server-run'] : undefined
 }
 
+// What the owner of a run may read now, as the server answers it: undefined when nothing is refused
+export type OwnerRefusal = (run: Run, entries: EntriesByAccount) => string | undefined
+
+// What a run reads must be what it was admitted for. A run stored with its entries is checked against
+// them. A run stored without them (submitted before its entries were stored) is checked against the
+// account's own list and the refused refs, and then against its owner's lists as they are now, so that
+// no list is skipped. Without any list this refuses nothing.
+export function refuseUnadmittedEntries(
+  run: Run,
+  planned: PlannedRun,
+  policy: PlanPolicy,
+  ownerRefusal?: OwnerRefusal
+): void {
+  for (const [account, entries] of Object.entries(planned.entries)) {
+    if (run.entries) {
+      const notAdmitted = entries.filter((entry) => !entriesOf(run.entries, account).includes(entry))
+      if (notAdmitted.length > 0) {
+        throw new Error(`the run would read ${notAdmitted.join(', ')} as ${account}, which it was not admitted for`)
+      }
+      continue
+    }
+    // no patterns are said here: the caller may not see the account's list
+    const own = accountListOf(policy.accountEntries, account)
+    for (const entry of entries) {
+      const refusal = entryRefusal({ account: own, caller: null }, account, entry)
+      if (refusal) {
+        throw new Error(refusal)
+      }
+    }
+  }
+  if (!run.entries && ownerRefusal) {
+    const refusal = ownerRefusal(run, planned.entries)
+    if (refusal) {
+      throw new Error(refusal)
+    }
+  }
+}
+
 export interface HostExecutorOptions {
   definitions: DefinitionStore
   // how build files are read: the environment of a run, the accounts of the operator
   planning: PlanContext
+  // what the owner of a run may read now, checked for a run stored without its entries
+  ownerRefusal?: OwnerRefusal
   // the repositories runs get their code from
   repos: RepoAccess
   // where the working directory of each run is made
@@ -58,6 +122,11 @@ export interface HostExecutorOptions {
   cache: string
   // the command that starts the process of a run, see defaultWorker
   worker?: string[]
+  // the registry a run writes its cache to, and with which credential: set for a trusted run
+  // only (cache-push.ts), null for any other, which then only reads the caches of its build file
+  cachePush?: (run: Run) => CachePushCredential | null
+  // the registry hosts a run may read its caches from, handed to its process (`cache.registries`)
+  cacheRegistries?: string[]
   // the sandboxes runs may work on, and what such a run may do
   sandboxes?: SandboxRunOptions
   // where container tasks run when not on this machine's docker daemon
@@ -65,6 +134,9 @@ export interface HostExecutorOptions {
   // on this machine's docker daemon, the runtime a container that adds capabilities runs
   // in (`backend.capabilities.runtime`)
   capabilityRuntime?: string
+  // a host whose local tasks run as the user of the server: they could write the store of the
+  // outputs, so a run keeps none (LOCAL_TASKS_REFUSAL)
+  localTasksOnHost?: boolean
   // the operator's log, which hears of a run directory that could not be removed
   log?: (line: string) => void
   // how long a cancelled run gets to stop before its process is killed
@@ -77,6 +149,13 @@ export interface SandboxRunOptions {
   policy: PlanPolicy
   // the most open network a task or service of such a run gets
   network: NetworkSchema
+  // a service run on a cluster is told before its copy of the files is taken, so the changes
+  // of the sandbox from then on reach its services (SandboxSync)
+  started?: (run: Run) => Promise<void>
+  // a service run on a cluster is told when its execution ended, so what was kept for it goes
+  ended?: (run: Run) => Promise<void>
+  // a service run's process says a batch of the changes of its sandbox was not applied
+  syncFailed?: (runId: string) => void
 }
 
 /**
@@ -120,6 +199,14 @@ export function cacheNamespace(run: Run): string {
     ? `ref\0${(run.source as { repo: string }).repo}`
     : `${kind}\0${run.owner.iss}\0${run.owner.sub}`
   return `${kind}-${createHash('sha256').update(key).digest('hex').slice(0, 24)}`
+}
+
+// The local cache of a run that pushes to a registry (ADR-0010). Only the runs that push write it,
+// and a pushing run restores from it and from the registry, never from the cache the other runs of
+// the repository share: what an untrusted run left there is no result to push.
+export function pushCacheNamespace(run: Run): string {
+  const key = `push\0${(run.source as { repo: string }).repo}`
+  return `push-${createHash('sha256').update(key).digest('hex').slice(0, 24)}`
 }
 
 // The docker volumes of a run's services are its caller's, within the cache's source trust:
@@ -185,11 +272,75 @@ export async function removeServiceRunVolumes(
  * nothing else. The cache is shared by the runs of the same source, a task is keyed by
  * its definition and sources and not by where they are.
  */
+/**
+ * What a line the worker of a run wrote on its standard output does: the message it carries goes
+ * to the matching handler (a `sync-failed` one is told with the run's id). A line that is not a
+ * message is not the run's, and is left alone.
+ */
+export function relayWorkerLine(
+  line: string,
+  runId: string,
+  relay: {
+    emit: (event: RunEventData) => void
+    up?: (targets: EndpointTarget[]) => void
+    syncFailed?: (runId: string) => void
+    result: (message: Extract<WorkerMessage, { kind: 'result' }>) => void
+  }
+): void {
+  try {
+    const message = JSON.parse(line) as WorkerMessage
+    if (message.kind === 'event') {
+      relay.emit(message.event)
+    } else if (message.kind === 'up') {
+      relay.up?.(message.targets)
+    } else if (message.kind === 'sync-failed') {
+      relay.syncFailed?.(runId)
+    } else if (message.kind === 'result') {
+      relay.result(message)
+    }
+  } catch {
+    // not ours: whatever else the process prints is not an event of the run
+  }
+}
+
+// Signals the process group of a worker, which is started as one (`detached` on POSIX): what the
+// worker started, and what it left running, is signalled with it. On Windows, the process alone.
+export function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (child.pid === undefined || process.platform === 'win32') {
+    child.kill(signal)
+    return
+  }
+  try {
+    process.kill(-child.pid, signal)
+  } catch (e) {
+    // the group is gone already, or the process is not its leader any more: the process itself goes
+    if ((e as NodeJS.ErrnoException).code !== 'ESRCH') {
+      child.kill(signal)
+    }
+  }
+}
+
 export class HostExecutor implements RunExecutor {
   // the directories of the executions that run now
   private readonly directories = new Set<string>()
+  // the processes of the runs that run now, by run id, while they take input
+  private readonly children = new Map<string, ReturnType<typeof spawn>>()
 
   constructor(private readonly options: HostExecutorOptions) {}
+
+  /**
+   * Hands the changed files of a sandbox to the process of a service run that is up here, which
+   * syncs them into its services (see run-worker). The archive goes in the line itself, so
+   * nothing is staged on this server. False when no process of the run runs here.
+   */
+  syncChildFiles(runId: string, changes: FileChanges): boolean {
+    const child = this.children.get(runId)
+    if (!child?.stdin) {
+      return false
+    }
+    child.stdin.write(`sync ${JSON.stringify({ ...changes, archive: changes.archive.toString('base64') })}\n`)
+    return true
+  }
 
   // the docker daemon the runs' services are on, as their processes reach it
   private docker(): Dockerode {
@@ -279,9 +430,22 @@ export class HostExecutor implements RunExecutor {
     if (extra.length > 0) {
       throw new Error(`the run would use ${extra.join(', ')}, which it was not admitted for`)
     }
+    // what the run reads is what it was admitted for, see refuseUnadmittedEntries
+    refuseUnadmittedEntries(run, planned, planning.policy, this.options.ownerRefusal)
     const refused = refuseArguments(run, planned.plan, policy)
     if (refused) {
       throw new Error(refused)
+    }
+    // the outputs of a run are not handed out when anything reads a credential, or when the
+    // local tasks of this host could write them: then the run keeps none and says why
+    const wanted = context.artifacts && !run.up ? context.artifacts : undefined
+    const noArtifacts = wanted ? this.artifactsRefusal(planned.plan) : null
+    const artifacts = noArtifacts ? undefined : wanted
+    if (wanted && noArtifacts) {
+      const manifest: ArtifactsManifest = { refused: noArtifacts, outputs: [], left: [] }
+      await mkdir(wanted.directory, { recursive: true })
+      await writeFile(join(wanted.directory, ARTIFACTS_MANIFEST), JSON.stringify(manifest))
+      context.emit({ type: 'log', task: 'hammerkit', stream: 'stdout', text: `keeps no outputs: ${noArtifacts}` })
     }
 
     const abortCtrl = new AbortController()
@@ -312,12 +476,21 @@ export class HostExecutor implements RunExecutor {
       // does a run that was approved: what was approved is those files, and the sandbox has
       // more (its ignored files, node_modules, outputs), which its owner and their runs write
       // while the run waits and runs.
-      const copied = source.type === 'sandbox' && (source.check || (run.approvals?.length ?? 0) > 0)
+      // A service run from a sandbox on a cluster gets a copy of the files too: its pods mount no
+      // claim of the sandbox, and the files of later edits reach it by a move (RunRegistry.follow)
+      const approved = (run.approvals?.length ?? 0) > 0
+      const onCluster = !!run.up && !!this.options.placement
+      const copied = source.type === 'sandbox' && (source.check || approved || onCluster)
       // (`source.type` again: TypeScript narrows `source` by it, not by `copied`)
       if (source.type === 'sandbox' && copied) {
-        const { registry, network } = sandboxes as SandboxRunOptions
-        const what = source.check ? 'the check' : 'the approved run'
-        if (!source.check) {
+        const { registry, network, started } = sandboxes as SandboxRunOptions
+        const kind = source.check ? 'check' : approved ? 'approved run' : 'service run'
+        if (onCluster) {
+          // before the copy: a change from here on is one the services have not got
+          await started?.(run)
+        }
+        const what = `the ${kind}`
+        if (!source.check && approved) {
           // what was approved is what runs: the files may have changed since, by a run
           // before this one on the sandbox (the copy checks it again, under the sandbox's lock)
           const state = await registry.state(source.id, abortCtrl.signal)
@@ -344,9 +517,7 @@ export class HostExecutor implements RunExecutor {
           type: 'log',
           task: 'hammerkit',
           stream: 'stdout',
-          text: `${source.check ? 'check' : 'approved run'} of sandbox ${source.id} of ${source.repo}: files ${
-            source.tree
-          }, fetched at ${source.commit}`,
+          text: `${kind} of sandbox ${source.id} of ${source.repo}: files ${source.tree}, fetched at ${source.commit}`,
         })
         // the tasks see the published build files in place of the sandbox's own
         await this.writeBundle(work, bundle.files)
@@ -410,7 +581,10 @@ export class HostExecutor implements RunExecutor {
 
       const home = join(root, 'home')
       await mkdir(home, { recursive: true })
-      const cache = join(this.options.cache, cacheNamespace(run))
+      // a run writes a registry cache only with the server's credential for it (ADR-0010); a run
+      // that does has a local cache of its own, which no other run writes
+      const push = this.options.cachePush?.(run) ?? null
+      const cache = join(this.options.cache, push ? pushCacheNamespace(run) : cacheNamespace(run))
       await mkdir(cache, { recursive: true })
       const placement = this.options.placement
       const namespaceStarted = new Date()
@@ -425,16 +599,27 @@ export class HostExecutor implements RunExecutor {
             ...input,
             tasks: run.tasks,
             options: run.options,
+            ...(push ? { cachePush: push } : {}),
+            cacheRegistries: this.options.cacheRegistries ?? [],
+            // how long a cancel's cleanup of the run's commands may take, from the server's environment
+            cleanupTimeoutMs: cleanupTimeoutMs(process.env.HAMMERKIT_CLEANUP_TIMEOUT_MS),
             accounts: run.accounts,
+            // the entries the run was admitted for: what the secrets of its tasks may read (see ./entries)
+            entries: run.entries ?? planned.entries,
             volumeScope: volumeScope(run, this.options.directory),
             ...(isCheckRun(run) ? { check: true } : {}),
             ...(context.durations ? { durations: context.durations } : {}),
+            // the commands it started in a sandbox's runner; the logs of its pods go in the
+            // cluster's environment (KubernetesExecutor)
+            ...(context.resumed?.outputs ? { resumed: { outputs: context.resumed.outputs } } : {}),
+            ...(artifacts ? { artifacts } : {}),
             catalog: planning.environment.hosted?.catalog as SecretCatalog,
             ...(run.up
               ? {
                   up: {
                     services: run.up.services,
                     endpoints: run.up.endpoints.map(({ service, port }) => ({ service, port })),
+                    ...(run.up.restart ? { restart: run.up.restart } : {}),
                   },
                 }
               : {}),
@@ -444,11 +629,16 @@ export class HostExecutor implements RunExecutor {
           published,
           { ...withRunSource(this.processEnvironment(home, cache), run.source), ...placed?.env },
           context,
-          abortCtrl.signal
+          abortCtrl.signal,
+          !!placed,
+          run.id
         )
       } finally {
         if (placement && placed) {
-          await placement.release(run, context)
+          // a run that resumes with the next server finds its Jobs and services where they are
+          if (!isDetached(context)) {
+            await placement.release(run, context)
+          }
         } else if (run.up && !context.keep?.()) {
           // the services are gone with the process, their volumes stay only while the run sleeps
           await this.removeVolumes(run, context)
@@ -457,6 +647,9 @@ export class HostExecutor implements RunExecutor {
     } finally {
       context.signal.removeEventListener('abort', abort)
       attachment?.release?.()
+      if (run.up && this.options.placement) {
+        await sandboxes?.ended?.(run)
+      }
       await this.removeRunDirectory(run, root, context)
       this.directories.delete(root)
       if (source.type === 'sandbox') {
@@ -464,6 +657,11 @@ export class HostExecutor implements RunExecutor {
         sandboxes?.registry.measure(source.id).catch(() => undefined)
       }
     }
+  }
+
+  // why a run keeps none of its outputs: a credential its tasks read, or local tasks on this host
+  private artifactsRefusal(plan: Parameters<typeof refuseArtifacts>[0]): string | null {
+    return this.options.localTasksOnHost ? LOCAL_TASKS_REFUSAL : refuseArtifacts(plan)
   }
 
   private directoryOf(run: Run): string {
@@ -516,13 +714,18 @@ export class HostExecutor implements RunExecutor {
   // engine stops its tasks and removes its containers; a signal on Windows would end the
   // process at once and leave its tasks running in the directory of the run. The process is
   // killed if it has not stopped after the grace period.
+  // A run that the server leaves to the next one (RunContext.detached) and whose tasks are on
+  // a cluster: the process is killed at once, so its Jobs and services stay. One whose tasks
+  // are on this machine stops them as a cancel does, in less time.
   private runInProcess(
     command: string[],
     input: WorkerInput,
     cwd: string,
     env: NodeJS.ProcessEnv,
     context: RunContext,
-    signal: AbortSignal
+    signal: AbortSignal,
+    onCluster: boolean,
+    runId: string
   ): Promise<void> {
     return new Promise((resolvePromise, reject) => {
       const child = spawn(command[0], command.slice(1), {
@@ -530,20 +733,32 @@ export class HostExecutor implements RunExecutor {
         env,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
+        // its own process group on POSIX, so a kill reaches the children of the worker too
+        detached: process.platform !== 'win32',
       })
       child.stdin.on('error', () => undefined)
       // the run first, so a cancel comes after it; kept open, it is how a cancel reaches the process
       child.stdin.write(`${JSON.stringify(input)}\n`)
+      this.children.set(runId, child)
       let result: Extract<WorkerMessage, { kind: 'result' }> | undefined
       let stderr = ''
       let killTimer: NodeJS.Timeout | undefined
+      let resultTimer: NodeJS.Timeout | undefined
+      let stdioTimer: NodeJS.Timeout | undefined
+      let finished = false
       const stop = () => {
+        const detaching = isDetached(context)
+        if (detaching && onCluster) {
+          killGroup(child, 'SIGKILL')
+          return
+        }
         child.stdin.write('cancel\n', (e) => {
           if (e) {
             child.kill()
           }
         })
-        killTimer = setTimeout(() => child.kill('SIGKILL'), this.options.stopGraceMs ?? STOP_GRACE_MS)
+        const grace = this.options.stopGraceMs ?? STOP_GRACE_MS
+        killTimer = setTimeout(() => killGroup(child, 'SIGKILL'), detaching ? Math.min(grace, DETACH_GRACE_MS) : grace)
         killTimer.unref()
       }
       if (signal.aborted) {
@@ -552,21 +767,26 @@ export class HostExecutor implements RunExecutor {
         signal.addEventListener('abort', stop, { once: true })
       }
 
-      createInterface({ input: child.stdout }).on('line', (line) => {
-        try {
-          const message = JSON.parse(line) as WorkerMessage
-          if (message.kind === 'event') {
-            context.emit(message.event)
-          } else if (message.kind === 'up') {
-            context.up?.(message.targets)
-          } else if (message.kind === 'result') {
+      const lines = createInterface({ input: child.stdout })
+      lines.on('line', (line) => {
+        // nothing is emitted for a run that has settled
+        if (finished) {
+          return
+        }
+        relayWorkerLine(line, runId, {
+          emit: (event) => context.emit(event),
+          up: (targets) => context.up?.(targets),
+          syncFailed: (id) => this.options.sandboxes?.syncFailed?.(id),
+          result: (message) => {
             result = message
             // nothing left to tell the process
+            this.children.delete(runId)
             child.stdin.end()
-          }
-        } catch {
-          // not ours: whatever else the process prints is not an event of the run
-        }
+            // the worker says nothing more: it should exit now, and its group is killed if it does not
+            resultTimer = setTimeout(() => killGroup(child, 'SIGKILL'), RESULT_EXIT_MS)
+            resultTimer.unref()
+          },
+        })
       })
       child.stderr.on('data', (chunk: Buffer) => {
         stderr = (stderr + chunk.toString('utf8')).slice(-MAX_STDERR)
@@ -576,9 +796,21 @@ export class HostExecutor implements RunExecutor {
         clearTimeout(killTimer)
         reject(new Error(`the process of the run could not start: ${e.message}`))
       })
-      child.on('close', (code, killed) => {
+      // The wait ends on the worker's exit. Its stdio may stay open after it (a process of the run
+      // the cluster or the worker left holds it), so after the exit the wait ends at the close, or
+      // when STDIO_CLOSE_MS passed, with what the worker said.
+      const finish = (code: number | null, killed: NodeJS.Signals | null) => {
+        if (finished) {
+          return
+        }
+        finished = true
         signal.removeEventListener('abort', stop)
         clearTimeout(killTimer)
+        clearTimeout(resultTimer)
+        clearTimeout(stdioTimer)
+        if (this.children.get(runId) === child) {
+          this.children.delete(runId)
+        }
         if (result?.ok) {
           resolvePromise()
         } else if (result) {
@@ -595,7 +827,25 @@ export class HostExecutor implements RunExecutor {
             )
           )
         }
+      }
+      // After the worker's exit the stdio may stay open, a process of the run holds it. Then the
+      // group is killed, the pipes are closed, and the wait ends with what the worker said.
+      const settleOpen = (code: number | null, killed: NodeJS.Signals | null) => {
+        if (finished) {
+          return
+        }
+        killGroup(child, 'SIGKILL')
+        lines.close()
+        child.stdout.destroy()
+        child.stderr.destroy()
+        child.stdin.destroy()
+        finish(code, killed)
+      }
+      child.on('exit', (code, killed) => {
+        stdioTimer = setTimeout(() => settleOpen(code, killed), STDIO_CLOSE_MS)
+        stdioTimer.unref()
       })
+      child.on('close', (code, killed) => finish(code, killed))
     })
   }
 

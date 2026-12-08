@@ -16,7 +16,7 @@ import { basename, join } from 'path'
 import { Readable } from 'stream'
 import { pipeline } from 'stream/promises'
 import { extract } from 'tar'
-import { extractOutput, onlyBelow, packArchive } from './tar'
+import { extractOutput, measureArchive, onlyBelow, packArchive } from './tar'
 
 describe('utils/tar', () => {
   let root: string
@@ -95,6 +95,65 @@ describe('utils/tar', () => {
         expect(restored?.isSymbolicLink() ?? false, `${name} hosted ${hosted}`).toBe(!hosted)
       }
     }
+  })
+
+  // what `remote artifacts` takes from a server: an output, unpacked on the machine of the caller
+  it('refuses every link that reaches out of a downloaded output', async () => {
+    if (process.platform === 'win32') {
+      return
+    }
+    const served = join(root, 'served')
+    mkdirSync(join(served, 'app', 'screenshots'), { recursive: true })
+    writeFileSync(join(served, 'secret.env'), 'TOKEN=1')
+    writeFileSync(join(served, 'app', 'screenshots', 'a.png'), 'shot')
+    linkSync(join(served, 'secret.env'), join(served, 'app', 'screenshots', 'hard-out'))
+    symlinkSync('../../secret.env', join(served, 'app', 'screenshots', 'soft-out'))
+    symlinkSync('/etc/passwd', join(served, 'app', 'screenshots', 'soft-absolute'))
+    symlinkSync('a.png', join(served, 'app', 'screenshots', 'soft-in'))
+    const file = join(root, 'served.tgz')
+    // secret.env first, so that the hard link is packed as a link to it
+    await packArchive({ cwd: served, gzip: true, file }, ['secret.env', 'app/screenshots'])
+
+    const download = join(root, 'download')
+    mkdirSync(download)
+    await extractOutput(file, download, 'app/screenshots', true)
+    expect(existsSync(join(download, 'app', 'screenshots', 'a.png'))).toBe(true)
+    expect(existsSync(join(download, 'app', 'screenshots', 'hard-out'))).toBe(false)
+    expect(existsSync(join(download, 'secret.env'))).toBe(false)
+    expect(lstatSync(join(download, 'app', 'screenshots', 'soft-out'), { throwIfNoEntry: false })).toBeUndefined()
+    expect(lstatSync(join(download, 'app', 'screenshots', 'soft-absolute'), { throwIfNoEntry: false })).toBeUndefined()
+    expect(readlinkSync(join(download, 'app', 'screenshots', 'soft-in'))).toBe('a.png')
+  })
+
+  it('measures an archive by its entries and the bytes of their content, before it is unpacked', async () => {
+    const file = join(root, 'measured.tgz')
+    await packArchive({ cwd: join(root, 'source'), gzip: true, file }, ['node_modules'])
+    // node_modules and sub, five files, and five links to each of them in each folder
+    const unlimited = { entries: Infinity, bytes: Infinity }
+    // A link is an entry without content where the file id is exact, and a copy of the file, with
+    // its content, where it is not (see ExactLinkCache). Each of the five files has an id of its
+    // own, and on Windows (64 bit file ids, rounded in a number above 2^53) some are exact and
+    // some not, by what the file system handed out: so each file, not the first, tells whether
+    // its two links were packed as links or as copies (see expectRestored).
+    const exact = (i: number) => {
+      const { dev, ino } = lstatSync(join(root, 'source', 'node_modules', `file-${i}.js`))
+      return Number.isSafeInteger(dev) && Number.isSafeInteger(ino)
+    }
+    let bytes = 0
+    for (let i = 0; i < 5; i++) {
+      bytes += (exact(i) ? 1 : 3) * `content ${i}`.length
+    }
+    expect(await measureArchive(file, unlimited)).toEqual({ entries: 17, bytes })
+  })
+
+  it('stops reading an archive at the entry that takes it past its limit', async () => {
+    const file = join(root, 'measured-limit.tgz')
+    await packArchive({ cwd: join(root, 'source'), gzip: true, file }, ['node_modules'])
+    // the third entry is the first past two entries: the rest is not read
+    expect((await measureArchive(file, { entries: 2, bytes: Infinity })).entries).toBe(3)
+    // each file has 9 bytes of content, and the links none: two files are past 10 bytes, three past 20
+    expect((await measureArchive(file, { entries: Infinity, bytes: 10 })).bytes).toBe(18)
+    expect((await measureArchive(file, { entries: Infinity, bytes: 20 })).bytes).toBe(27)
   })
 
   function expectRestored(dir: string): void {

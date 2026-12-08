@@ -1,33 +1,74 @@
 name: release
 # Every push to master is released from its commit messages (Conventional
-# Commits): fix/perf make a patch, feat a minor, a breaking change a major. It
-# bumps package.json, writes CHANGELOG.md and tags vX.Y.Z (config:
-# .releaserc.json), then starts push.yaml for the tag, which creates the GitHub
-# release together with its binaries.
-# The release branch of #106 publishes prereleases (X.Y.Z-next.N: npm tag next,
-# no Docker latest); remove it here and in .releaserc.json before #106 merges.
+# Commits): fix/perf make a patch, feat a minor, a breaking change a major. The
+# job asks the hammerkit server for the next version (release:version), then
+# releases it there (scripts/release.sh, config .releaserc.json): a patch or a
+# prerelease with release:patch, a minor or a major with release:minor. A minor
+# or a major waits for a person's Approve in the hammerkit dashboard, up to an
+# hour. The server tags vX.Y.Z and starts push.yaml for the tag, which creates
+# the GitHub release together with its binaries.
+# release/2.2.0 publishes prereleases (2.2.0-next.N: npm and Docker next,
+# no latest); remove it here and in .releaserc.json when 2.2.0 ships from
+# master. Every release, stable too, also moves next when it is the newest
+# (push.yaml).
+# The tasks live in .hammerkit.release.yaml, which the server must have published.
 on:
   push:
     branches:
       - master
-      - release/approved-q576fo
+      - release/2.2.0
 concurrency:
   group: release
 permissions:
-  contents: write # release commit and tag
-  actions: write # starts push.yaml: a tag pushed with this token does not
+  contents: read
+  id-token: write # the job's token for the hammerkit server, no release credential
 jobs:
   release:
     runs-on: ubuntu-latest
+    # a minor or a major waits for its approval, an hour at most
+    timeout-minutes: 75
+    env:
+      # prints a token of this job for the server, valid for minutes; hammerkit runs it again when it expires
+      HAMMERKIT_TOKEN_COMMAND: >-
+        curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+        "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=hammerkit" | jq -r .value
+      REF: ${{ github.ref_name }}
+      SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0 # the tags decide the last release
+          ref: ${{ env.SHA }}
           persist-credentials: false
       - uses: actions/setup-node@v5
         with:
           node-version: '24'
-      - run: npx -y -p semantic-release@25 -p @semantic-release/changelog@7 -p @semantic-release/git@11 -p @semantic-release/exec@7 semantic-release
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GH_TOKEN: ${{ github.token }}
+      - run: npm install -g --ignore-scripts hammerkit@2.1.0
+      - run: |
+          hammerkit remote add hammerkit https://hammerkit.home.bertschi.io --issuer https://token.actions.githubusercontent.com --audience hammerkit
+      - name: next version
+        id: version
+        run: |
+          set -o pipefail
+          hammerkit --file .hammerkit.release.yaml remote run release:version --ref "$REF" --commit "$SHA" | tee version.log
+          # the line of the task, with the `[task] ` prefix hammerkit adds to other tasks' lines
+          VERSION=$(sed -n 's/^\(\[[^]]*\] \)\{0,1\}next version: //p' version.log | tail -n 1)
+          if [ -z "$VERSION" ]; then
+            echo "::error::release:version printed no 'next version:' line, see the log above"
+            exit 1
+          fi
+          if [ "$VERSION" = none ]; then
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+          elif printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.0$'; then
+            echo "mode=minor" >> "$GITHUB_OUTPUT"
+          elif printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "mode=patch" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::no version line from release:version: $VERSION"
+            exit 1
+          fi
+      - name: release a minor or a major (waits for approval)
+        if: steps.version.outputs.mode == 'minor'
+        run: hammerkit --file .hammerkit.release.yaml remote run release:minor --ref "$REF" --commit "$SHA"
+      - name: release a patch or a prerelease
+        if: steps.version.outputs.mode == 'patch'
+        run: hammerkit --file .hammerkit.release.yaml remote run release:patch --ref "$REF" --commit "$SHA"

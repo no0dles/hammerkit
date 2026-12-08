@@ -259,6 +259,111 @@ describe('HostExecutor', () => {
     expect(existsSync(runs) ? readdirSync(runs) : []).toEqual([])
   })
 
+  it('refuses a run that would read an entry it was not admitted for, before anything starts', async () => {
+    const hash = await publish({
+      '.hammerkit.yaml': [
+        'tasks:',
+        '  build:',
+        '    secrets:',
+        '      - { from: "echo:x", account: ci, env: TOKEN }',
+        '    cmds: [echo started]',
+        '',
+      ].join('\n'),
+    })
+    const { events, error } = await execute(run(hash, { accounts: ['ci'], entries: { ci: ['echo:other'] } }))
+    expect(error?.message).toBe('the run would read echo:x as ci, which it was not admitted for')
+    expect(events).toEqual([])
+    expect(existsSync(runs) ? readdirSync(runs) : []).toEqual([])
+  })
+
+  it('reads the entries of a secret the run was admitted for', async () => {
+    const hash = await publish({
+      '.hammerkit.yaml': [
+        'tasks:',
+        '  build:',
+        '    secrets:',
+        '      - { from: "echo:the-token-value", account: ci, env: TOKEN }',
+        '    cmds: [echo "token=$TOKEN"]',
+        '',
+      ].join('\n'),
+    })
+    const { events, error } = await execute(run(hash, { accounts: ['ci'], entries: { ci: ['echo:the-token-value'] } }))
+    expect(error).toBeUndefined()
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task', task: 'build', state: 'succeeded' }))
+  })
+
+  it('checks a run submitted without stored entries against the list of its account, before anything starts', async () => {
+    const listed = new HostExecutor({
+      ...options,
+      planning: {
+        ...options.planning,
+        policy: { ...options.planning.policy, accountEntries: { ci: ['echo:allowed-*'] } },
+      },
+    })
+    const execution = (hash: string) => {
+      const events: RunEventData[] = []
+      return listed
+        .execute(run(hash, { accounts: ['ci'] }), { emit: (e) => events.push(e), signal: new AbortController().signal })
+        .then(
+          () => ({ events, error: undefined }),
+          (error: Error) => ({ events, error })
+        )
+    }
+    const outside = await publish({
+      '.hammerkit.yaml': [
+        'tasks:',
+        '  build:',
+        '    secrets:',
+        '      - { from: "echo:x", account: ci, env: TOKEN }',
+        '    cmds: [echo started]',
+        '',
+      ].join('\n'),
+    })
+    const refused = await execution(outside)
+    expect(refused.error?.message).toContain('the account ci does not allow echo:x')
+    expect(refused.events).toEqual([])
+    const inside = await publish({
+      '.hammerkit.yaml': [
+        'tasks:',
+        '  build:',
+        '    secrets:',
+        '      - { from: "echo:allowed-token", account: ci, env: TOKEN }',
+        '    cmds: [echo started]',
+        '',
+      ].join('\n'),
+    })
+    expect((await execution(inside)).error).toBeUndefined()
+  })
+
+  it('checks a run stored without its entries against its owner, as they are now, before anything starts', async () => {
+    const owned = new HostExecutor({
+      ...options,
+      ownerRefusal: (_run, entries) =>
+        entries.ci?.includes('echo:x')
+          ? 'its owner alice may no longer run it: they may not read echo:x as ci'
+          : undefined,
+    })
+    const hash = await publish({
+      '.hammerkit.yaml': [
+        'tasks:',
+        '  build:',
+        '    secrets:',
+        '      - { from: "echo:x", account: ci, env: TOKEN }',
+        '    cmds: [echo started]',
+        '',
+      ].join('\n'),
+    })
+    const events: RunEventData[] = []
+    const error = await owned
+      .execute(run(hash, { accounts: ['ci'] }), { emit: (e) => events.push(e), signal: new AbortController().signal })
+      .then(
+        () => undefined,
+        (e: Error) => e
+      )
+    expect(error?.message).toBe('its owner alice may no longer run it: they may not read echo:x as ci')
+    expect(events).toEqual([])
+  })
+
   it('appends the arguments of the run to the last command of its task', async () => {
     const hash = await publish({ '.hammerkit.yaml': 'tasks:\n  build:\n    cmds: [echo first, cat]\n' })
     const { events, error } = await execute(run(hash, { options: { args: ['input.txt'] } }))
@@ -347,6 +452,27 @@ describe('HostExecutor', () => {
         (e: Error) => e
       )
     expect(refused?.message).toContain('build: asks for network open, more than this server allows')
+  })
+
+  it('hands the cache credential to the process of a run only when the server trusts it to push', async () => {
+    const hash = await publish({ '.hammerkit.yaml': 'tasks:\n  build:\n    cmds: [echo]\n' })
+    const credential = { repository: 'ghcr.io/corp/cache', username: 'ci', password: 'secret-token' }
+    const read = async (key: string, cachePush: () => typeof credential | null, runOptions: Run['options'] = {}) => {
+      const telling = new HostExecutor({ ...options, worker: tellingWorker(key), cachePush })
+      const events: RunEventData[] = []
+      await telling.execute(run(hash, { options: runOptions }), {
+        emit: (e) => events.push(e),
+        signal: new AbortController().signal,
+      })
+      return events
+    }
+    const said = (text: unknown) => ({ type: 'log', task: 't', stream: 'stdout', text: JSON.stringify(text) })
+
+    // a run that is not trusted to push is handed no credential, and its options are the caller's
+    expect(await read('cachePush ?? null', () => null)).toContainEqual(said(null))
+    expect(await read('options', () => null, { cacheReadOnly: true })).toContainEqual(said({ cacheReadOnly: true }))
+    // a trusted run is handed the server's credential for the registry it pushes to
+    expect(await read('cachePush ?? null', () => credential)).toContainEqual(said(credential))
   })
 
   it("hands the run's volume scope to the process of the run", async () => {
@@ -463,6 +589,60 @@ describe('HostExecutor', () => {
       durations: { build: 1200 },
     })
     expect(events).toContainEqual({ type: 'log', task: 't', stream: 'stdout', text: '{"build":1200}' })
+  })
+
+  it('hands a run that resumes how far its log holds the output of its commands to the process of the run', async () => {
+    const hash = await publish({ '.hammerkit.yaml': 'tasks:\n  build:\n    cmds: [echo]\n' })
+    const telling = new HostExecutor({ ...options, worker: tellingWorker('resumed') })
+    const events: RunEventData[] = []
+    await telling.execute(run(hash), {
+      emit: (e) => events.push(e),
+      signal: new AbortController().signal,
+      resumed: {
+        logs: {},
+        outputs: { ['a'.repeat(24)]: { task: 'shell', step: 0, execution: 1, stdout: 4, stderr: 0 } },
+      },
+    })
+    expect(events).toContainEqual({
+      type: 'log',
+      task: 't',
+      stream: 'stdout',
+      text: `{"outputs":{"${'a'.repeat(24)}":{"task":"shell","step":0,"execution":1,"stdout":4,"stderr":0}}}`,
+    })
+  })
+
+  it('hands on what the process of the run says in the order it says it: an offset never ahead of its lines', async () => {
+    const hash = await publish({ '.hammerkit.yaml': 'tasks:\n  build:\n    cmds: [echo]\n' })
+    // what a command in a runner makes the process say: its lines, then how far they got
+    const saying = [
+      process.execPath,
+      '-e',
+      [
+        'process.stdin.once("data", () => {',
+        '  let out = ""',
+        '  for (let i = 1; i <= 500; i++) {',
+        '    out += JSON.stringify({ kind: "event", event: { type: "log", task: "shell", stream: "stdout", text: "line " + i } }) + "\\n"',
+        '    out += JSON.stringify({ kind: "event", event: { type: "output", command: "a".repeat(24), task: "shell", step: 0, execution: 0, stdout: i, stderr: 0 } }) + "\\n"',
+        '    if (i % 50 === 0) { process.stdout.write(out); out = "" }',
+        '  }',
+        '  process.stdout.write(JSON.stringify({ kind: "result", ok: true }) + "\\n", () => process.exit(0))',
+        '})',
+      ].join('\n'),
+    ]
+    const events: RunEventData[] = []
+    await new HostExecutor({ ...options, worker: saying }).execute(run(hash), {
+      emit: (e) => events.push(e),
+      signal: new AbortController().signal,
+    })
+    let lines = 0
+    for (const event of events) {
+      if (event.type === 'log' && event.task === 'shell') {
+        lines++
+      } else if (event.type === 'output') {
+        expect(event.stdout).toBe(lines)
+      }
+    }
+    expect(lines).toBe(500)
   })
 
   it('fails the run when a task fails, with the task and its output', async () => {
@@ -588,6 +768,31 @@ describe('HostExecutor', () => {
     expect(second.events).toContainEqual(expect.objectContaining({ type: 'task', task: 'build', state: 'cached' }))
   })
 
+  it('writes a run that pushes to a cache of its own, and restores from none the other runs share', async () => {
+    const hash = await publish({
+      '.hammerkit.yaml':
+        'tasks:\n  build:\n    src: [input.txt]\n    generates: [out]\n    cmds:\n      - mkdir -p out\n      - cp input.txt out/copy.txt\n',
+    })
+    const credential = { repository: 'ghcr.io/corp/cache', username: 'ci', password: 'secret-token' }
+    // an untrusted run writes the cache its repository shares with the others
+    const untrusted = await execute(run(hash, { id: 'run_one' }))
+    expect(untrusted.events).toContainEqual(
+      expect.objectContaining({ type: 'task', task: 'build', state: 'succeeded' })
+    )
+
+    // a trusted run does not take a result from it: a shared entry could be anything a run wrote
+    executor = new HostExecutor({ ...options, cachePush: () => credential })
+    const trusted = await execute(run(hash, { id: 'run_two' }))
+    expect(trusted.events).toContainEqual(expect.objectContaining({ type: 'task', task: 'build', state: 'succeeded' }))
+    const spaces = readdirSync(join(root, 'cache'))
+    expect(spaces.filter((space) => space.startsWith('push-'))).toHaveLength(1)
+    expect(spaces.filter((space) => space.startsWith('ref-'))).toHaveLength(1)
+
+    // a later trusted run restores from its own namespace
+    const again = await execute(run(hash, { id: 'run_three' }))
+    expect(again.events).toContainEqual(expect.objectContaining({ type: 'task', task: 'build', state: 'cached' }))
+  })
+
   it('hands a task what the run is from, keys the cache by it and records no check of it', async () => {
     git(repository, 'branch', 'feature/x')
     const hash = await publish({
@@ -690,6 +895,151 @@ describe('HostExecutor', () => {
     abort.abort()
     expect((await result)?.message).toBe('the run was cancelled')
     expect(Date.now() - aborted).toBeLessThan(10_000)
+  })
+
+  describe('when the server stops and the run resumes with the next', () => {
+    // reads the run, says so, and writes down a cancel it hears; it never ends on its own
+    const listening = (heard: string) => {
+      const ready = JSON.stringify({
+        kind: 'event',
+        event: { type: 'log', task: 'build', stream: 'stdout', text: 'ready' },
+      })
+      return [
+        process.execPath,
+        '-e',
+        [
+          `let text = ''`,
+          `process.stdin.on('data', (chunk) => {`,
+          `  if (!text) process.stdout.write(${JSON.stringify(ready + '\n')})`,
+          `  text += chunk`,
+          `  if (text.includes('\\ncancel')) { require('fs').writeFileSync(${JSON.stringify(
+            heard
+          )}, 'cancel'); process.exit(0) }`,
+          `})`,
+          `setInterval(() => {}, 1000)`,
+        ].join('\n'),
+      ]
+    }
+
+    async function detach(placement?: HostExecutorOptions['placement']) {
+      const hash = await publish({ '.hammerkit.yaml': 'tasks:\n  build:\n    cmds: [echo ok]\n' })
+      const heard = join(root, 'heard')
+      const detaching = new HostExecutor({ ...options, worker: listening(heard), ...(placement ? { placement } : {}) })
+      const abort = new AbortController()
+      const events: RunEventData[] = []
+      const result = detaching
+        .execute(run(hash), { emit: (e) => events.push(e), signal: abort.signal, detached: () => true })
+        .then(
+          () => undefined,
+          (e: Error) => e
+        )
+      const ready = () => events.some((e) => e.type === 'log' && e.text === 'ready')
+      for (let i = 0; i < 1500 && !ready(); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      expect(ready()).toBe(true)
+      const aborted = Date.now()
+      abort.abort()
+      const error = await result
+      return { error, took: Date.now() - aborted, cancelled: existsSync(heard) }
+    }
+
+    it('leaves what the run started on the cluster: its process is stopped without a cancel, nothing is released', async () => {
+      const released: string[] = []
+      const placement: HostExecutorOptions['placement'] = {
+        prepare: async () => ({
+          kubernetes: { type: 'kubernetes', namespace: 'hk-alice', httpRoutes: [] } as any,
+          env: {},
+        }),
+        release: async (r) => {
+          released.push(r.id)
+        },
+      }
+      const { error, took, cancelled } = await detach(placement)
+      expect(error?.message).toBe('the run was cancelled')
+      // the grace of a cancel is a minute here
+      expect(took).toBeLessThan(10_000)
+      expect(cancelled).toBe(false)
+      expect(released).toEqual([])
+      expect(existsSync(runs) ? readdirSync(runs) : []).toEqual([])
+    })
+
+    it('stops the tasks on this machine as a cancel does, they run again', async () => {
+      const { took, cancelled } = await detach()
+      expect(cancelled).toBe(true)
+      expect(took).toBeLessThan(10_000)
+    })
+  })
+
+  describe('artifacts', () => {
+    const exporting = (extra: string[] = []) =>
+      [
+        'tasks:',
+        '  build:',
+        '    generates: [{ path: out, export: always }]',
+        ...extra,
+        '    cmds:',
+        '      - mkdir -p out',
+        '      - cat input.txt > out/copy.txt',
+        '      - exit 1',
+        '',
+      ].join('\n')
+
+    async function executeKeeping(r: Run, using: HostExecutor = executor) {
+      const directory = join(root, 'artifacts', r.id)
+      const events: RunEventData[] = []
+      const error = await using
+        .execute(r, {
+          emit: (e) => events.push(e),
+          signal: new AbortController().signal,
+          artifacts: { directory, maxBytes: 1024 * 1024 },
+        })
+        .then(
+          () => undefined,
+          (e: Error) => e
+        )
+      const file = join(directory, 'artifacts.json')
+      return { events, error, manifest: existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined }
+    }
+
+    // what a failed run exports is kept (run-worker.spec) on a server that keeps outputs: not
+    // on a host whose local tasks run as the user of the server, as this one's do
+    it('keeps none of a run whose local tasks run as the user of this host, and says why', async () => {
+      const hash = await publish({ '.hammerkit.yaml': exporting() })
+      const current = run(hash)
+      const local = new HostExecutor({ ...options, localTasksOnHost: true })
+      const { error, events, manifest } = await executeKeeping(current, local)
+      expect(error?.message).toBe('build failed')
+      const reason =
+        'this server runs local tasks as its own user, which could write the outputs it keeps: it keeps none'
+      expect(manifest).toEqual({ refused: reason, outputs: [], left: [] })
+      expect(events).toContainEqual({
+        type: 'log',
+        task: 'hammerkit',
+        stream: 'stdout',
+        text: `keeps no outputs: ${reason}`,
+      })
+      expect(existsSync(join(root, 'artifacts', current.id, '0.tgz'))).toBe(false)
+      expect(existsSync(runs) ? readdirSync(runs) : []).toEqual([])
+    })
+
+    it('keeps none of a run that reads a secret, and says why in its log', async () => {
+      const hash = await publish({
+        '.hammerkit.yaml': exporting([
+          '    secrets:',
+          '      - { from: "echo:the-token-value", account: ci, env: TOKEN }',
+        ]),
+      })
+      const { events, manifest } = await executeKeeping(run(hash, { accounts: ['ci'] }))
+      const reason = 'build reads the secret TOKEN: what it writes can reach the outputs of the run, which keeps none'
+      expect(manifest).toEqual({ refused: reason, outputs: [], left: [] })
+      expect(events).toContainEqual({
+        type: 'log',
+        task: 'hammerkit',
+        stream: 'stdout',
+        text: `keeps no outputs: ${reason}`,
+      })
+    })
   })
 
   it('removes the working directory of the run, failed or not', async () => {
@@ -954,6 +1304,41 @@ describe('HostExecutor', () => {
       const { error, text } = await executeWith(onSandbox(), sandboxRun(hash, { source, approvals }))
       expect(error?.message).toMatch(/changed since the run was approved/)
       expect(text).not.toContain('changed-after-the-approval')
+    })
+
+    it('copies the files of a service run on a cluster, and mounts no claim of the sandbox', async () => {
+      const hash = await publish({ '.hammerkit.yaml': 'services:\n  web:\n    image: node:22\n    cmd: sleep 60\n' })
+      writeFileSync(join(files, 'input.txt'), 'edited-in-the-sandbox')
+      const tree = (await sandboxes.state(sandboxId)).tree
+      // what the placement gets: the claim, and the copy of the files it takes up, read before the run ends
+      const prepared: { claim: unknown; input: string }[] = []
+      const placement: HostExecutorOptions['placement'] = {
+        prepare: async (_run, _context, where) => {
+          const { root, claim } = where as { root: string; claim?: unknown }
+          prepared.push({ claim, input: readFileSync(join(root, 'input.txt'), 'utf8') })
+          throw new Error('the cluster is not here')
+        },
+        release: async () => undefined,
+      }
+      const executor = new HostExecutor({
+        ...options,
+        placement,
+        sandboxes: {
+          registry: sandboxes,
+          policy: { ...options.planning.policy, runtimes: ['docker', 'local'] },
+          network: 'open',
+        },
+      })
+      const serviceRun = sandboxRun(hash, {
+        source: { type: 'sandbox', id: sandboxId, repo: REPO, commit, tree },
+        tasks: [],
+        up: { services: ['web'], ttl: 60_000, name: 'preview', endpoints: [] },
+      })
+      const { error } = await executeWith(executor, serviceRun)
+      expect(error?.message).toBe('the cluster is not here')
+      expect(prepared).toHaveLength(1)
+      expect(prepared[0].claim).toBeUndefined()
+      expect(prepared[0].input).toBe('edited-in-the-sandbox')
     })
 
     it('runs an approved run on a copy of the approved files, without the ignored files of the sandbox', async () => {

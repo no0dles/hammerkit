@@ -1,4 +1,5 @@
 import { BuildFileEnvironmentSchemaHttpRoute } from '../schema/build-file-environment-schema-http-route'
+import type { PodLogCursor } from '../kubernetes/follow-pod-logs'
 
 export type WorkEnvironment = WorkKubernetesEnvironment | WorkDockerEnvironment
 
@@ -55,10 +56,18 @@ export interface WorkKubernetesServer {
   // task that adds capabilities runs in; such a task is refused without it, and with
   // `unavailable`: why the run's namespace can't admit it
   capabilities?: { runtimeClass: string; unavailable?: string }
+  // the PriorityClass the pods of the run take (`backend.priorityClasses`): every pod of a task,
+  // service, or copy of a claim the run makes; none when left out
+  priorityClass?: string
   // what a pod with an open network waits to no longer reach before it starts: an address
   // the policy of the namespace denies it (getOpenNetworkGate), so the policy holds from
   // the pod's first connection on, also on network plugins that enforce it late
   openGate?: { host: string; port: number }
+  // set when the run resumes after a restart of the server: a task takes over the Job it
+  // left for this run and state instead of starting it again, and a service its Deployment
+  // that did not change; their logs are read on from where the run's log got to, by item
+  // and per instance of its container
+  resumed?: { logs: { [item: string]: PodLogCursor[] } }
 }
 
 // The claim of a sandbox in place of the run's directory `root`: a source or mount below

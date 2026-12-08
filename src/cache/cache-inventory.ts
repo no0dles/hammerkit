@@ -88,6 +88,9 @@ export async function pruneCache(
   return plan
 }
 
+// `cache prune` is a command of the CLI, which a server never runs: a server's worker runs `exec`
+// and `up`, and autoPrune below only touches machine-local caches. So a registry's
+// CacheWriteRefusedError (push-credentials.ts) can't reach a server run from here.
 // After a successful run: prune every machine-local cache the run used that
 // declares a retention policy. Remote caches are never pruned implicitly.
 export async function autoPrune(

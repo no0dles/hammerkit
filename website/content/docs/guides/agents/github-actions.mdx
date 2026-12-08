@@ -260,7 +260,7 @@ jobs:
       # the branch and commit the server checks out: a pull request's head, or the pushed commit
       REF: ${{ github.head_ref || github.ref_name }}
       SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-    # a deploy that waits for its approval holds the job, an hour at most
+    # a deploy that waits for its approval holds the job, 75 minutes at most
     timeout-minutes: 75
     concurrency:
       group: ci-${{ github.ref }}
@@ -269,9 +269,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { ref: '${{ env.SHA }}' }
-      - uses: actions/setup-node@v4
-        with: { node-version: 24 }
-      - run: npm install -g hammerkit@2.0.0
+      - uses: no0dles/hammerkit-github-action@v2
+        with: { version: 2.0.0 }
       - run: |
           hammerkit remote add hammerkit https://hammerkit.example.com --issuer https://token.actions.githubusercontent.com
           hammerkit remote use hammerkit
@@ -330,8 +329,8 @@ hammerkit remote approve run_Qx3k9ZpL2mW7vN4a hammerkit
 
 `remote show` lists every command the run executes, its image and the secrets it reads, so the
 approver does not need to read the build file. The job then prints the deploy's output and
-ends. A run nobody approves within an hour (`approvals.timeout`) is rejected, and the job
-fails. See [Approving runs](/docs/cli/remote#approving-runs).
+ends. A run nobody approves within `approvals.timeout`, when the server sets one, is rejected,
+and the job fails. Without one, the job ends at its `timeout-minutes`. See [Approving runs](/docs/cli/remote#approving-runs).
 
 ## When the build file changes
 

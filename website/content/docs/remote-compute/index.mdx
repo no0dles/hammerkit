@@ -163,8 +163,9 @@ sources:                            # the repositories a run may get its code fr
     secret: { from: 'gsm:gitlab-group-token', account: scm-read, username: oauth2 }
 runtimes: [docker]   # what tasks may run on, docker by default
 approvals:
-  timeout: 1h        # default
+  # timeout: 1h      # default: unset, approvals wait until somebody decides
   maxWaiting: 100    # default
+  maxWaitingPerProposer: 10   # default
   cooldown: 10m      # default, a rejected version can not be proposed again before
 storage:
   directory: /var/lib/hammerkit   # default ~/.hammerkit/server

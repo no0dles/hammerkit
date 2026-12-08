@@ -1,0 +1,45 @@
+tasks:
+  install_plain:
+    image: alpine
+    src: [package.json]
+    generates:
+      - { path: node_modules, export: true }
+      - { path: dashboard/node_modules, export: true }
+    cmds:
+      - mkdir -p node_modules/.bin dashboard/node_modules/.bin
+      - echo tool > node_modules/tool.txt
+      - ln -s ../tool.txt node_modules/.bin/tool
+      - echo dash > dashboard/node_modules/dash.txt
+      - ln -s ../dash.txt dashboard/node_modules/.bin/dash
+
+  install_mounts:
+    image: alpine
+    mounts: ['.']
+    src: [package.json]
+    generates:
+      - { path: node_modules, export: true }
+      - { path: dashboard/node_modules, export: true }
+    cmds:
+      - mkdir -p node_modules/.bin dashboard/node_modules/.bin
+      - echo tool > node_modules/tool.txt
+      - ln -s ../tool.txt node_modules/.bin/tool
+      - echo dash > dashboard/node_modules/dash.txt
+      - ln -s ../dash.txt dashboard/node_modules/.bin/dash
+
+  use_plain:
+    deps: [install_plain]
+    src: [package.json]
+    cmds:
+      - test -f node_modules/tool.txt
+      - test -e node_modules/.bin/tool
+      - test -f dashboard/node_modules/dash.txt
+      - test -e dashboard/node_modules/.bin/dash
+
+  use_mounts:
+    deps: [install_mounts]
+    src: [package.json]
+    cmds:
+      - test -f node_modules/tool.txt
+      - test -e node_modules/.bin/tool
+      - test -f dashboard/node_modules/dash.txt
+      - test -e dashboard/node_modules/.bin/dash

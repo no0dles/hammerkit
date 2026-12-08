@@ -121,8 +121,10 @@ function RunView({ run, full = false }: { run: FullRun | ListedRun; full?: boole
         <>
           approved by <Code>{approval.approvedBy.sub}</Code>
         </>
-      ) : (
+      ) : approval.expiresAt ? (
         <>waits until {at(approval.expiresAt)}</>
+      ) : (
+        <>waits until somebody decides</>
       ),
     ])
   }
@@ -235,8 +237,14 @@ function ApproveHere({ run, now }: { run: FullRun | ListedRun; now: number }) {
         {open.length > 0 ? (
           <>
             {' '}
-            of <T>{open.map((approval) => approval.account).join(', ')}</T>, until{' '}
-            <Time iso={open[0]?.expiresAt} now={now} />
+            of <T>{open.map((approval) => approval.account).join(', ')}</T>
+            {open[0]?.expiresAt ? (
+              <>
+                , until <Time iso={open[0].expiresAt} now={now} />
+              </>
+            ) : (
+              ', with no time limit'
+            )}
           </>
         ) : null}
         .
@@ -491,7 +499,7 @@ function Tasks({ run, full, now }: { run: FullRun | ListedRun; full: boolean; no
     <>
       {plan ? (
         <Section title="Graph" note={graphNote}>
-          <GraphLegend run />
+          <GraphLegend run plan={plan} names={names} />
           <TaskGraph
             plan={plan}
             names={names.filter((name) => plan[name])}

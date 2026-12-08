@@ -50,7 +50,8 @@ install packages run first.
 | `ttl` | How long the run lasts once its services are ready, such as `8h` or `3d`, asleep or not; then they are removed. `runs.up.ttl` when left out (`8h`), at most `runs.up.maxTtl` (`72h`). |
 | `sleepTtl` | How long the services stay up without a request to one of its endpoints, such as `30m`; then they [sleep](#sleeping) until the next request wakes them. `runs.up.sleepTtl` when left out; without either, they never sleep. A run from a ref only. |
 | `name` | Lower case letters, digits and `-`, at most 40, which the addresses carry. The branch of the source when left out (`feature/login` is `feature-login`). |
-| `source` | A ref, or a [sandbox](/docs/remote-compute/sandboxes) on a host backend. |
+| `restart` | Services of the run that start again with the files of their sandbox after an edit of it, such as `["api"]`. Each one is one the run starts; a run from a sandbox only. The others keep the files they started with. |
+| `source` | A ref, or a [sandbox](/docs/remote-compute/sandboxes). |
 
 The run goes through the states of every run, with two more: `up` once every service it
 names is ready (its healthcheck passed), and `asleep` while its services sleep. From then on its time counts, and it no longer
@@ -203,16 +204,26 @@ a woken run starts from nothing.
 A run from a sandbox doesn't sleep; push the sandbox and start the branch to get one that
 does.
 
-The services live with the server: when it stops, they stop. A run that may sleep is asleep
-then, with its volumes, and the next request after the server is back wakes it, unless its
-`ttl` ended while the server was down: then it ends as the server starts, gives its place back,
-and its volumes go. The others fail with
-`the server stopped while the services were up, start them again`. A server that
-starts again finds the volumes of its sleeping runs; those of a run that ended or that it has
-no record of any more go. On a host, the docker volumes of a service run carry a key of the
-server (by its runs' directory), so a second server on the same docker leaves them alone.
-Earlier prereleases named them otherwise: a server of this version doesn't sweep those, remove
-them with `docker volume rm` once their runs ended.
+### Over a restart
+
+A restart of the server doesn't end a service run. A run that was starting or up when the server
+stopped resumes under the same id and addresses when it starts again, with the time it had left:
+its `ttl` still counts from when it was first up. On Kubernetes its Deployments keep running in
+its namespace while the server is down. When the run resumes it takes over the ones it started
+that did not change, as a [move](#moving-to-another-commit) does: their pods aren't restarted, their
+logs are read on from where the run's log got to, and the endpoints answer again as soon as the
+run's tasks are checked. One that changed is rolled as on a move. On a host
+its containers stop with the server and start again, on the volumes they had. Until it is up
+again its endpoints answer that it is starting. A run that was asleep sleeps on, and the next
+request after the server is back wakes it. A run whose `ttl` ended while the server was down
+ends as the server starts, gives its place back, and its volumes go. One that is stopped before it
+is up again is removed with everything it left.
+
+A server that starts again finds the volumes of its sleeping and resuming runs; those of a run
+that ended or that it has no record of any more go. On a host, the docker volumes of a service
+run carry a key of the server (by its runs' directory), so a second server on the same docker
+leaves them alone. Earlier prereleases named them otherwise: a server of this version doesn't
+sweep those, remove them with `docker volume rm` once their runs ended.
 
 ## Moving to another commit
 
@@ -499,16 +510,35 @@ for one. Before the namespace goes, the server writes into the log of a failed r
 cluster said: the pods that were not as they should be, and the warning events of the
 namespace.
 
-On a cluster a service run starts from a branch, not from a sandbox, whose claim is in the
-caller's namespace: push the sandbox to a branch and start that.
+On a cluster a service run from a sandbox starts from a copy of its files, as they are when it
+starts. No claim of the sandbox is mounted into its pods, and nothing of the run moves when the
+files change. After an edit of the sandbox, or a run that wrote to it, the server syncs the
+files that changed into the services a few seconds later. A burst of edits makes one sync.
+
+- A service that watches its files (`continuous: true`) gets the changed files in the folder its
+  pod mounts, so its dev server sees them and rebuilds. It does not restart.
+- A service that does not watch its files keeps the files it started with, and is not touched.
+  Name it in `restart` in `services_up`, and it starts again with the new files after an edit.
+  A service that watches its files and is named in `restart` also starts again.
+- A new `services_up` with the same `name` replaces the run, which starts with the files the
+  sandbox has then.
+
+Deleted files are removed from the services, except a file that a pod mounts: that one stays
+until the service starts again. A file that is changed back to the commit is synced too. Ignored
+files, such as `node_modules` and build outputs, are not synced. A batch holds at most 10,000 files
+and 128 MiB: a larger change syncs only the changed files, and a file that went back to the commit
+may stay stale. A service run from a sandbox never sleeps.
+
+A service that does not watch its files has a short downtime on a restart: the server writes the
+new files first, then starts its pods again. `restart` needs a server on Kubernetes. On a host the
+services run on the sandbox's own files, so the server refuses `restart` there.
 
 ## Not covered yet
 
 - The app's own sign-in at a provider that wants its redirect URIs registered, see
   [What the app gets](#what-the-app-gets).
-- A service run from a sandbox on Kubernetes.
-- Services that keep running over a restart of the server: a run that may sleep wakes after
-  it, the others fail.
+- Services that answer during a restart of the server: on Kubernetes their pods keep running,
+  but the endpoints are reached through the server, and answer again once the run resumed.
 - A run that follows its branch on its own: a move happens on `remote up`, a wake starts the
   commit the run is at.
 - Updating the files of a running service in place on a host: every service starts again

@@ -14,7 +14,15 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
       npm_tag: ${{ steps.version.outputs.npm_tag }}
+      next: ${{ steps.next.outputs.next }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          # the tags of the history: a patch needs the minor tag of its line
+          fetch-depth: 0
+          fetch-tags: true
       - name: Resolve version from tag
         id: version
         run: |
@@ -23,15 +31,78 @@ jobs:
             exit 1
           fi
           VERSION=${GITHUB_REF#refs/tags/v}
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          # strict semver: no leading zeros, and no empty prerelease part, so the preid is never empty
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::the tag $GITHUB_REF is not a semver version: X.Y.Z or X.Y.Z-prerelease, without leading zeros"
+            exit 1
+          fi
+          # semver also forbids leading zeros in a numeric prerelease part (next.01)
+          if [[ "$VERSION" == *-* ]]; then
+            IFS=. read -ra PRE_PARTS <<< "${VERSION#*-}"
+            for PART in "${PRE_PARTS[@]}"; do
+              if [[ "$PART" =~ ^0[0-9]+$ ]]; then
+                echo "::error::$GITHUB_REF has a numeric prerelease part with a leading zero: $PART"
+                exit 1
+              fi
+            done
+          fi
+          # the package at the tag's commit is what the publish jobs build and publish
+          PACKAGE_VERSION=$(node -p "require('./package.json').version")
+          if [ "$PACKAGE_VERSION" != "$VERSION" ]; then
+            echo "::error::$GITHUB_REF publishes $VERSION, but package.json at its commit says $PACKAGE_VERSION"
+            exit 1
+          fi
           if [[ "$VERSION" == *-* ]]; then
             PREID=${VERSION#*-}   # e.g. alpha.0
             PREID=${PREID%%.*}    # e.g. alpha
+            # the npm tag of a prerelease is its preid: latest would make it the latest release
+            if [ "$PREID" = latest ]; then
+              echo "::error::$GITHUB_REF has the preid latest: npm would publish it as the latest release. Use another preid"
+              exit 1
+            fi
+          elif [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.0$ ]]; then
+            # X.Y.0, a minor or a major: the tag ruleset guards its creation, see release:minor
+            :
+          elif [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.[1-9][0-9]*$ ]]; then
+            # a patch (Z > 0) publishes only once the minor tag of its line, vX.Y.0, is in its history.
+            # A minor or a major is released with an approval (release:minor), a patch is not
+            LINE="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.0"
+            if ! git rev-parse -q --verify "refs/tags/$LINE" >/dev/null; then
+              echo "::error::$GITHUB_REF is a patch of a line whose minor tag $LINE does not exist: release $LINE first (release:minor)"
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "refs/tags/$LINE" HEAD; then
+              echo "::error::$GITHUB_REF is not made on top of $LINE: a patch has to come after its minor release"
+              exit 1
+            fi
+          else
+            echo "::error::$GITHUB_REF is a stable version that is neither X.Y.0 nor a patch of one"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *-* ]]; then
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
             echo "npm_tag=$PREID" >> "$GITHUB_OUTPUT"
           else
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
             echo "npm_tag=latest" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Decide whether the release moves next
+        # next follows the newest release, prerelease or stable. A release older
+        # than the current next (a patch of master while a prerelease branch is
+        # ahead, or a re-run of an old tag) leaves it where it is, so nothing that
+        # follows next is moved back. npm's next is the reference for both npm and
+        # Docker Hub.
+        id: next
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          current=$(npm view hammerkit dist-tags.next 2>/dev/null || true)
+          if [ -z "$current" ] || npx -y semver@7.7.2 --include-prerelease -r ">=$current" "$VERSION" > /dev/null; then
+            echo "next=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$VERSION is older than next ($current): next stays"
+            echo "next=false" >> "$GITHUB_OUTPUT"
           fi
 
   docker:
@@ -40,6 +111,7 @@ jobs:
     with:
       version: ${{ needs.version.outputs.version }}
       latest: ${{ needs.version.outputs.prerelease == 'false' }}
+      next: ${{ needs.version.outputs.next == 'true' }}
     secrets: inherit
 
   binaries:
@@ -113,14 +185,31 @@ jobs:
           node-version: '24'
           registry-url: https://registry.npmjs.org/
       - name: Upgrade npm for trusted publishing
-        # trusted publishing (OIDC) needs npm >= 11.5.1; pin to latest to be sure
+        # trusted publishing (OIDC) needs npm >= 11.5.1, and npm dist-tag over
+        # OIDC needs >= 11.21.0 or >= 12.2.0; pin to latest to be sure
         run: npm install -g npm@latest
       - name: Install npm packages
         run: npm ci
       - name: Publish package
         # auth comes from the OIDC trusted publisher configured on npmjs.com;
-        # no NPM_TOKEN needed, and provenance is attached automatically
-        run: npm publish --tag "${{ needs.version.outputs.npm_tag }}"
+        # no NPM_TOKEN needed, and provenance is attached automatically. A version
+        # already on the registry is skipped, so the job can be re-run after the
+        # next step failed.
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          NPM_TAG: ${{ needs.version.outputs.npm_tag }}
+        run: |
+          if [ "$(npm view "hammerkit@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+            echo "::notice::hammerkit@$VERSION is already on npm"
+          else
+            npm publish --tag "$NPM_TAG"
+          fi
+      - name: Move next
+        # A stable release is published as latest and a prerelease under its
+        # preid; next follows both. Over OIDC this needs "Allow npm dist-tag" on
+        # the trusted publisher on npmjs.com (off by default).
+        if: needs.version.outputs.next == 'true' && needs.version.outputs.npm_tag != 'next'
+        run: npm dist-tag add "hammerkit@${{ needs.version.outputs.version }}" next
 
   homebrew:
     # Regenerates Formula/hammerkit.rb in the tap from the checksums of the

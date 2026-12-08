@@ -1,11 +1,25 @@
+import { createHash } from 'crypto'
 import { posix, relative, sep, isAbsolute } from 'path'
 import type { FileStat, ReadResult, SearchQuery, SearchResult, TreeQuery, TreeResult } from '../server/sandbox-files'
+import type { FilePatch } from '../server/sandbox-patch'
+import { parsePatch } from '../server/sandbox-patch'
 import type { Run, TaskResult } from '../server/runs'
 import type { LogLine, LogPage } from '../server/run-logs'
-import { isToken } from '../remote/token-source'
+import { getTokenSource, isToken } from '../remote/token-source'
+import type { RegisteredServer } from '../remote/host-config'
+import type { Environment } from '../executer/environment'
+import { Attempt, RECONNECT_TIMING, ReconnectTiming, Reconnecting, Repeat, showUrl } from './reconnect'
+import type { ArtifactsAnswer } from '../server/run-artifacts'
+import { createWriteStream } from 'fs'
+import { Readable } from 'stream'
+import { pipeline } from 'stream/promises'
 
 // a write carries up to 32 MiB
 const TIMEOUT_MS = 60_000
+// an output of a run carries up to runs.artifacts.maxBytes, 256 MiB by default: 30 minutes is
+// what that takes at about 150 KiB/s, the slowest link the default still downloads over. A
+// server with a larger maxBytes needs a longer timeout, as the download is not split up.
+const DOWNLOAD_TIMEOUT_MS = 30 * 60_000
 // a run is asked for this long at a time, the log is read in between
 const POLL_WAIT = '1s'
 // a cancelled run waits this long for the server to take the cancel, before it gives up
@@ -30,6 +44,28 @@ export interface ServerConnection {
   token: () => Promise<string>
   // a 401 asks for a new token once; a token command runs again then
   renew?: () => Promise<void>
+  // told once that the server is away and the client reconnects, and once that it is back
+  say?: (line: string) => void
+  // how long a call waits for a server that went away; RECONNECT_TIMING when left out
+  reconnect?: ReconnectTiming
+  // stops every call, also one that waits for the server to come back, such as on ctrl-c
+  signal?: AbortSignal
+}
+
+// A connection to a registered server, which says when it reconnects, on stderr unless told
+// where else, and stops when the command is stopped.
+export function getServerConnection(
+  environment: Environment,
+  name: string,
+  server: Pick<RegisteredServer, 'url' | 'issuer' | 'tokenCommand'>,
+  say: (line: string) => void = (line) => environment.stderr.write(`${line}\n`)
+): ServerConnection {
+  return {
+    url: server.url,
+    ...getTokenSource(environment, name, server),
+    say,
+    signal: environment.abortCtrl.signal,
+  }
 }
 
 export interface SandboxView {
@@ -42,12 +78,14 @@ export interface SandboxView {
   run: string | null
 }
 
+// `ifHash`: the sha256 of the file as the agent last read it, the server refuses the edit when it changed
 export type SandboxEdit =
-  | { op: 'replace'; path: string; old_string: string; new_string: string; replace_all?: boolean }
-  | { op: 'write'; path: string; content: string; encoding?: 'utf8' | 'base64' }
-  | { op: 'delete'; path: string }
-  | { op: 'move'; path: string; to: string }
-  | { op: 'patch'; patch: string }
+  | { op: 'replace'; path: string; old_string: string; new_string: string; replace_all?: boolean; ifHash?: string }
+  | { op: 'write'; path: string; content: string; encoding?: 'utf8' | 'base64'; ifHash?: string }
+  | { op: 'delete'; path: string; ifHash?: string }
+  | { op: 'move'; path: string; to: string; ifHash?: string }
+  // `ifHash` of a patch: the sha256 of each file it reads, by path, as `ifHash` of the other ops
+  | { op: 'patch'; patch: string; ifHash?: { [path: string]: string } }
 
 export interface EditedFile {
   path: string
@@ -151,6 +189,8 @@ export interface ServiceRunRequest {
   name?: string
   // start from this branch of the sandbox's repository instead of the sandbox
   branch?: string
+  // services that start again with the files of the sandbox after an edit of it
+  restart?: string[]
 }
 
 export interface TaskRun {
@@ -180,6 +220,11 @@ export class SandboxClient {
     readonly build: { hash: string; shell: string }
   ) {}
 
+  // What the agent last read of each file, or wrote, by its sha256. A write sends it as If-Match,
+  // so a write over a file that changed since is refused. A file this client never read is written
+  // as it is, and so is a new file: there is no hash to check.
+  private readonly seen = new Map<string, string>()
+
   get id(): string {
     return this.sandbox.id
   }
@@ -201,9 +246,16 @@ export class SandboxClient {
     return (await json<{ sandboxes: SandboxView[] }>(await call(connection, 'GET', '/v1/sandboxes'))).sandboxes
   }
 
-  // checks out the ref again, what changed in the sandbox is gone
+  // checks out the ref again, and the server refuses that over changes of the sandbox. Not sent
+  // again after a lost answer: the server may have moved the sandbox already, and a second
+  // fetch would move it again, past what the agent did since.
   static async fetch(connection: ServerConnection, id: string, ref: string): Promise<SandboxView> {
-    return json(await call(connection, 'POST', `/v1/sandboxes/${encodeURIComponent(id)}/fetch`, { body: { ref } }))
+    return json(
+      await call(connection, 'POST', `/v1/sandboxes/${encodeURIComponent(id)}/fetch`, {
+        body: { ref },
+        repeat: 'unsent',
+      })
+    )
   }
 
   async stat(path: string): Promise<FileStat | undefined> {
@@ -220,16 +272,34 @@ export class SandboxClient {
     if (response.headers.get('x-hammerkit-type') === 'directory') {
       throw new SandboxClientError(`${path} is a directory`, 400)
     }
-    return Buffer.from(await response.arrayBuffer())
+    const content = Buffer.from(await response.arrayBuffer())
+    this.remember(checkSandboxPath(path), sha256Of(content))
+    return content
   }
 
+  // not sent again after a lost answer: a write sent again would write over what the agent did since.
+  // Refused with 412 when the file changed since the agent read it (see `seen`).
   async writeRaw(path: string, content: string | Uint8Array): Promise<EditedFile> {
-    return json(await call(this.connection, 'PUT', this.file(path), { raw: content }))
+    const key = checkSandboxPath(path)
+    const written: EditedFile = await json(
+      await call(this.connection, 'PUT', this.file(path), {
+        raw: content,
+        repeat: 'unsent',
+        ifMatch: this.seen.get(key),
+      })
+    )
+    this.remember(key, sha256Of(content))
+    return written
   }
 
   // numbered lines, like `cat -n`
   async read(path: string, offset?: number, limit?: number): Promise<ReadResult> {
-    return json(await call(this.connection, 'GET', this.file(path), { query: { offset, limit } }))
+    const read: ReadResult = await json(
+      await call(this.connection, 'GET', this.file(path), { query: { offset, limit } })
+    )
+    // the hash is of the whole file, however many lines were asked for
+    this.remember(checkSandboxPath(path), read.sha256)
+    return read
   }
 
   async tree(query: TreeQuery): Promise<TreeResult> {
@@ -237,13 +307,28 @@ export class SandboxClient {
   }
 
   async search(query: SearchQuery): Promise<SearchResult> {
-    return json(await call(this.connection, 'POST', `${this.base()}/search`, { body: query }))
+    return json(await call(this.connection, 'POST', `${this.base()}/search`, { body: query, repeat: 'always' }))
   }
 
-  // all or nothing
+  // all or nothing; a replace or a patch sent again would not find what it changed, so only a
+  // dry run is sent again on a broken connection
   async edit(ops: SandboxEdit[], dryRun = false): Promise<EditedFile[]> {
-    const answer = await call(this.connection, 'POST', `${this.base()}/edits`, { body: { dryRun, ops } })
-    return (await json<{ files: EditedFile[] }>(answer)).files
+    const answer = await call(this.connection, 'POST', `${this.base()}/edits`, {
+      body: { dryRun, ops: this.withHashes(ops) },
+      repeat: dryRun ? 'always' : 'unsent',
+    })
+    const files = (await json<{ files: EditedFile[] }>(answer)).files
+    // a dry run changes nothing, so what the agent read stays as it was
+    if (!dryRun) {
+      for (const file of files) {
+        const key = fileKey(file.path)
+        // a file the edit left without a hash is one the agent has to read again
+        if (key !== undefined) {
+          this.remember(key, file.change === 'deleted' ? undefined : file.sha256)
+        }
+      }
+    }
+    return files
   }
 
   async changes(): Promise<{ commit: string; files: ChangedFile[] }> {
@@ -333,6 +418,7 @@ export class SandboxClient {
       ...(request.ttl ? { ttl: request.ttl } : {}),
       ...(request.sleepTtl ? { sleepTtl: request.sleepTtl } : {}),
       ...(request.name ? { name: request.name } : {}),
+      ...(request.restart?.length ? { restart: request.restart } : {}),
       source: request.branch
         ? { type: 'ref', repo: this.sandbox.repo, ref: request.branch }
         : { type: 'sandbox', id: this.id },
@@ -340,9 +426,9 @@ export class SandboxClient {
     return followRun(this.connection, submitted, { signal: options.signal, untilUp: true })
   }
 
-  // Stops a run: a service run takes its services and endpoints down.
+  // Stops a run: a service run takes its services and endpoints down. The same however often it comes.
   async stop(id: string): Promise<Run> {
-    return json(await call(this.connection, 'POST', `/v1/runs/${encodeURIComponent(id)}/cancel`))
+    return json(await call(this.connection, 'POST', `/v1/runs/${encodeURIComponent(id)}/cancel`, { repeat: 'always' }))
   }
 
   /**
@@ -422,6 +508,60 @@ export class SandboxClient {
     return `/v1/sandboxes/${encodeURIComponent(this.id)}`
   }
 
+  // The ops of an edit as they go to the server, with the paths the server checks. The first op on
+  // a file carries the hash the agent read of it. The server checks a file as the edit has changed
+  // it so far, so an op after one that changed its file, a move's destination included, or after a
+  // patch that changed it, carries none. A patch carries the hash of each file it reads, and a
+  // patch this client cannot read leaves the files of the batch unknown, so the ops after it carry
+  // none. An invalid path goes as it is.
+  private withHashes(ops: SandboxEdit[]): SandboxEdit[] {
+    const changed = new Set<string>()
+    let unknown = false
+    return ops.map((op): SandboxEdit => {
+      if (op.op === 'patch') {
+        const files = patchFiles(op.patch)
+        if (files === undefined) {
+          unknown = true
+          return op
+        }
+        const hashes: { [path: string]: string } = {}
+        for (const key of files.read) {
+          const hash = !unknown && !changed.has(key) ? this.seen.get(key) : undefined
+          if (hash !== undefined) {
+            hashes[key] = hash
+          }
+        }
+        for (const key of files.changed) {
+          changed.add(key)
+        }
+        // the hashes the caller gave win over the ones read here
+        const merged = { ...hashes, ...op.ifHash }
+        return Object.keys(merged).length > 0 ? { ...op, ifHash: merged } : op
+      }
+      const key = fileKey(op.path)
+      if (key === undefined) {
+        return op
+      }
+      const hash = !unknown && !changed.has(key) ? this.seen.get(key) : undefined
+      changed.add(key)
+      const to = op.op === 'move' ? fileKey(op.to) : undefined
+      if (to !== undefined) {
+        changed.add(to)
+      }
+      const sent: SandboxEdit = op.op === 'move' ? { ...op, path: key, to: to ?? op.to } : { ...op, path: key }
+      return hash === undefined || op.ifHash !== undefined ? sent : { ...sent, ifHash: hash }
+    })
+  }
+
+  // a hash the server gave that is not a sha256 is not one the agent read, so the file is read again
+  private remember(key: string, sha256: string | undefined): void {
+    if (sha256 !== undefined && SHA256.test(sha256)) {
+      this.seen.set(key, sha256)
+    } else {
+      this.seen.delete(key)
+    }
+  }
+
   private file(path: string): string {
     const clean = checkSandboxPath(path)
     if (!clean) {
@@ -429,6 +569,49 @@ export class SandboxClient {
     }
     return `${this.base()}/files/${clean.split('/').map(encodeURIComponent).join('/')}`
   }
+}
+
+// The key of a file in the record of what the agent read: its clean path, or undefined for a path
+// outside the sandbox, which the server refuses anyway
+function fileKey(path: string): string | undefined {
+  try {
+    return checkSandboxPath(path)
+  } catch {
+    return undefined
+  }
+}
+
+// The keys of the files a patch reads and of the files it changes; undefined when the patch does
+// not parse. A copy leaves its source as it was, so the source is read but not changed.
+function patchFiles(text: string): { read: string[]; changed: string[] } | undefined {
+  let files: FilePatch[]
+  try {
+    files = parsePatch(text)
+  } catch {
+    return undefined
+  }
+  const read: string[] = []
+  const changed: string[] = []
+  for (const file of files) {
+    const from = file.from === undefined ? undefined : fileKey(file.from)
+    const to = file.to === undefined ? undefined : fileKey(file.to)
+    if (from !== undefined) {
+      read.push(from)
+      if (!file.copy) {
+        changed.push(from)
+      }
+    }
+    if (to !== undefined) {
+      changed.push(to)
+    }
+  }
+  return { read, changed }
+}
+
+const SHA256 = /^[0-9a-f]{64}$/
+
+function sha256Of(content: string | Uint8Array): string {
+  return createHash('sha256').update(content).digest('hex')
 }
 
 // The first lines of every shell command: it stops when the working directory is empty,
@@ -502,6 +685,16 @@ export async function submitRun(connection: ServerConnection, request: unknown):
   return json(await call(connection, 'POST', '/v1/runs', { body: request }))
 }
 
+// The newest passed run of each check key, as `POST /v1/checks/lookup` answers it: a read,
+// asked again while the server is away.
+export async function lookupChecks<T>(
+  connection: ServerConnection,
+  repo: string,
+  keys: { task: string; key: string }[]
+): Promise<{ checks: T[] }> {
+  return json(await call(connection, 'POST', '/v1/checks/lookup', { body: { repo, keys }, repeat: 'always' }))
+}
+
 export interface FollowRunOptions {
   // only the lines of this task; every line of the run when left out, the server's own included
   task?: string
@@ -557,31 +750,73 @@ export async function followRun(
   options: FollowRunOptions = {}
 ): Promise<FollowedRun> {
   const path = `/v1/runs/${encodeURIComponent(submitted.id)}`
+  // the stop of the follow, or of the command when it names none
+  const signal = options.signal ?? connection.signal
   let cancelling: Promise<unknown> | undefined
   const cancel = () => {
     if (!submitted.moved) {
-      cancelling ??= call(connection, 'POST', `${path}/cancel`).catch(() => undefined)
+      // the same however often it comes, and waited for only as long as the follow waits for it
+      cancelling ??= call(connection, 'POST', `${path}/cancel`, {
+        repeat: 'always',
+        reconnectMs: CANCEL_WAIT_MS,
+        signal: null,
+      }).catch(() => undefined)
     }
   }
   if (!options.detach) {
-    options.signal?.addEventListener('abort', cancel, { once: true })
+    signal?.addEventListener('abort', cancel, { once: true })
   }
   const lines: LogLine[] = []
   let from = submitted.moved?.logFrom ?? 1
   let truncated = false
+  // where the log went on after a server that was killed lost its end (LogPage.lost), as the
+  // follow last heard it, and the last line it read itself: it reads again from `lost` only
+  // when it read lines there, which are gone, not when it started past it (a moved run)
+  let lost: number | undefined
+  let read = 0
   const add = (line: LogLine) => {
     lines.push(line)
     options.onLine?.(line)
   }
+  // a server that is away is waited for until the signal stops the follow, which goes on then
+  // as a stopped one
+  const stoppable = <T>(read: Promise<T>): Promise<T | undefined> =>
+    read.catch((e) => {
+      if (signal?.aborted) {
+        return undefined
+      }
+      throw e
+    })
   const readLog = async () => {
     for (;;) {
-      const page: LogPage = await json(
-        await call(connection, 'GET', `${path}/logs`, { query: { task: options.task, from, limit: 1000 } })
+      const page = await stoppable<LogPage>(
+        call(connection, 'GET', `${path}/logs`, {
+          query: { task: options.task, from, limit: 1000 },
+          signal,
+        }).then(json)
       )
+      if (!page) {
+        return
+      }
       truncated = page.truncated
+      if (page.lost !== undefined && page.lost !== lost) {
+        lost = page.lost
+        if (read >= page.lost) {
+          // the lines from there on are not the ones read before: they are gone with the server
+          add({
+            line: 0,
+            task: 'hammerkit',
+            stream: 'stderr',
+            text: `… the server restarted and lost the last lines it had sent, the log goes on from line ${page.lost}`,
+          })
+          from = page.lost
+          continue
+        }
+      }
       for (const line of page.lines) {
         add(line)
         from = line.line + 1
+        read = line.line
       }
       if (!page.next) {
         return
@@ -592,10 +827,10 @@ export async function followRun(
     let run = submitted
     let waitingSaid = false
     for (;;) {
-      if (options.signal?.aborted && options.detach) {
+      if (signal?.aborted && options.detach) {
         break
       }
-      if (options.signal?.aborted) {
+      if (signal?.aborted) {
         // the process may exit after this, so the cancel has to reach the server first
         cancel()
         let timer: NodeJS.Timeout | undefined
@@ -613,14 +848,17 @@ export async function followRun(
       if (FINAL_RUN_STATES.includes(run.state) || (options.untilUp && isThere(run, submitted))) {
         break
       }
-      run = await json(await call(connection, 'GET', path, { query: { wait: POLL_WAIT } }))
+      run =
+        (await stoppable<SubmittedRun>(
+          call(connection, 'GET', path, { query: { wait: POLL_WAIT }, signal }).then(json)
+        )) ?? run
     }
     if (truncated) {
       truncatedEnd(run, options.task).forEach(add)
     }
     return { run, lines, truncated }
   } finally {
-    options.signal?.removeEventListener('abort', cancel)
+    signal?.removeEventListener('abort', cancel)
   }
 }
 
@@ -646,6 +884,34 @@ function truncatedEnd(run: Run, only?: string): LogLine[] {
 export async function getRun(connection: ServerConnection, id: string): Promise<Run | null> {
   const response = await call(connection, 'GET', `/v1/runs/${encodeURIComponent(id)}`, { missing: true })
   return response.status === 404 ? null : json<Run>(response)
+}
+
+// What a run that ended kept of the outputs its tasks export (ArtifactsAnswer).
+export type RunArtifacts = ArtifactsAnswer
+
+// null when the caller may not see the run (or the server keeps none of it)
+export async function getRunArtifacts(connection: ServerConnection, id: string): Promise<RunArtifacts | null> {
+  const response = await call(connection, 'GET', `/v1/runs/${encodeURIComponent(id)}/artifacts`, { missing: true })
+  return response.status === 404 ? null : json<RunArtifacts>(response)
+}
+
+/**
+ * Writes the archive of one output of a run to `file`: a gzipped tar of its paths in the
+ * project. It may be large, so it is written as it comes and may take longer than a call.
+ */
+export async function downloadRunArtifact(
+  connection: ServerConnection,
+  id: string,
+  output: number,
+  file: string
+): Promise<void> {
+  const response = await call(connection, 'GET', `/v1/runs/${encodeURIComponent(id)}/artifacts/${output}`, {
+    timeoutMs: DOWNLOAD_TIMEOUT_MS,
+  })
+  if (!response.body) {
+    throw new SandboxClientError(`${connection.url} answered without the archive`)
+  }
+  await pipeline(Readable.fromWeb(response.body as any), createWriteStream(file))
 }
 
 /**
@@ -765,16 +1031,39 @@ function json<T = any>(response: Response): Promise<T> {
   return response.json() as Promise<T>
 }
 
-interface CallOptions {
+export interface CallOptions {
   query?: { [key: string]: string | number | boolean | undefined }
   body?: unknown
   raw?: string | Uint8Array
+  // the sha256 of the file the call writes over, sent as If-Match: the server refuses the write when it changed
+  ifMatch?: string
   // a 404 is an answer, not an error
   missing?: boolean
+  // how long the call, with its answer, may take; TIMEOUT_MS when left out
+  timeoutMs?: number
+  // whether the call is sent again while the server is away: always for a GET or PUT, else
+  // only when the server certainly did not take it
+  repeat?: Repeat
+  // how long the call waits for the server to come back, the window of the connection when left out
+  reconnectMs?: number
+  // stops the call, also while it waits for the server to come back; the signal of the
+  // connection when left out, null for a call that has to go on after a stop, such as a cancel
+  signal?: AbortSignal | null
+  // the error a call fails with when the server does not come back: a SandboxClientError when left out
+  fail?: (message: string) => Error
 }
 
-async function call(
-  connection: ServerConnection,
+// What a server says to anybody, such as its discovery document: a connection with no token, so no
+// token is asked for or sent
+export type PublicConnection = Omit<ServerConnection, 'token' | 'renew'>
+
+/**
+ * The answer to a call, whatever its status. A call the server is away for is sent again as
+ * `repeat` allows, within the window of the connection; a token the server does not accept is
+ * renewed once and the call sent again.
+ */
+export async function request(
+  connection: ServerConnection | PublicConnection,
   method: 'GET' | 'POST' | 'PUT' | 'DELETE',
   path: string,
   options: CallOptions = {}
@@ -785,35 +1074,70 @@ async function call(
       url.searchParams.set(key, String(value))
     }
   }
-  const send = async () => {
-    const token = await connection.token()
-    if (!isToken(token)) {
+  const shown = showUrl(connection.url)
+  // the stop of the command, unless the call names its own or none
+  const stop = options.signal === undefined ? connection.signal : options.signal ?? undefined
+  const timing = connection.reconnect ?? RECONNECT_TIMING
+  const reconnecting = new Reconnecting({
+    url: connection.url,
+    timing: options.reconnectMs !== undefined ? { ...timing, windowMs: options.reconnectMs } : timing,
+    say: connection.say,
+    signal: stop,
+    fail: options.fail ?? ((message) => new SandboxClientError(message)),
+  })
+  const attempt = async (): Promise<Attempt> => {
+    const token = 'token' in connection ? await connection.token() : undefined
+    if (token !== undefined && !isToken(token)) {
       // a header refuses such a value and would quote it whole in its error
       throw new SandboxClientError('the token is not a single line of visible characters')
     }
+    // a try after one that failed takes no longer than what is left of the window
+    const timeout = AbortSignal.timeout(reconnecting.timeoutMs(options.timeoutMs ?? TIMEOUT_MS))
     return fetch(url, {
       method,
       headers: {
-        authorization: `Bearer ${token}`,
+        ...(token !== undefined ? { authorization: `Bearer ${token}` } : {}),
         ...(options.body !== undefined ? { 'content-type': 'application/json' } : {}),
         ...(options.raw !== undefined ? { 'content-type': 'application/octet-stream' } : {}),
+        ...(options.ifMatch !== undefined ? { 'if-match': `"${options.ifMatch}"` } : {}),
       },
       body: options.body !== undefined ? JSON.stringify(options.body) : options.raw,
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: stop ? AbortSignal.any([timeout, stop]) : timeout,
       // an answer from anywhere else is not the server's, and a PUT would send its file on
       redirect: 'error',
-    }).catch((e) => {
-      throw new SandboxClientError(`unable to reach ${connection.url}: ${redact(fetchFailure(e), token)}`)
-    })
+    }).then(
+      (response) => ({ response }),
+      (e) => ({
+        error: e,
+        message: stop?.aborted
+          ? `stopped while asking ${shown}`
+          : `unable to reach ${shown}: ${token === undefined ? fetchFailure(e) : redact(fetchFailure(e), token)}`,
+      })
+    )
   }
-  let response = await send()
-  if (response.status === 401 && connection.renew) {
+  const repeat = options.repeat ?? (method === 'GET' || method === 'PUT' ? 'always' : 'unsent')
+  let response = await reconnecting.send(attempt, repeat)
+  // a new token is asked for within the window the call has left, not after it ran out
+  if (response.status === 401 && 'token' in connection && connection.renew && !reconnecting.exhausted) {
     await connection.renew()
-    response = await send()
+    response = await reconnecting.send(attempt, repeat)
   }
+  return response
+}
+
+// The body of a call that answers 2xx (or a 404 it was asked to take as an answer); any other
+// status is an error, which says what the server answered.
+async function call(
+  connection: ServerConnection,
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+  path: string,
+  options: CallOptions = {}
+): Promise<Response> {
+  const response = await request(connection, method, path, options)
   if (response.ok || (options.missing && response.status === 404)) {
     return response
   }
+  const shown = showUrl(connection.url)
   let said = ''
   try {
     const body = await json<{ error?: unknown }>(response)
@@ -822,7 +1146,7 @@ async function call(
     // no JSON
   }
   if (response.status === 401) {
-    throw new SandboxClientError(`${connection.url} did not accept the token`, 401)
+    throw new SandboxClientError(`${shown} did not accept the token`, 401)
   }
-  throw new SandboxClientError(said || `${connection.url} answered ${response.status}`, response.status)
+  throw new SandboxClientError(said || `${shown} answered ${response.status}`, response.status)
 }

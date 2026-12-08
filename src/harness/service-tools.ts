@@ -60,17 +60,25 @@ export function parseEndpoint(value: string): { service: string; port: number } 
 }
 
 // `preview:web:8080=/mcp,/.well-known` as the server takes a public path of an endpoint: the
-// run it is for, the endpoint, and the paths that need no sign-in
+// run it is for, the endpoint, and the paths that need no sign-in. The service may hold a colon
+// itself, such as `tri-205:preview:preview-management:4200`: the run is up to the first colon,
+// the port after the last one, and the service is what is between.
 export function parsePublicPath(value: string): { run: string; service: string; port: number; paths: string[] } {
   const equals = value.indexOf('=')
-  const [run, service, port, ...rest] = (equals < 0 ? value : value.slice(0, equals)).split(':')
+  const endpoint = equals < 0 ? value : value.slice(0, equals)
+  const first = endpoint.indexOf(':')
+  const last = endpoint.lastIndexOf(':')
+  const run = endpoint.slice(0, first)
+  const service = endpoint.slice(first + 1, last)
+  const port = endpoint.slice(last + 1)
   const paths = equals < 0 ? [] : value.slice(equals + 1).split(',')
   if (
     equals < 0 ||
-    !run ||
+    first <= 0 ||
     !service ||
-    rest.length > 0 ||
-    !/^\d+$/.test(port ?? '') ||
+    !/^\d+$/.test(port) ||
+    Number(port) < 1 ||
+    Number(port) > 65535 ||
     paths.some((path) => path === '')
   ) {
     throw new Error(
@@ -116,8 +124,11 @@ export const SERVICE_TOOLS: ServiceTool[] = [
       'Start services of the published build file on the hammerkit server, with the files of the sandbox (or of ' +
       'a branch), and keep them up for a person to look at: each endpoint (service:port) gets an address of its ' +
       'own behind the sign-in of the server. Answers once they are up, with the addresses and until when they ' +
-      'stay. A second start with the same name replaces the first, so its addresses stay the same. A server on ' +
-      'Kubernetes starts services from a branch only: push the sandbox and pass branch.',
+      'stay. A second start with the same name replaces the first, so its addresses stay the same. Services from ' +
+      'the sandbox on a Kubernetes server follow its edits a few seconds after each one: the changed files go into ' +
+      'the services that watch their files (continuous), and the others keep the files they started with, unless ' +
+      'restart names them, which starts them again with the new files. On a host the services run on the sandbox ' +
+      'files themselves, so there is nothing to follow and restart is refused.',
     parameters: {
       services: { type: 'string[]', description: 'The services to start, as the build file names them' },
       endpoints: { type: 'string[]', description: 'The ports to publish, as service:port, such as web:8080' },
@@ -125,8 +136,8 @@ export const SERVICE_TOOLS: ServiceTool[] = [
         type: 'string[]',
         description:
           'Paths of an endpoint that need no sign-in of the server, for an app that signs in on its own (an MCP ' +
-          'client, for one), as run:service:port=/path,/other, such as preview:web:8080=/mcp,/.well-known; the run is ' +
-          'the name of this run',
+          'client, for one), as run:service:port=/path,/other, such as preview:web:8080=/mcp,/.well-known, or for a ' +
+          'service of an included file tri-205:preview:preview-management:4200=/mcp; the run is the name of this run',
       },
       ttl: {
         type: 'string',
@@ -147,6 +158,12 @@ export const SERVICE_TOOLS: ServiceTool[] = [
         type: 'string',
         description: 'Start from this pushed branch of the repository instead of the files of the sandbox',
       },
+      restart: {
+        type: 'string[]',
+        description:
+          'The services that start again with the files of the sandbox after an edit of it; the others keep ' +
+          'the files they started with. Only with the sandbox, not with branch',
+      },
     },
     required: ['services'],
     async call(client, args, signal) {
@@ -159,6 +176,7 @@ export const SERVICE_TOOLS: ServiceTool[] = [
           sleepTtl: args.sleepTtl || undefined,
           name: args.name || undefined,
           branch: args.branch || undefined,
+          restart: args.restart?.length ? args.restart : undefined,
         },
         { signal }
       )

@@ -27,6 +27,9 @@ import { NetworkSchema } from '../schema/network-schema'
 import { getArgumentsTarget } from '../planner/utils/task-arguments'
 import { exceedsNetwork, formatNetwork, isLimitedNetwork, toNetworkSchema, WorkNetwork } from '../planner/work-network'
 import { RUN_SOURCE_ENVS } from '../environment/run-source-envs'
+import { requireReadableSecrets } from '../secrets/prefetch-secrets'
+import { parseRegistryReference, RegistryReference } from '../cache/backends/registry/registry-reference'
+import { accountListOf, entryRefusal } from '../secrets/entries'
 
 export class DefinitionError extends Error {}
 
@@ -96,6 +99,9 @@ export interface InspectedBundle {
 export interface PlanPolicy {
   // the variables of the server an `env:NAME` secret may read
   envs: string[]
+  // the registry hosts a build file's cache may name (`cache.registries`, and each `cache.push`
+  // rule's); none when left out, so a build file names no registry
+  cacheRegistries?: string[]
   // where the operator lists them, for the message; `runs.env.allow` when left out
   envsFrom?: string
   // the variables of the server a build file's `$NAME` and `${NAME}` may read besides the
@@ -103,6 +109,9 @@ export interface PlanPolicy {
   readableEnvs?: string[]
   // the accounts that only the server uses, such as the one that reads repositories
   reserved?: string[]
+  // per account that lists the entries it may be read as (`secrets` of the account), those patterns:
+  // a secret of an account that reads another entry is refused, the caller is not known yet
+  accountEntries?: { [account: string]: string[] }
   // what tasks may run on; every runtime when left out
   runtimes?: ('docker' | 'local')[]
   // where tasks run: on a cluster, the secrets of providers are read in the Job of a task
@@ -203,12 +212,33 @@ function checkGitSource(
 }
 
 // What a build file may not name on a server: the places it would run or store things
-// are the operator's. The docker host, a Kubernetes cluster and a remote cache are
-// credentials of the machine, not of the build file, and a project file that could carry
-// them could send runs, or the cache, anywhere.
+// are the operator's. The docker host and a Kubernetes cluster are credentials of the machine,
+// not of the build file, and a project file that could carry them could send runs anywhere. A
+// remote cache is named by the build file only as a registry, which the server reads, and writes
+// with its own credential for it (cache.push, ADR-0010).
 // A file a server leaves out (`publish: false`) is not checked, and neither is a service
 // with `publish: false`: what is left out is never run there.
-function findHostProblems(files: { [path: string]: string }): string[] {
+// What a registry cache a build file names needs to be on a server: a reference that parses, over
+// https (a localhost registry is http, so refused), on a host the operator allows. Null when it is.
+function checkRegistry(repository: string, allowed: string[]): string | null {
+  let reference: RegistryReference
+  try {
+    reference = parseRegistryReference(repository)
+  } catch (e) {
+    return getErrorMessage(e)
+  }
+  if (reference.insecure) {
+    return 'a server keeps its own cache, a build file names no path, s3 bucket or insecure registry (localhost is http)'
+  }
+  if (!allowed.includes(reference.host)) {
+    return `registry ${reference.host} is not one of the registries this server reads (cache.registries: ${
+      allowed.join(', ') || 'none'
+    })`
+  }
+  return null
+}
+
+function findHostProblems(files: { [path: string]: string }, allowed: string[]): string[] {
   const problems: string[] = []
   for (const [path, content] of Object.entries(files)) {
     let document: any
@@ -226,9 +256,22 @@ function findHostProblems(files: { [path: string]: string }): string[] {
       )
     }
     for (const [name, cache] of Object.entries<any>(document.caches ?? {})) {
-      if (cache?.backend?.type !== 'local' || cache.backend.path !== undefined) {
-        problems.push(`${path}: caches.${name}: a server keeps its own cache, a build file names no backend or path`)
+      const backend = cache?.backend
+      if (backend?.type === 'local' && backend.path === undefined) {
+        continue
       }
+      // a registry is read over https from a host the operator allows; the server writes it only
+      // as a trusted run (cache.push), so the build file names no credential
+      if (backend?.type === 'registry' && typeof backend.repository === 'string' && !backend.insecure) {
+        const problem = checkRegistry(backend.repository, allowed)
+        if (problem) {
+          problems.push(`${path}: caches.${name}: ${problem}`)
+        }
+        continue
+      }
+      problems.push(
+        `${path}: caches.${name}: a server keeps its own cache, a build file names no path, s3 bucket or insecure registry`
+      )
     }
     for (const [name, service] of Object.entries<any>(document.services ?? {})) {
       if (
@@ -314,6 +357,9 @@ function describeSecret(secret: WorkSecret): { from: string; account: string | n
   const source = secret.source
   if (source.type === 'provider') {
     return { from: `${source.provider}:${source.ref}`, account: source.account, target }
+  }
+  if (source.type === 'unavailable') {
+    return { from: source.from, account: null, target }
   }
   return { from: source.type === 'env' ? `env:${source.name}` : `file:${source.path}`, account: null, target }
 }
@@ -473,6 +519,14 @@ function findItemPolicyProblems(item: Item, policy: PlanPolicy, root: string): s
         )
       }
     }
+    if (source.type === 'provider' && policy.accountEntries) {
+      // a publisher may not use the account: the refusal names the entry and the account, not its list
+      const own = accountListOf(policy.accountEntries, source.account)
+      const refusal = entryRefusal({ account: own, caller: null }, source.account, `${source.provider}:${source.ref}`)
+      if (refusal) {
+        problems.push(`${item.name}: the secret ${describeSecret(secret).target}: ${refusal}`)
+      }
+    }
     if (source.type === 'provider' && policy.reserved?.includes(source.account)) {
       problems.push(
         `${item.name}: the secret ${describeSecret(secret).target} is read as ${
@@ -515,9 +569,14 @@ function toPlan(root: string, item: Item): TaskPlan {
     isContainerWorkTask(data) || isContainerWorkService(data)
       ? data.mounts.map((mount) => {
           const inside = insideBundle(root, data.cwd, mount.localPath)
-          return `${inside.length > 0 ? inside[0] : mount.localPath}:${mount.containerPath}${
-            mount.readOnly ? ':ro' : ''
-          }`
+          const readOnly = mount.readOnly ? ':ro' : ''
+          // a mount that names only its source (`- .`) lands at the same path in the container,
+          // which is in the directory the server read the bundle in, one of its own each time:
+          // such a mount is named as the build file names it
+          if (inside.length > 0 && mount.containerPath === resolve(data.cwd, mount.localPath)) {
+            return `${inside[0]}${readOnly}`
+          }
+          return `${inside.length > 0 ? inside[0] : mount.localPath}:${mount.containerPath}${readOnly}`
         })
       : []
   const ports = 'ports' in data ? data.ports.map((port) => `${port.hostPort ?? ''}:${port.containerPort}`) : []
@@ -610,13 +669,20 @@ export async function planBundle(
           ),
       })
       if (options.policy) {
-        const problems = findHostProblems(publishedBundleFiles(bundle, directory, scope))
+        const problems = findHostProblems(
+          publishedBundleFiles(bundle, directory, scope),
+          options.policy.cacheRegistries ?? []
+        )
         if (problems.length > 0) {
           throw new DefinitionError(problems.join('\n'))
         }
       }
       const context = await parseReferences(ctx, scope, inspected)
       const workTree = getWorkContext(context, options.scope ?? { environmentName: null }, inspected)
+      // the server's providers and accounts are the ones that count: a task it could never read
+      // a secret of is refused when it is published, and a run when it is planned (only the
+      // tasks and services of the run count then)
+      requireReadableSecrets(workTree)
       const items = itemsOf(workTree)
       if (options.policy) {
         const policyProblems = findPolicyProblems(items, options.policy, directory)

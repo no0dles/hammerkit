@@ -11,7 +11,7 @@ A task can only be skipped if all of its dependencies can be skipped as well; ot
 
 </Callout>
 
-### What gets cached, and what invalidates it
+## What gets cached, and what invalidates it
 
 The cached **result** is the task's `generates` output (plus the per-task state
 hammerkit keeps under `.hammerkit`). That is what gets reused — and what
@@ -47,10 +47,12 @@ outputs from the cache backend.
 Changing a task's `description`, `labels` or `timeout` does not invalidate it.
 
 A task's `src` may point at what a dependency `generates` (an `e2e` task reading
-`dist`, say). Those files are not hashed again: they are represented by the
-dependency's definition and state. So the task has the same key on a clean
-checkout, where `dist` isn't built yet, as in a workspace where it is — which is
-what lets a clean CI checkout reuse what an agent pushed.
+`dist`, say, or a deploy reading the digest file of its
+[image](/docs/task/image-builds#deploying-the-image-by-its-digest)). Those files are not
+hashed again: they are represented by the dependency's definition and state. So the task has
+the same key on a clean checkout, where `dist` isn't built yet, as in a workspace where it
+is — which is what lets a clean CI checkout reuse what an agent pushed. And a task that reads
+nothing but such an output is skipped while its dependency is a cache hit.
 
 A cache hit restores the task's outputs where they are expected: a container
 task's exported directories and file outputs on the host, the rest in its
@@ -87,7 +89,8 @@ checkout — on a laptop, a CI runner or an agent sandbox. That is what lets a
 A task **without `src`** of its own can't be proven up to date, so it runs every
 time — and so does every task that depends on it. Its dependencies' `src` doesn't
 count: it says nothing about the files the task's own commands read. Declare
-`src` on everything you want cached. An
+`src` on everything you want cached, and on a task that only reads what a dependency
+generates, that output. An
 [aggregate task](/docs/task/dependencies#aggregate-tasks) is the exception: it runs no
 command, so it is up to date when all its dependencies are.
 The same applies when every `src` entry of a task matches no file (a typo, a
@@ -95,7 +98,7 @@ moved directory). Each `src` entry that matches no file is reported as a warning
 
 </Callout>
 
-### Define source files
+## Define source files
 
 The following example declares `package.json` and `package-lock.json` as source files. Before each run, the checksums of those two files are compared with the checksums from the last successful run; if they are equal, the task is skipped.
 
@@ -109,7 +112,7 @@ tasks:
       - npm install
 ```
 
-### Define source folders
+## Define source folders
 
 The next example declares the `src` folder as the task source. To check whether the task can be skipped, the entire folder is traversed recursively.
 
@@ -128,7 +131,7 @@ Keep in mind that the recursive traversal can be expensive on huge folders. Avoi
 
 </Callout>
 
-### Define glob sources
+## Define glob sources
 
 This example defines a glob pattern `src/**/*.ts` as the task source. This is similar to a folder source, but filters, for example, by file extension: every `.ts` file under `src`, in any subdirectory.
 
@@ -163,7 +166,7 @@ to keep that cheap.
 
 </Callout>
 
-### checksum vs. modify-date
+## checksum vs. modify-date
 
 `checksum` is the default method, both locally and in CI. It compares the
 **content** of the `src` files, so a result built on one machine is correctly
@@ -179,7 +182,7 @@ source folders where hashing is expensive; it is not portable across machines.
 
 </Callout>
 
-### Selecting a cache method
+## Selecting a cache method
 
 By default a task is skipped based on the content checksum of its source files.
 The `cache` field can change the method per task. The shorthand form takes one of
@@ -199,7 +202,7 @@ tasks:
       - tsc -b
 ```
 
-### Changing the default for all tasks
+## Changing the default for all tasks
 
 A task without a `cache` field uses the built-in `default` cache, and its method
 is the global default rather than something declared on the task. There are two
@@ -228,7 +231,7 @@ only tasks that did not opt in follow the global default.
 
 </Callout>
 
-### Remote caches & backends
+## Remote caches & backends
 
 A task can reference a named [cache](/docs/build-file/caches) with a remote
 backend, so its result can be shared between machines and CI runs. Reference a
@@ -268,7 +271,7 @@ To keep the network out of the build, leave tasks on the machine-local `default`
 cache and move entries explicitly with [`cache pull` / `cache push`](/docs/cli/cache);
 see [agents, workspaces and CI](/docs/guides/agents-and-ci).
 
-### Limitations: what the cache can't see
+## Limitations: what the cache can't see
 
 Hammerkit assumes a task is a **function of its declared inputs**: the same
 definition, the same `src` contents and the same dependencies produce the same
@@ -276,7 +279,7 @@ outputs. A cache hit replays the outputs of the first run with those inputs. Whe
 a task's result depends on anything else, the cache can serve a stale result — so
 these are the places to look when you set up a build.
 
-#### Inputs hammerkit doesn't track
+### Inputs hammerkit doesn't track
 
 | Situation                                                                                                                                                                                                                                                                                                    | What can go wrong                                                                                                                                                   | What to do                                                                                                                                       |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -287,7 +290,7 @@ these are the places to look when you set up a build.
 | **The network.** Installs without a lockfile, `apt-get update`, downloads of "latest", calls to live APIs.                                                                                                                                                                                                   | The output depends on the day it was built, and a cache hit pins whatever the first run fetched.                                                                    | Make the inputs explicit: lockfiles in `src`, pinned versions in commands and images. Give a task that must fetch fresh data `cache: none`.      |
 | **Time, randomness and version stamps.** Build dates, random seeds, versions from `git describe`, `$GITHUB_SHA` or a build number.                                                                                                                                                                           | Read through a declared env, the value changes on every commit and the task never hits. Read from `.git` or the clock, it is invisible and a stale stamp is served. | Keep stamping out of cached tasks: put it in a small final task with `cache: none` that reads the cached outputs.                                |
 
-#### Results hammerkit doesn't check
+### Results hammerkit doesn't check
 
 - **Outputs are checked for existence, not content.** Deleting an output (`rm -rf
 dist`) makes the task restore or rebuild it, but editing a file inside `dist` by
@@ -304,7 +307,7 @@ dist`) makes the task restore or rebuild it, but editing a file inside `dist` by
 - **Trust.** A shared cache hit means "someone with write access ran this". Decide
   who may push — see [who may write to the cache](/docs/guides/agents-and-ci#who-may-write-to-the-cache).
 
-#### Changes that rebuild more than needed
+### Changes that rebuild more than needed
 
 These never serve a stale result, but cost a rebuild:
 
@@ -316,7 +319,7 @@ These never serve a stale result, but cost a rebuild:
 - **The CPU architecture is part of the key.** An arm64 laptop and an x64 CI runner
   don't share entries.
 
-#### Checking your build
+### Checking your build
 
 - Run the build twice: the second run should report every task as cached. A task
   that rebuilds without a change reads something that differs between runs —

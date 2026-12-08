@@ -13,7 +13,8 @@ import {
 } from '@kubernetes/client-node'
 import { KubernetesObjectHeader, replace, statusCodeOf } from '../kubernetes/apply'
 import { getRunLabelValue, RUN_LABEL } from '../kubernetes/job-placement'
-import { CapacityReader, KubernetesCapacity } from './capacity'
+import { CapacityReader, getQuotaResources, KubernetesCapacity } from './capacity'
+import { BorrowedQuotas, readPoolRoom } from './borrowed-quota'
 import { createKubernetesInstances, KubernetesInstance } from '../kubernetes/kubernetes-instance'
 import { getErrorMessage } from '../log'
 import { NETWORK_LABEL, NETWORK_LIMITED, NETWORK_PROXY, TRANSFER_LABEL } from '../kubernetes/network-policy'
@@ -21,11 +22,14 @@ import { getOpenNetworkGate } from '../kubernetes/network-gate'
 import { sleep } from '../utils/sleep'
 import { WorkKubernetesEnvironment, WorkKubernetesWorkspace } from '../planner/work-environment'
 import { SandboxClaim } from './sandbox-storage'
+import { getSandboxNames } from './kubernetes-sandbox-storage'
+import { removeRunCommands } from '../kubernetes/sandbox-runner'
 import { getVersion } from '../version'
 import { cacheNamespace, HostExecutor, HostExecutorOptions, RunPlacement } from './executor'
 import { expireKeptClaims, sweepKeptClaims } from '../kubernetes/kept-claims'
 import { parseDuration } from '../utils/units'
-import { Run, RunContext, RunExecutor } from './runs'
+import { isDetached, Run, RunContext, RunExecutor } from './runs'
+import type { FileChanges } from '../runtime/runtime'
 import { getMaxVolumeSize, KubernetesBackend, ServerConfig } from './server-config'
 
 // the name of the quota and limit range the server keeps in a caller's namespace
@@ -294,9 +298,9 @@ export function getRunRoleBinding(
  * of a caller execute side by side in their namespace, up to `runs.limits.running`:
  * the objects of a run are named and found by its run label (getItemKey), so two runs
  * of the same task have their own. What two runs share are the claims the server keeps
- * (`backend.keepVolumes`) of a scope (getVolumeScope): the runs of one scope go one at
- * a time (exclusive). When a run ends, everything made for it is removed, but for the
- * kept claims, which go once they expired.
+ * (`backend.keepVolumes`) of a scope (getVolumeScope), one per task: two runs of one scope
+ * with a task in common go one at a time (excludes). When a run ends, everything made for it
+ * is removed, but for the kept claims, which go once they expired.
  */
 export class KubernetesExecutor implements RunExecutor {
   private readonly host: HostExecutor
@@ -307,8 +311,12 @@ export class KubernetesExecutor implements RunExecutor {
   // per caller namespace, what changes objects of the whole namespace: its setup, the
   // removal of what a stopped server left, the sweeps of kept claims. The last one waiting.
   private readonly queues = new Map<string, Promise<void>>()
-  // per caller namespace, the runs that execute in it: by run label, their volume scope
-  private readonly active = new Map<string, Map<string, string>>()
+  // per caller namespace, the runs that execute in it: by run label, the volume scope of the
+  // kept claims they mount, if any. Every run that executes is here, not only those that mount
+  // kept claims: a tidy of the namespace (after a release that failed, or the first after a
+  // restart) leaves the objects of all of them, a resumed run's too once it no longer counts
+  // as resuming
+  private readonly active = new Map<string, Map<string, string | undefined>>()
   // how long the claims of tasks stay after a run, 0 for not at all
   private readonly keep: number
   // per caller namespace, when its kept claims are next looked at
@@ -326,6 +334,14 @@ export class KubernetesExecutor implements RunExecutor {
   // sleeps (`runs.up.keepVolumes`), and the namespaces of the runs that sleep so
   private readonly keepServiceRuns: boolean
   private readonly asleep = new Set<string>()
+  // what the runs that resume after a restart left on the cluster, kept from the sweeps until
+  // they execute again or end
+  private readonly resuming: ResumingRuns
+  // the runs whose execution got its place on the cluster, until it ended: their release
+  // removes what they made
+  private readonly placed = new Set<string>()
+  // the quotas of callers who may borrow above their share (`backend.maxQuota`)
+  private readonly quotas?: BorrowedQuotas
   private readonly log?: (line: string) => void
 
   constructor(
@@ -354,14 +370,29 @@ export class KubernetesExecutor implements RunExecutor {
     this.keep = config.backend.keepVolumes === false ? 0 : parseDuration(config.backend.keepVolumes)
     this.keepServiceRuns = config.runs.up.keepVolumes
     this.log = options.log
+    const { quota, maxQuota, pools } = config.backend
+    if (quota && maxQuota) {
+      this.quotas = new BorrowedQuotas({
+        quota,
+        maxQuota,
+        room: () => readPoolRoom(this.instance, pools),
+        write: async (namespace, hard) => {
+          await replace(this.instance, getNamespaceQuota(namespace, hard))
+        },
+        log: options.log,
+      })
+    }
+    this.resuming = new ResumingRuns(config.backend.namespacePrefix, (run) => this.namespaceOf(run))
     this.host = new HostExecutor({ ...options, placement: this.placement() })
   }
 
   // what the namespaces of the server's callers and service runs request and use
   capacity(): CapacityReader {
     const prefix = this.config.backend.namespacePrefix
+    const { quota, maxQuota } = this.config.backend
     return new KubernetesCapacity(this.instance, {
       quotaName: POLICY_NAME,
+      ...(quota && maxQuota ? { share: getQuotaResources(quota) } : {}),
       namespaces: async () =>
         (await this.instance.coreApi.listNamespace({ labelSelector: `${MANAGED_LABEL}=true` })).items
           .filter((namespace) => isCallerNamespace(prefix, namespace.metadata?.name ?? ''))
@@ -384,13 +415,62 @@ export class KubernetesExecutor implements RunExecutor {
   }
 
   async execute(run: Run, context: RunContext): Promise<void> {
-    if (run.up) {
-      if (run.source.type === 'sandbox') {
-        throw new Error('on a cluster a service run starts from a branch, push the sandbox and start it from there')
+    // what a run that resumes left is this execution's from now: the end of a run that got its
+    // place on the cluster (release) removes it, the end of one that did not removes it here
+    const left = this.resuming.has(run)
+    try {
+      await this.executeOn(run, context)
+    } finally {
+      const placed = this.placed.delete(run.id)
+      if (left && !placed && !isDetached(context)) {
+        // the run executed: its process removed its commands when it ended
+        await this.removeLeft(run, false)
       }
-      // in a namespace of its own, apart from the caller's runs and their claims
+    }
+  }
+
+  // What a run left on the cluster, that no release removes
+  private async removeLeft(run: Run, commands = true): Promise<void> {
+    const say = (text: string) => this.log?.(`run=${run.id} ${text}`)
+    this.resuming.forget(run)
+    try {
+      if (!run.up) {
+        const namespace = getCallerNamespace(this.config.backend.namespacePrefix, run.owner)
+        if (commands) {
+          await this.removeRunCommands(run, namespace, say)
+        }
+        await this.removeRun(run, namespace, say)
+        return
+      }
+      // a namespace is kept only for a run that has one from start to end
+      const namespace = this.namespaceOf(run)
+      this.asleep.delete(namespace)
+      await this.enqueue(namespace, () => this.removeServiceRun(namespace, say))
+    } catch (e) {
+      say(`what the run left could not be removed: ${getErrorMessage(e)}`)
+    }
+  }
+
+  // What the commands of a run on a sandbox left in its runner: they ran on over the restart
+  // for the run to take them up again, which it no longer does. Another run may be on the
+  // sandbox by now, so only the run's own commands are killed.
+  private async removeRunCommands(run: Run, namespace: string, say: (text: string) => void): Promise<void> {
+    if (run.source.type !== 'sandbox' || !this.config.backend.sandboxes.runner) {
+      return
+    }
+    await removeRunCommands(this.instance, namespace, getSandboxNames(run.source.id).label, run.id, {
+      clean: false,
+    }).catch((e) => say(`what the commands of the run left in the sandbox could not be removed: ${getErrorMessage(e)}`))
+  }
+
+  private async executeOn(run: Run, context: RunContext): Promise<void> {
+    if (run.up) {
+      // in a namespace of its own, apart from the caller's runs and their claims, from a branch
+      // or from the files of a sandbox (copied, see HostExecutor.execute)
       return this.host.execute(run, context)
     }
+    // it executes: its objects are kept from a tidy as those of any run that executes
+    this.resuming.forget(run)
     const namespace = getCallerNamespace(this.config.backend.namespacePrefix, run.owner)
     const label = getRunLabelValue(run.id)
     let runs = this.active.get(namespace)
@@ -398,7 +478,9 @@ export class KubernetesExecutor implements RunExecutor {
       runs = new Map()
       this.active.set(namespace, runs)
     }
-    runs.set(label, getVolumeScope(run))
+    runs.set(label, this.holds(run) ? getVolumeScope(run) : undefined)
+    // the caller is promised its share while the run executes
+    this.quotas?.enter(namespace, run.id)
     try {
       await this.host.execute(run, context)
     } finally {
@@ -406,7 +488,19 @@ export class KubernetesExecutor implements RunExecutor {
       if (runs.size === 0 && this.active.get(namespace) === runs) {
         this.active.delete(namespace)
       }
+      // a run the next server resumes still has its Jobs, under the quota it had
+      if (!isDetached(context)) {
+        await this.quotas
+          ?.leave(namespace, run.id)
+          .catch((e) => this.log?.(`the quotas could not be worked out again: ${getErrorMessage(e)}`))
+      }
     }
+  }
+
+  // The changed files of a sandbox for the services of a service run here: they are synced in
+  // place, nothing of the run moves (see RunExecutor.syncFiles)
+  syncFiles(run: Run, changes: FileChanges): boolean {
+    return !!run.up && this.host.syncChildFiles(run.id, changes)
   }
 
   // A service run moves to another commit in its namespace: unchanged services stay, the
@@ -424,26 +518,32 @@ export class KubernetesExecutor implements RunExecutor {
 
   /**
    * A service run that slept with its volumes ended without waking: its namespace goes, with
-   * the claims in it.
+   * the claims in it. A run that resumed after a restart ended: what an execution before the
+   * restart left goes, as no execution may have removed it (one cancelled in the queue).
    */
   async forget(run: Run): Promise<void> {
-    if (!run.up) {
-      return
-    }
-    // a namespace is kept only for a run that has one from start to end
-    const namespace = getServiceRunNamespace(this.config.backend.namespacePrefix, run.id)
-    this.asleep.delete(namespace)
-    await this.enqueue(namespace, () => this.removeServiceRun(namespace, (text) => this.log?.(`run=${run.id} ${text}`)))
+    // the commands of a run are left only when it was restored and never executed again
+    await this.removeLeft(run, this.resuming.has(run))
   }
 
   /**
-   * The service runs of a previous start that sleep with their volumes: their namespaces stay,
-   * without what runs in them (a server that stopped without putting the run to sleep left
-   * it). The namespaces of any other service run go.
+   * The runs of a previous start that are not over: the service runs that sleep with their
+   * volumes, whose namespaces stay without what runs in them (a server that stopped without
+   * putting the run to sleep left it), and the runs that resume (queued), whose Jobs and
+   * services stay where they are until they execute again or end. The namespaces of any other
+   * service run go.
    */
   restored(runs: Run[]): void {
+    for (const run of runs.filter((candidate) => candidate.state === 'queued')) {
+      try {
+        this.resuming.add(run, this.holds(run) ? getVolumeScope(run) : undefined)
+      } catch (e) {
+        // its objects are not kept from a sweep, the run does not start for nothing
+        this.log?.(`what run ${run.id} left on the cluster is not kept for it: ${getErrorMessage(e)}`)
+      }
+    }
     if (this.keepServiceRuns) {
-      for (const run of runs.filter((candidate) => candidate.up)) {
+      for (const run of runs.filter((candidate) => candidate.up && candidate.state !== 'queued')) {
         const namespace = getServiceRunNamespace(this.config.backend.namespacePrefix, run.id)
         this.asleep.add(namespace)
         this.enqueue(namespace, () =>
@@ -482,26 +582,55 @@ export class KubernetesExecutor implements RunExecutor {
     }
   }
 
-  // The runs of a scope share its kept claims, which one of them may change at a time:
-  // what a task finds in one is what the last run left there. Without kept claims, runs
-  // share no object and nothing is held.
-  exclusive(run: Run): string | undefined {
+  // The runs of a scope share the kept claim of each task, which one of them may change at a
+  // time: what a task finds in it is what the last run left there. Two runs of a scope go
+  // side by side when they have no task in common, and a run that mounts no kept claim holds
+  // nothing. Without kept claims, runs share no object and nothing is held.
+  excludes(run: Run, other: Run): boolean {
+    const held = this.holds(run)
+    const theirs = this.holds(other)
+    if (!held || !theirs || held.scope !== theirs.scope) {
+      return false
+    }
+    if (!held.tasks || !theirs.tasks) {
+      return true
+    }
+    const tasks = new Set(theirs.tasks)
+    return held.tasks.some((task) => tasks.has(task))
+  }
+
+  // The kept claims a run mounts: its scope in the caller's namespace and the tasks of the
+  // claims (getKeptClaimTasks), all of the scope's for a run without a plan. Nothing for a
+  // run that mounts none.
+  private holds(run: Run): { scope: string; tasks: string[] | null } | undefined {
     if (this.keep === 0 || run.up) {
       return undefined
     }
-    return `${getCallerNamespace(this.config.backend.namespacePrefix, run.owner)}/${getVolumeScope(run)}`
+    const tasks = getKeptClaimTasks(run)
+    if (tasks?.length === 0) {
+      return undefined
+    }
+    return {
+      scope: `${getCallerNamespace(this.config.backend.namespacePrefix, run.owner)}/${getVolumeScope(run)}`,
+      tasks,
+    }
   }
 
-  // The scopes of the runs that execute in the namespace, but `except`'s: their kept claims
-  // are theirs to mount and stay. A server that keeps none mounts none.
+  // The scopes of the runs that execute in the namespace and mount kept claims, but
+  // `except`'s: their kept claims are theirs to mount and stay. A server that keeps none
+  // mounts none.
   private scopesInUse(namespace: string, except?: string): Set<string> {
     if (this.keep === 0) {
       return new Set()
     }
     return new Set(
-      [...(this.active.get(namespace) ?? new Map<string, string>()).entries()]
-        .filter(([label]) => label !== except)
-        .map(([, scope]) => scope)
+      [
+        ...(this.active.get(namespace) ?? new Map<string, string | undefined>()).entries(),
+        // a run that resumes mounts them again
+        ...this.resuming.scopes(namespace),
+      ]
+        .filter(([label, scope]) => label !== except && scope !== undefined)
+        .map(([, scope]) => scope as string)
     )
   }
 
@@ -532,6 +661,9 @@ export class KubernetesExecutor implements RunExecutor {
           }
           this.serviceRuns.set(namespace, (this.serviceRuns.get(namespace) ?? 0) + 1)
           this.asleep.delete(namespace)
+          // its execution holds the namespace now, and its release removes it
+          this.resuming.forget(run)
+          this.placed.add(run.id)
           this.sweepServiceRuns()
           const up = run.up
           // after what a stop of its sleep left in it went (see restored)
@@ -547,8 +679,10 @@ export class KubernetesExecutor implements RunExecutor {
               quota: this.config.runs.up.quota,
             })
           })
+          // its pods take room the callers can't borrow
+          await this.quotas?.serviceRun(namespace, this.config.runs.up.quota ?? this.config.backend.quota)
           context.emit({ type: 'log', task: 'hammerkit', stream: 'stdout', text: `runs in the namespace ${namespace}` })
-          return { kubernetes: this.environmentOf(run, namespace), env: this.access.env }
+          return { kubernetes: this.environmentOf(run, namespace, context), env: this.access.env }
         }
         const label = getRunLabelValue(run.id)
         let capabilitiesProblem: string | undefined
@@ -561,7 +695,9 @@ export class KubernetesExecutor implements RunExecutor {
           // release failed: the objects of a run that does not execute. One that starts
           // after this waits for it here before it makes any.
           if (!this.tidy.has(namespace)) {
-            const running = [...new Set([label, ...(this.active.get(namespace)?.keys() ?? [])])]
+            const running = [
+              ...new Set([label, ...(this.active.get(namespace)?.keys() ?? []), ...this.resuming.labels(namespace)]),
+            ]
             await removeRunObjects(
               this.instance,
               namespace,
@@ -582,9 +718,13 @@ export class KubernetesExecutor implements RunExecutor {
           }
         })
         this.sweepLeftClaims()
+        // the quota of the caller, and of the callers it borrows from or lends to, before its
+        // tasks run
+        await this.quotas?.apply(namespace)
         context.emit({ type: 'log', task: 'hammerkit', stream: 'stdout', text: `runs in the namespace ${namespace}` })
+        this.placed.add(run.id)
         return {
-          kubernetes: this.environmentOf(run, namespace, work, capabilitiesProblem),
+          kubernetes: this.environmentOf(run, namespace, context, work, capabilitiesProblem),
           env: this.access.env,
         }
       },
@@ -618,38 +758,39 @@ export class KubernetesExecutor implements RunExecutor {
               this.serviceRuns.set(namespace, executions)
             } else {
               this.serviceRuns.delete(namespace)
+              await this.quotas
+                ?.serviceRunEnded(namespace)
+                .catch((e) => this.log?.(`the quotas could not be worked out again: ${getErrorMessage(e)}`))
             }
           }
           return
         }
-        try {
-          const selector = `${RUN_LABEL}=${getRunLabelValue(run.id)}`
-          await removeRunObjects(this.instance, namespace, selector, RELEASE_TIMEOUT)
-        } catch (e) {
-          // the next run removes what is left
-          this.tidy.delete(namespace)
-          context.emit({
-            type: 'log',
-            task: 'hammerkit',
-            stream: 'stderr',
-            text: `what the run made in ${namespace} could not be removed: ${getErrorMessage(e)}`,
-          })
-        }
-        if (this.keep > 0) {
-          try {
-            await expireKeptClaims(this.instance, namespace, getRunLabelValue(run.id), new Date(Date.now() + this.keep))
-          } catch (e) {
-            // without an expiry, the next look at the namespace removes them
-            context.emit({
-              type: 'log',
-              task: 'hammerkit',
-              stream: 'stderr',
-              text: `the claims the run kept in ${namespace} could not be given their expiry: ${getErrorMessage(e)}`,
-            })
-          }
-          this.sweepLater(namespace, this.keep)
-        }
+        await this.removeRun(run, namespace, (text) =>
+          context.emit({ type: 'log', task: 'hammerkit', stream: 'stderr', text })
+        )
       },
+    }
+  }
+
+  // The end of a run of tasks: what it made in the caller's namespace goes, but for the claims
+  // it keeps, which expire from now
+  private async removeRun(run: Run, namespace: string, say: (text: string) => void): Promise<void> {
+    try {
+      const selector = `${RUN_LABEL}=${getRunLabelValue(run.id)}`
+      await removeRunObjects(this.instance, namespace, selector, RELEASE_TIMEOUT)
+    } catch (e) {
+      // the next run removes what is left
+      this.tidy.delete(namespace)
+      say(`what the run made in ${namespace} could not be removed: ${getErrorMessage(e)}`)
+    }
+    if (this.keep > 0) {
+      try {
+        await expireKeptClaims(this.instance, namespace, getRunLabelValue(run.id), new Date(Date.now() + this.keep))
+      } catch (e) {
+        // without an expiry, the next look at the namespace removes them
+        say(`the claims the run kept in ${namespace} could not be given their expiry: ${getErrorMessage(e)}`)
+      }
+      this.sweepLater(namespace, this.keep)
     }
   }
 
@@ -657,6 +798,7 @@ export class KubernetesExecutor implements RunExecutor {
   private environmentOf(
     run: Run,
     namespace: string,
+    context: Pick<RunContext, 'resumed'>,
     work?: { root: string; claim?: SandboxClaim },
     capabilitiesProblem?: string
   ): WorkKubernetesEnvironment {
@@ -686,7 +828,11 @@ export class KubernetesExecutor implements RunExecutor {
         // the claims of a service run go with its namespace
         ...(this.keep > 0 && !run.up ? { volumeScope: getVolumeScope(run) } : {}),
         ...(run.up ? { serviceRun: true as const } : {}),
+        // the class of the run's pods (`backend.priorityClasses`), none when it has none
+        ...(run.priorityClass ? { priorityClass: run.priorityClass } : {}),
         ...(openGate ? { openGate } : {}),
+        // what the execution before a restart left, its tasks and services take over
+        ...(context.resumed ? { resumed: { logs: context.resumed.logs } } : {}),
         ...(backend.capabilities
           ? {
               capabilities: {
@@ -719,6 +865,7 @@ export class KubernetesExecutor implements RunExecutor {
             isCallerNamespace(this.config.backend.namespacePrefix, name) &&
             !this.serviceRuns.has(name) &&
             !this.asleep.has(name) &&
+            !this.resuming.keeps(name) &&
             !namespace.metadata?.deletionTimestamp
           ) {
             this.log?.(`removing the namespace ${name} of a service run from before the server started`)
@@ -788,6 +935,62 @@ export class KubernetesExecutor implements RunExecutor {
   }
 }
 
+// What the runs that resume after a restart left on the cluster, which the sweeps leave: the
+// namespaces of service runs, and per caller namespace the runs by run label, with the volume
+// scope of the kept claims they mount
+class ResumingRuns {
+  private readonly serviceRuns = new Set<string>()
+  private readonly runs = new Map<string, Map<string, string | undefined>>()
+
+  constructor(
+    private readonly prefix: string,
+    private readonly namespaceOf: (run: Run) => string
+  ) {}
+
+  add(run: Run, scope: string | undefined): void {
+    if (run.up) {
+      this.serviceRuns.add(this.namespaceOf(run))
+      return
+    }
+    const namespace = getCallerNamespace(this.prefix, run.owner)
+    const runs = this.runs.get(namespace) ?? new Map<string, string | undefined>()
+    runs.set(getRunLabelValue(run.id), scope)
+    this.runs.set(namespace, runs)
+  }
+
+  has(run: Run): boolean {
+    return run.up
+      ? this.serviceRuns.has(this.namespaceOf(run))
+      : !!this.runs.get(getCallerNamespace(this.prefix, run.owner))?.has(getRunLabelValue(run.id))
+  }
+
+  forget(run: Run): void {
+    if (run.up) {
+      this.serviceRuns.delete(this.namespaceOf(run))
+      return
+    }
+    const namespace = getCallerNamespace(this.prefix, run.owner)
+    const runs = this.runs.get(namespace)
+    runs?.delete(getRunLabelValue(run.id))
+    if (runs?.size === 0) {
+      this.runs.delete(namespace)
+    }
+  }
+
+  // whether the namespace of a service run is kept for it
+  keeps(namespace: string): boolean {
+    return this.serviceRuns.has(namespace)
+  }
+
+  labels(namespace: string): string[] {
+    return [...(this.runs.get(namespace)?.keys() ?? [])]
+  }
+
+  scopes(namespace: string): [string, string | undefined][] {
+    return [...(this.runs.get(namespace)?.entries() ?? [])]
+  }
+}
+
 const ENFORCE_LABEL = 'pod-security.kubernetes.io/enforce'
 const AUDIT_LABEL = 'pod-security.kubernetes.io/audit'
 
@@ -849,6 +1052,22 @@ export function getPrivilegedNamespaceProblem(
   )
 }
 
+// The tasks of a run whose kept claims it mounts, by name: each container task of its plan,
+// which mounts its own claim, while the tasks that depend on it and the services that mount its
+// outputs mount it too (they have it in their plan). Another task has none: an aggregate, or a
+// local task on a server that allows them. A kept claim is named after its task
+// (getClaimName), so two runs with no task in common mount no claim in common, whatever
+// their tasks are. Null for a run without a plan (submitted by a version that recorded none).
+export function getKeptClaimTasks(run: Pick<Run, 'plan'>): string[] | null {
+  if (!run.plan) {
+    return null
+  }
+  return Object.entries(run.plan)
+    .filter(([, task]) => task.kind === 'task' && task.runtime === 'docker')
+    .map(([name]) => name)
+    .sort()
+}
+
 // What may mount a claim a run kept: the runs of the same branch or tag of a repository,
 // which share its cache, so that the runs of two branches go side by side and the runs of one find what
 // the last one left; on a sandbox the runs of that sandbox only, whose claim is on the same
@@ -866,6 +1085,23 @@ export function getVolumeScope(run: Run): string {
     return `ref-${createHash('sha256').update(key).digest('hex').slice(0, 24)}`
   }
   return cacheNamespace(run)
+}
+
+function getPolicyMetadata(namespace: string) {
+  return {
+    name: POLICY_NAME,
+    namespace,
+    annotations: { 'hammerkit.dev/version': getVersion() },
+    labels: { [MANAGED_LABEL]: 'true' },
+  }
+}
+
+// The ResourceQuota of a namespace of the server
+export function getNamespaceQuota(
+  namespace: string,
+  hard: Record<string, string>
+): V1ResourceQuota & KubernetesObjectHeader {
+  return { apiVersion: 'v1', kind: 'ResourceQuota', metadata: getPolicyMetadata(namespace), spec: { hard } }
 }
 
 /**
@@ -963,18 +1199,9 @@ export class CallerNamespaces {
     ]) {
       await replace(this.instance, policy)
     }
-    const metadata = {
-      name: POLICY_NAME,
-      namespace,
-      annotations: { 'hammerkit.dev/version': getVersion() },
-      labels: { [MANAGED_LABEL]: 'true' },
-    }
-    const quota: V1ResourceQuota & KubernetesObjectHeader = {
-      apiVersion: 'v1',
-      kind: 'ResourceQuota',
-      metadata,
-      spec: { hard: serviceRun?.quota ?? backend.quota },
-    }
+    const metadata = getPolicyMetadata(namespace)
+    const hard = serviceRun?.quota ?? backend.quota
+    const quota = getNamespaceQuota(namespace, hard ?? {})
     const defaults = backend.defaultResources
     const limits: V1LimitRange & KubernetesObjectHeader = {
       apiVersion: 'v1',
@@ -990,10 +1217,21 @@ export class CallerNamespaces {
         ],
       },
     }
-    for (const [object, wanted] of [
-      [quota, !!(serviceRun?.quota ?? backend.quota)],
+    // a caller who may borrow has the quota the server works out for them (BorrowedQuotas),
+    // written once the namespace is there: here it is made with the share, never replaced
+    const borrows = !!backend.maxQuota && !serviceRun
+    if (borrows) {
+      await this.instance.objectApi.create(quota).catch((e) => {
+        if (statusCodeOf(e) !== 409) {
+          throw e
+        }
+      })
+    }
+    const objects: [(V1ResourceQuota | V1LimitRange) & KubernetesObjectHeader, boolean][] = [
+      ...(borrows ? [] : [[quota, !!hard] as [typeof quota, boolean]]),
       [limits, !!defaults],
-    ] as const) {
+    ]
+    for (const [object, wanted] of objects) {
       if (wanted) {
         await replace(this.instance, object)
       } else {

@@ -10,8 +10,8 @@ import { defineConfig } from 'vitest/config'
 // `mode` branch, which keeps CI's split unit/integration jobs intact. Integration
 // mode is a superset of unit mode. In CI the ubuntu jobs run the whole suite in three
 // parts (see test:docker and test:kubernetes in .hammerkit.yaml): the unit specs in
-// unit mode, the docker and the cluster specs in integration mode; Codacy gets the
-// three lcov reports. The windows job's unit-mode run is not uploaded.
+// unit mode, the docker and the cluster specs in integration mode; CI keeps the three
+// lcov reports as artifacts. The windows job's unit-mode run is not uploaded.
 export default defineConfig(({ mode }) => {
   const integration = mode === 'integration'
   return {
@@ -36,12 +36,12 @@ export default defineConfig(({ mode }) => {
         ? ['**/node_modules/**']
         : ['**/node_modules/**', 'src/testing/integration/**', 'src/docker/package.spec.ts', 'src/program.spec.ts'],
       // Integration only: remove leftover containers/namespaces from a prior
-      // (possibly interrupted) run before starting — see the header of
-      // scripts/integration-clean.js — and cap parallelism to 2 forks, since the
+      // (possibly interrupted) run before starting, never those of a run still going — see the header of
+      // src/testing/integration-clean.ts — and cap parallelism to 2 forks, since the
       // CI runner shares one docker daemon and one k8s cluster.
       ...(integration
         ? {
-            globalSetup: ['./scripts/integration-clean.js'],
+            globalSetup: ['./src/testing/integration-clean.ts'],
             pool: 'forks',
             poolOptions: { forks: { maxForks: 2, minForks: 1 } },
           }
@@ -49,7 +49,7 @@ export default defineConfig(({ mode }) => {
       reporters: process.env.GITHUB_ACTIONS ? ['default', 'github-actions'] : ['default'],
       coverage: {
         // istanbul (not v8) keeps the line/branch numbers comparable to the old
-        // ts-jest report and produces the lcov that Codacy ingests.
+        // ts-jest report and produces the lcov that CI keeps as an artifact.
         provider: 'istanbul',
         enabled: true,
         include: ['src/**'],
@@ -58,7 +58,7 @@ export default defineConfig(({ mode }) => {
         exclude: ['src/testing/**', 'src/index.ts', '**/*.spec.ts', '**/*.d.ts'],
         reporter: integration ? ['lcov'] : ['json', 'html', 'lcov'],
         // CI passes a directory per part of the suite (coverage/docker-unit,
-        // coverage/docker, coverage/kubernetes), whose lcov reports go to Codacy;
+        // coverage/docker, coverage/kubernetes), whose lcov reports CI keeps as artifacts;
         // the windows job writes here and is not uploaded.
         reportsDirectory: 'coverage',
       },

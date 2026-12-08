@@ -1,4 +1,4 @@
-import { ExecuteOptions, WorkRuntime } from '../runtime/runtime'
+import { ArchiveOptions, ArchiveWritten, ExecuteOptions, WorkRuntime } from '../runtime/runtime'
 import { getRunLabels } from '../docker/run-labels'
 import { clearContainerDirectory, convertToPosixPath, getContainerCli } from '../executer/execute-docker'
 import { ContainerWorkService } from './work-service'
@@ -21,6 +21,7 @@ import { extractOutput, packArchive } from '../utils/tar'
 import { getVolumeName } from './utils/plan-work-volume'
 import { WorkDockerEnvironment } from './work-environment'
 import { getWorkInstanceId } from './work-instance-id'
+import { getLegacyServiceItem } from './work-service-id'
 import { Readable } from 'stream'
 import { getServiceDefinitionHash } from './service-definition'
 import { getBuildKitVolumeName } from './image-build'
@@ -61,8 +62,8 @@ export function dockerTaskRuntime(
       await removeContainerTaskState(environment, task)
       await restoreContainer(docker, environment, task, path)
     },
-    async archive(environment: Environment, path: string): Promise<void> {
-      await archiveContainer(docker, environment, task, path)
+    async archive(environment: Environment, path: string, options: ArchiveOptions = {}): Promise<ArchiveWritten[]> {
+      return archiveContainer(docker, environment, task, path, options.only)
     },
     async stop(): Promise<void> {
       const containers = await docker.listContainers({
@@ -237,6 +238,7 @@ export function dockerServiceRuntime(
   const docker = getContainerCli(workEnvironment)
   return {
     async initialize(state: State<ServiceState>): Promise<void> {
+      await removeLegacyService(docker, service)
       const currentServices = await docker.listContainers({
         filters: {
           label: [`hammerkit-id=${getWorkInstanceId(service)}`],
@@ -308,8 +310,8 @@ export function dockerServiceRuntime(
     async restore(environment: Environment, path: string): Promise<void> {
       await restoreContainer(docker, environment, service, path)
     },
-    async archive(environment: Environment, path: string): Promise<void> {
-      await archiveContainer(docker, environment, service, path)
+    async archive(environment: Environment, path: string): Promise<ArchiveWritten[]> {
+      return archiveContainer(docker, environment, service, path)
     },
     async currentStateKey(): Promise<string | null> {
       const containers = await docker.listContainers({
@@ -332,20 +334,43 @@ export function dockerServiceRuntime(
   }
 }
 
+// A service an earlier version started, labeled with the id it had then: it goes with its
+// network and secrets, and is recreated under its own id (getLegacyServiceItem).
+export async function removeLegacyService(docker: Dockerode, service: WorkItem<ContainerWorkService>): Promise<void> {
+  const legacy = getLegacyServiceItem(service)
+  const containers = await docker.listContainers({
+    all: true,
+    filters: {
+      label: [`hammerkit-id=${getWorkInstanceId(legacy)}`, 'hammerkit-type=service'],
+    },
+  })
+  if (containers.length === 0) {
+    return
+  }
+  service.status.write('info', `${service.name} was started by an earlier version of hammerkit, recreating it`)
+  for (const container of containers) {
+    await removeContainer(docker.getContainer(container.Id))
+  }
+  await removeItemNetworks(docker, legacy)
+  await removeContainerSecrets(getWorkInstanceId(legacy))
+}
+
 async function archiveContainer(
   docker: Dockerode,
   environment: Environment,
   item: WorkItem<ContainerWorkTask | ContainerWorkService>,
-  path: string
-) {
+  path: string,
+  only?: string[]
+): Promise<ArchiveWritten[]> {
   await refuseHostLinks(item, environment)
+  const written: ArchiveWritten[] = []
   await usingContainer(docker, item, getCacheHelperOptions(item, environment), async (container) => {
     const hostFiles = new Set(
       item.data.type === 'container-task'
         ? item.data.generates.filter((g) => !g.inherited && g.isFile).map((g) => g.path)
         : []
     )
-    for (const generatedArchive of getArchivePaths(item.data, path)) {
+    for (const generatedArchive of getArchivePaths(item.data, path, only)) {
       // a file output is a bind mount of a host file, so archive it from the host
       const readable = hostFiles.has(generatedArchive.path)
         ? Readable.from(packArchive({ cwd: dirname(generatedArchive.path) }, [basename(generatedArchive.path)]))
@@ -354,6 +379,9 @@ async function archiveContainer(
           })
 
       await environment.file.writeStream(generatedArchive.filename, readable)
+      // what the container archives at a path is the entries of the path's folder, by its name
+      written.push({ filename: generatedArchive.filename, root: dirname(generatedArchive.path) })
     }
   })
+  return written
 }

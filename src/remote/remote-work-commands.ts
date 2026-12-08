@@ -1,8 +1,7 @@
 import { Command, InvalidArgumentError, Option } from 'commander'
 import colors from 'colors'
 import { Environment } from '../executer/environment'
-import { getTokenSource } from './token-source'
-import { HostServer, RegisteredServer } from './host-config'
+import { RegisteredServer } from './host-config'
 import { collectBundle } from './collect-bundle'
 import { Annotations, Bundle, hashBundle, HASH_PATTERN } from './bundle'
 import { applyAnnotations, CheckoutHead, collectAnnotations, readCheckout } from './annotations'
@@ -13,17 +12,27 @@ import {
   FINAL_RUN_STATES,
   followRun,
   getMoveTarget,
+  downloadRunArtifact,
   getRun,
+  getRunArtifacts,
+  getServerConnection,
+  lookupChecks,
   readRunLog,
+  RunArtifacts,
+  SandboxClientError,
   ServerConnection,
   submitRun,
   SubmittedRun,
 } from '../harness/sandbox-client'
 import type { LogLine } from '../server/run-logs'
-import { formatDuration } from '../utils/units'
+import { formatDuration, formatSize } from '../utils/units'
 import type { Run } from '../server/runs'
 import { parseEndpoint, parsePublicPath } from '../harness/service-tools'
-import { dirname } from 'path'
+import { showUrl } from '../harness/reconnect'
+import { dirname, join, posix, resolve } from 'path'
+import { mkdir, mkdtemp, rm } from 'fs/promises'
+import { tmpdir } from 'os'
+import { extractOutput } from '../utils/tar'
 import { getCheckKeys } from '../optimizer/check-keys'
 import type { ListedRun, Overview } from '../server/overview'
 import {
@@ -36,6 +45,7 @@ import {
 import { ranMs, roughly, TaskStats, waitedMs } from '../server/timings'
 import type { Capacity } from '../server/capacity'
 import { isYes } from '../utils/terminal-prompt'
+import { isRelativePath } from '../utils/project-path'
 
 export interface WorkCommandContext {
   environment: Environment
@@ -116,7 +126,7 @@ interface ProposalView {
   state: string
   proposedBy: { iss: string; sub: string }
   createdAt: string
-  expiresAt: string
+  expiresAt?: string
   decidedBy?: { sub: string }
   reason?: string
   tasks: string[]
@@ -146,7 +156,7 @@ export interface ApprovalView {
     clean?: boolean
   }
   options: Record<string, unknown>
-  approvals?: { account: string; expiresAt: string; approvedBy?: { sub: string } }[]
+  approvals?: { account: string; expiresAt?: string; approvedBy?: { sub: string } }[]
   plan?: Record<string, PlanView>
   state: string
 }
@@ -319,8 +329,18 @@ export function describeApproval(run: ApprovalView): string[] {
         }`
     ),
     ...flagLines(run),
-    `  decide before ${printable(run.approvals?.[0]?.expiresAt ?? '-')}`,
+    `  ${decideDue(run.approvals?.[0]?.expiresAt)}`,
   ]
+}
+
+// When a decision is due, or that there is no time limit to make it in.
+export function decideBefore(expiresAt?: string): string {
+  return expiresAt ? `before ${printable(expiresAt)}` : 'with no time limit'
+}
+
+// What a decision is due by, as a line of its own.
+export function decideDue(expiresAt?: string): string {
+  return expiresAt ? `decide before ${printable(expiresAt)}` : 'no time limit to decide'
 }
 
 // What to look at first, one line.
@@ -359,6 +379,107 @@ export function describePlan(plan: Record<string, PlanView>): string[] {
     ...(entry.generates.length > 0 ? [`    generates: ${entry.generates.map(printable).join(', ')}`] : []),
     ...(entry.capAdd?.length ? [`    capAdd: ${entry.capAdd.map(printable).join(', ')}`] : []),
   ])
+}
+
+// A path in the project, as the server names an output: relative, `/` separated, no `.` or
+// `..` in it. A file is written at it.
+export function isProjectPath(path: string): boolean {
+  return isRelativePath(path, 4096)
+}
+
+// `--path` as written: `./app/screenshots/` is `app/screenshots`
+function projectPath(value: string): string {
+  const path = posix
+    .normalize(value.replace(/\\/g, '/'))
+    .replace(/^(\.\/)+/, '')
+    .replace(/\/+$/, '')
+  if (!isProjectPath(path)) {
+    throw new Error('--path is a path in the project, such as app/cypress/screenshots')
+  }
+  return path
+}
+
+type KeptOutput = RunArtifacts['outputs'][number]
+
+// The outputs a server names that are paths in the project: one that is not is written nowhere,
+// whatever the server says of it.
+export function keptProjectOutputs(outputs: KeptOutput[]): KeptOutput[] {
+  return outputs.filter((output) => isProjectPath(output.path))
+}
+
+/**
+ * The outputs `remote artifacts` takes, each with what of it: of one task, and the output at a
+ * path, the outputs below it, or the files below it of the output it is in.
+ */
+export function selectArtifacts(
+  outputs: KeptOutput[],
+  options: { task?: string; path?: string }
+): { output: KeptOutput; below: string }[] {
+  return outputs
+    .filter((output) => options.task === undefined || output.task === options.task)
+    .flatMap((output) => {
+      const path = options.path
+      if (path === undefined || output.path.startsWith(`${path}/`)) {
+        return [{ output, below: output.path }]
+      }
+      return path === output.path || path.startsWith(`${output.path}/`) ? [{ output, below: path }] : []
+    })
+}
+
+// Writes the chosen outputs into `out`, each at its paths in the project. Only entries of the
+// output, or of the path asked for, are written, and no link out of them: the archives come
+// from a server.
+async function downloadArtifacts(
+  connection: ServerConnection,
+  id: string,
+  chosen: { output: KeptOutput; below: string }[],
+  out: string,
+  write: (line: string) => void
+): Promise<void> {
+  const staging = await mkdtemp(join(tmpdir(), 'hammerkit-artifacts-'))
+  try {
+    await mkdir(out, { recursive: true })
+    for (const { output, below } of chosen) {
+      const file = join(staging, `${output.id}.tgz`)
+      await downloadRunArtifact(connection, id, output.id, file)
+      await extractOutput(file, out, below, true)
+      write(`${printable(below)} of ${printable(output.task)} -> ${join(out, below)}`)
+    }
+  } finally {
+    await rm(staging, { recursive: true, force: true })
+  }
+}
+
+export function describeArtifacts(
+  id: string,
+  serverName: string,
+  kept: Omit<RunArtifacts, 'outputs'>,
+  outputs: KeptOutput[]
+): string[] {
+  const left = kept.left.map(
+    (output) => `did not keep ${printable(output.path)} of ${printable(output.task)}: ${printable(output.reason)}`
+  )
+  if (outputs.length === 0) {
+    return [
+      `${printable(id)} on ${serverName} kept no outputs${kept.reason ? `: ${printable(kept.reason)}` : ''}`,
+      ...left,
+    ]
+  }
+  const tasks = Math.max(...outputs.map((output) => printable(output.task).length))
+  const paths = Math.max(...outputs.map((output) => printable(output.path).length))
+  return [
+    `${printable(id)} on ${serverName} kept ${outputs.length} ${
+      outputs.length === 1 ? 'output' : 'outputs'
+    }, until ${printable(kept.expiresAt ?? '-')}:`,
+    ...outputs.map(
+      (output) =>
+        `  ${printable(output.task).padEnd(tasks)}  ${printable(output.path).padEnd(paths)}  ${formatSize(
+          output.bytes
+        )}`
+    ),
+    ...left,
+    `download them with: hammerkit remote artifacts ${printable(id)} --out <dir>`,
+  ]
 }
 
 // The ref of a detached checkout: the one branch or tag of origin at its commit. The server
@@ -402,6 +523,15 @@ function describeMissingRef(
   )
 }
 
+// A call the server refused, said as `callServer` says it: by the server and what it answered
+function describeRefusal(url: string, e: unknown): unknown {
+  if (!(e instanceof SandboxClientError) || e.status === undefined || e.status === 401) {
+    return e
+  }
+  const said = e.message.startsWith(`${showUrl(url)} answered`) ? '' : `: ${printable(e.message)}`
+  return new ServerError(`${showUrl(url)} answered ${e.status}${said}`, e.status)
+}
+
 export function registerWorkCommands(remote: Command, context: WorkCommandContext): void {
   const { environment, buildFile, getServer, guarded, passthrough, fail } = context
 
@@ -428,25 +558,25 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
     return { type: 'ref', repo, ref, ...(commit ? { commit } : {}) }
   }
 
+  // the server to call: its token is read for each call, a CI job or an agent brings its own, a
+  // person signs in
   const connect = async (name: string | undefined, how?: string) => {
     const chosen = await getServer(name, how)
-    // a CI job or an agent brings its own token, a person signs in
-    const token = await getTokenSource(environment, chosen.name, chosen.server).token()
-    return { ...chosen, token }
+    return { ...chosen, connection: getServerConnection(environment, chosen.name, chosen.server) }
   }
 
   // publishes the bundle with where it comes from and says what it is now: published,
   // already published, or only proposed
   const publishBundle = async (
     serverName: string,
-    server: RegisteredServer,
-    token: string,
+    connection: ServerConnection,
     bundle: Bundle,
     annotations: Annotations
   ): Promise<{ version: PublishedVersion; proposed: boolean }> => {
-    const answer = await callServer<PublishedVersion>(server, token, 'POST', '/v1/definitions', {
-      ...bundle,
-      annotations,
+    // what is published already changes nothing and is said so: sent again, it is the same
+    const answer = await callServer<PublishedVersion>(connection, 'POST', '/v1/definitions', {
+      body: { ...bundle, annotations },
+      repeat: 'always',
     })
     const version = answer.body
     const files = Object.keys(bundle.files).length
@@ -470,20 +600,22 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
     }
     if (proposed) {
       environment.stdout.write(
-        `it can not run before somebody who may publish approves it, until ${printable(version.expiresAt)}\n`
+        `it can not run before somebody who may publish approves it, ${decideBefore(version.expiresAt)}\n`
       )
     }
     return { version, proposed }
   }
 
   // what publishing the bundle would do, undefined from a server that can't say (before 2.0)
-  const planBundle = async (
-    server: RegisteredServer,
-    token: string,
-    bundle: Bundle
-  ): Promise<PlannedVersion | undefined> => {
+  const planBundle = async (connection: ServerConnection, bundle: Bundle): Promise<PlannedVersion | undefined> => {
     try {
-      return (await callServer<PlannedVersion>(server, token, 'POST', '/v1/definitions/plan', bundle)).body
+      // a plan stores nothing, so it is sent again as often as the server does not answer
+      return (
+        await callServer<PlannedVersion>(connection, 'POST', '/v1/definitions/plan', {
+          body: bundle,
+          repeat: 'always',
+        })
+      ).body
     } catch (e) {
       if (e instanceof ServerError && e.status === 404) {
         return undefined
@@ -526,12 +658,12 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
   // terminal says so. Without a terminal and without --publish the run fails and says how
   // to publish it, so CI never waits on a question.
   const submitPublishing = async (
-    target: { serverName: string; server: RegisteredServer; connection: ServerConnection },
+    target: { serverName: string; connection: ServerConnection },
     request: { definition: string; [key: string]: unknown },
     local: Bundle | undefined,
     publish: boolean
   ): Promise<SubmittedRun> => {
-    const { serverName, server, connection } = target
+    const { serverName, connection } = target
     try {
       return await submitRun(connection, request)
     } catch (e) {
@@ -542,7 +674,6 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
     }
     const definition = request.definition
     const notPublished = `the build file here is not published on ${serverName} (${definition})`
-    const token = await connection.token()
     if (!publish) {
       if (!environment.prompt) {
         throw new Error(
@@ -551,7 +682,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
       }
       // a server before 2.0 can't say what publishing would do: it is asked all the same,
       // and refuses then what the caller may not do
-      const planned = await planBundle(server, token, local)
+      const planned = await planBundle(connection, local)
       if (planned && planned.outcome === null) {
         throw new Error(
           `${notPublished}, and you may only run published build files (builds: run): ` +
@@ -581,7 +712,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
       }
     }
     const annotations = await collectAnnotations(buildFile, Object.keys(local.files))
-    const { version, proposed } = await publishBundle(serverName, server, token, local, annotations).catch((e) => {
+    const { version, proposed } = await publishBundle(serverName, connection, local, annotations).catch((e) => {
       throw e instanceof ServerError && e.status === 403 ? new Error(`${notPublished}, ${e.message}`) : e
     })
     if (version.hash !== definition) {
@@ -617,14 +748,15 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
       guarded('Remote publish was not successful', async (name: string | undefined, options) => {
         const bundle = await collectBundle(buildFile, environment)
         if (options.dryRun) {
-          const { name: serverName, server, token } = await connect(name)
-          const answer = await callServer<PlannedVersion>(server, token, 'POST', '/v1/definitions/plan', bundle).catch(
-            (e) => {
-              throw e instanceof ServerError && e.status === 404
-                ? new Error(`${serverName} can't check a build file without publishing it, it needs hammerkit 2.0`)
-                : e
-            }
-          )
+          const { name: serverName, connection } = await connect(name)
+          const answer = await callServer<PlannedVersion>(connection, 'POST', '/v1/definitions/plan', {
+            body: bundle,
+            repeat: 'always',
+          }).catch((e) => {
+            throw e instanceof ServerError && e.status === 404
+              ? new Error(`${serverName} can't check a build file without publishing it, it needs hammerkit 2.0`)
+              : e
+          })
           const planned = answer.body
           const files = Object.keys(bundle.files).length
           environment.stdout.write(
@@ -641,8 +773,8 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
           await collectAnnotations(buildFile, Object.keys(bundle.files)),
           options.annotation ?? []
         )
-        const { name: serverName, server, token } = await connect(name)
-        await publishBundle(serverName, server, token, bundle, annotations)
+        const { name: serverName, connection } = await connect(name)
+        await publishBundle(serverName, connection, bundle, annotations)
       })
     )
 
@@ -703,7 +835,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
         const source = await refSource(options)
         const ref = source.ref
         const { name: serverName, server } = await getServer(options.server, 'with --server <name>')
-        const connection: ServerConnection = { url: server.url, ...getTokenSource(environment, serverName, server) }
+        const connection = getServerConnection(environment, serverName, server)
         const runOptions: { [key: string]: unknown } = {}
         for (const key of ['env', 'cache', 'timeout', 'maxTimeout']) {
           if (options[key] !== undefined) {
@@ -714,7 +846,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
           runOptions.args = passthrough
         }
         const submitted = await submitPublishing(
-          { serverName, server, connection },
+          { serverName, connection },
           { definition, tasks, source, options: runOptions },
           local,
           !!options.publish
@@ -740,7 +872,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
           onWaiting: (run) => {
             for (const approval of run.approvals ?? []) {
               environment.stdout.write(
-                `waiting until somebody who uses ${printable(approval.account)} approves it, before ${printable(
+                `waiting until somebody who uses ${printable(approval.account)} approves it, ${decideBefore(
                   approval.expiresAt
                 )}: hammerkit remote approve ${printable(run.id)}\n`
               )
@@ -789,7 +921,8 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
       new Option(
         '--public-path <run:service:port=paths>',
         'paths of an endpoint that need no sign-in of the server, for an app that signs in on its own, such as ' +
-          'preview:web:8080=/mcp,/.well-known; the run is the --name of this run; may be given more than once'
+          'preview:web:8080=/mcp,/.well-known, or for a service of an included file ' +
+          'tri-205:preview:preview-management:4200=/mcp; the run is the --name of this run; may be given more than once'
       ).argParser(collectOption)
     )
     .addOption(
@@ -846,9 +979,9 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
         const publicPaths = ((options.publicPath ?? []) as string[]).map(parsePublicPath)
         const source = await refSource(options)
         const { name: serverName, server } = await getServer(options.server, 'with --server <name>')
-        const connection: ServerConnection = { url: server.url, ...getTokenSource(environment, serverName, server) }
+        const connection = getServerConnection(environment, serverName, server)
         const submitted = await submitPublishing(
-          { serverName, server, connection },
+          { serverName, connection },
           {
             definition,
             services,
@@ -886,7 +1019,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
           onWaiting: (run) => {
             for (const approval of run.approvals ?? []) {
               environment.stdout.write(
-                `waiting until somebody who uses ${printable(approval.account)} approves it, before ${printable(
+                `waiting until somebody who uses ${printable(approval.account)} approves it, ${decideBefore(
                   approval.expiresAt
                 )}: hammerkit remote approve ${printable(run.id)}\n`
               )
@@ -914,18 +1047,21 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
           )
         }
         if (run.state === 'asleep') {
+          // its addresses stay while it sleeps, and a request to one of them wakes it
           environment.stdout.write(
             `${printable(run.id)} sleeps, at ${printable(
               run.source.type === 'ref' ? run.source.commit : '-'
-            )} when it wakes, until ${printable(run.expiresAt ?? '-')}\n`
+            )} when it wakes, until ${printable(run.expiresAt ?? '-')}${
+              run.up?.endpoints.length ? ', a request to an endpoint wakes it' : ''
+            }\n`
           )
-          return
+        } else {
+          environment.stdout.write(
+            `${printable(run.id)} is up until ${printable(run.expiresAt ?? '-')}${
+              run.up?.sleepTtl ? `, asleep after ${formatDuration(run.up.sleepTtl)} without a request` : ''
+            }\n`
+          )
         }
-        environment.stdout.write(
-          `${printable(run.id)} is up until ${printable(run.expiresAt ?? '-')}${
-            run.up?.sleepTtl ? `, asleep after ${formatDuration(run.up.sleepTtl)} without a request` : ''
-          }\n`
-        )
         for (const endpoint of run.up?.endpoints ?? []) {
           environment.stdout.write(`  ${printable(endpoint.service)}:${endpoint.port}  ${printable(endpoint.url)}\n`)
         }
@@ -945,8 +1081,8 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
     .addOption(new Option('--json', 'print the overview as the server answers it, for scripts and agents'))
     .action(
       guarded('Remote status was not successful', async (name: string | undefined, options) => {
-        const { name: serverName, server, token } = await connect(name)
-        const overview = (await callServer<Overview>(server, token, 'GET', '/v1/overview')).body
+        const { name: serverName, connection } = await connect(name)
+        const overview = (await callServer<Overview>(connection, 'GET', '/v1/overview')).body
         if (options.json) {
           environment.stdout.write(`${JSON.stringify(overview, null, 2)}\n`)
           return
@@ -955,7 +1091,10 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
           environment.stdout.write(`${line}\n`)
         }
         // a server from before /v1/capacity, or one that can not read it, prints without
-        const capacity = await callServer<Capacity>(server, token, 'GET', '/v1/capacity').catch(() => undefined)
+        // best effort, printed after the overview: it is not waited for, the overview is already out
+        const capacity = await callServer<Capacity>(connection, 'GET', '/v1/capacity', { reconnectMs: 0 }).catch(
+          () => undefined
+        )
         if (capacity) {
           for (const line of describeCapacity(capacity.body, true)) {
             environment.stdout.write(`${line}\n`)
@@ -972,8 +1111,8 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
     .addOption(new Option('--json', 'print it as the server answers it'))
     .action(
       guarded('Remote capacity was not successful', async (name: string | undefined, options) => {
-        const { server, token } = await connect(name)
-        const capacity = (await callServer<Capacity>(server, token, 'GET', '/v1/capacity')).body
+        const { connection } = await connect(name)
+        const capacity = (await callServer<Capacity>(connection, 'GET', '/v1/capacity')).body
         if (options.json) {
           environment.stdout.write(`${JSON.stringify(capacity, null, 2)}\n`)
           return
@@ -997,7 +1136,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
     .addOption(new Option('--json', 'print it as the server answers it'))
     .action(
       guarded('Remote tasks was not successful', async (name: string | undefined, options) => {
-        const { name: serverName, server, token } = await connect(name)
+        const { name: serverName, connection } = await connect(name)
         const query = new URLSearchParams({ scope: options.mine ? 'mine' : 'visible' })
         if (options.since) {
           query.set('since', options.since)
@@ -1005,7 +1144,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
         if (options.until) {
           query.set('until', options.until)
         }
-        const { tasks } = (await callServer<{ tasks: TaskStats[] }>(server, token, 'GET', `/v1/tasks?${query}`)).body
+        const { tasks } = (await callServer<{ tasks: TaskStats[] }>(connection, 'GET', `/v1/tasks?${query}`)).body
         if (options.json) {
           environment.stdout.write(`${JSON.stringify(tasks, null, 2)}\n`)
           return
@@ -1030,7 +1169,10 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
     .action(
       guarded('Remote dashboard was not successful', async (name: string | undefined) => {
         const { name: serverName, server } = await getServer(name)
-        const discovery = await getDiscovery(server)
+        const discovery = await getDiscovery(server, {
+          say: (line) => environment.stderr.write(`${line}\n`),
+          signal: environment.abortCtrl.signal,
+        })
         if (!discovery.dashboard) {
           throw new Error(
             `${serverName} has no dashboard: it needs endpoints with a login in its config, see https://hammerkit.dev/docs/remote-compute/status#dashboard`
@@ -1048,18 +1190,12 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
     .addOption(new Option('--ended', 'also the ones that ended, as long as the server keeps them'))
     .action(
       guarded('Remote services was not successful', async (name: string | undefined, options) => {
-        const { name: serverName, server, token } = await connect(name)
+        const { name: serverName, connection } = await connect(name)
         const open = ['awaiting-approval', 'queued', 'running', 'up', 'asleep']
         const states = options.ended ? '' : `&state=${open.join(',')}`
         const runs = keepRuns(
-          (
-            await callServer<{ runs: ListedRun[] }>(
-              server,
-              token,
-              'GET',
-              `/v1/runs?scope=visible&kind=services${states}`
-            )
-          ).body.runs,
+          (await callServer<{ runs: ListedRun[] }>(connection, 'GET', `/v1/runs?scope=visible&kind=services${states}`))
+            .body.runs,
           options.ended ? undefined : open,
           'services'
         )
@@ -1111,10 +1247,10 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
         if (options.services || options.tasks) {
           query.set('kind', options.services ? 'services' : 'tasks')
         }
-        const { name: serverName, server, token } = await connect(name)
+        const { name: serverName, connection } = await connect(name)
         const path = `/v1/runs${query.toString() ? `?${query}` : ''}`
         const runs = keepRuns(
-          (await callServer<{ runs: ListedRun[] }>(server, token, 'GET', path)).body.runs,
+          (await callServer<{ runs: ListedRun[] }>(connection, 'GET', path)).body.runs,
           options.state ? String(options.state).split(',') : undefined,
           options.services ? 'services' : options.tasks ? 'tasks' : undefined
         )
@@ -1161,7 +1297,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
           throw new Error('--follow prints the whole log, leave --tail out')
         }
         const { name: serverName, server } = await getServer(name)
-        const connection: ServerConnection = { url: server.url, ...getTokenSource(environment, serverName, server) }
+        const connection = getServerConnection(environment, serverName, server)
         const found = await getRun(connection, id)
         if (!found) {
           throw new Error(
@@ -1197,6 +1333,59 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
     )
 
   remote
+    .command('artifacts <run> [server]')
+    .description(
+      'list or download the outputs the tasks of a run that ended export (generates with export: true, ' +
+        'or export: always also of a task that failed); none of a run in which anything reads a secret'
+    )
+    .addOption(new Option('--task <name>', 'only the outputs of this task'))
+    .addOption(new Option('--path <path>', 'only the output at this path in the project, or the files of one below it'))
+    .addOption(
+      new Option(
+        '--out <dir>',
+        'download them into this directory, at their paths in the project; else they are listed'
+      )
+    )
+    .action(
+      guarded('Remote artifacts was not successful', async (id: string, name: string | undefined, options) => {
+        if (!RUN_ID.test(id)) {
+          throw new Error(`${printable(id)} is not a run id (run_...), list them with: hammerkit remote runs`)
+        }
+        const path = options.path === undefined ? undefined : projectPath(options.path)
+        const { name: serverName, server } = await getServer(name)
+        const connection = getServerConnection(environment, serverName, server)
+        const kept = await getRunArtifacts(connection, id)
+        if (!kept) {
+          throw new Error(
+            `${serverName} keeps no run ${printable(id)} you may see, list them with: hammerkit remote runs`
+          )
+        }
+        const outputs = keptProjectOutputs(kept.outputs)
+        const chosen = selectArtifacts(outputs, { task: options.task, path })
+        const selecting = options.task !== undefined || path !== undefined
+        if (chosen.length === 0 && selecting) {
+          const all = outputs.map((output) => printable(output.path)).join(' and ') || 'nothing'
+          throw new Error(
+            `the run kept nothing ${
+              path !== undefined ? `at or below ${printable(path)}` : `of ${printable(options.task)}`
+            }, it kept ${all}`
+          )
+        }
+        // nothing to download (or no --out): the listing, before anything is made
+        if (options.out === undefined || chosen.length === 0) {
+          const shown = selecting ? chosen.map(({ output }) => output) : outputs
+          for (const line of describeArtifacts(id, serverName, kept, shown)) {
+            environment.stdout.write(`${line}\n`)
+          }
+          return
+        }
+        await downloadArtifacts(connection, id, chosen, resolve(environment.cwd, options.out), (line) =>
+          environment.stdout.write(`${line}\n`)
+        )
+      })
+    )
+
+  remote
     .command('extend <run> <ttl> [server]')
     .description('keep a service run that is up for this long from now, such as 8h, at most the maxTtl of the server')
     .action(
@@ -1204,8 +1393,12 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
         if (!RUN_ID.test(id)) {
           throw new Error(`${printable(id)} is not a run id (run_...)`)
         }
-        const { name: serverName, server, token } = await connect(name)
-        const run = (await callServer<Run>(server, token, 'POST', `/v1/runs/${id}/extend`, { ttl })).body
+        const { name: serverName, connection } = await connect(name)
+        // the end becomes this long from now, and never sooner than it was: a repeat sent late ends the
+        // run at most a retry window later than the first one did
+        const run = (
+          await callServer<Run>(connection, 'POST', `/v1/runs/${id}/extend`, { body: { ttl }, repeat: 'always' })
+        ).body
         environment.stdout.write(
           `${printable(run.id)} on ${serverName} stays up until ${printable(run.expiresAt ?? '-')}\n`
         )
@@ -1220,8 +1413,9 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
         if (!RUN_ID.test(id)) {
           throw new Error(`${printable(id)} is not a run id (run_...)`)
         }
-        const { name: serverName, server, token } = await connect(name)
-        const run = (await callServer<Run>(server, token, 'POST', `/v1/runs/${id}/cancel`)).body
+        const { name: serverName, connection } = await connect(name)
+        // a run that is over stays so: sent again, the stop answers the same
+        const run = (await callServer<Run>(connection, 'POST', `/v1/runs/${id}/cancel`, { repeat: 'always' })).body
         environment.stdout.write(
           `${printable(run.id)} on ${serverName}: ${
             run.state === 'up' || run.state === 'running' ? 'stopping' : printable(run.state)
@@ -1240,8 +1434,9 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
         if (!RUN_ID.test(id)) {
           throw new Error(`${printable(id)} is not a run id (run_...)`)
         }
-        const { name: serverName, server, token } = await connect(name)
-        const run = (await callServer<Run>(server, token, 'POST', `/v1/runs/${id}/retry`)).body
+        const { name: serverName, connection } = await connect(name)
+        // each retry starts a run of its own: sent again only when the server did not take it
+        const run = (await callServer<Run>(connection, 'POST', `/v1/runs/${id}/retry`, { repeat: 'unsent' })).body
         environment.stdout.write(
           `${printable(run.id)} on ${serverName} retries ${printable(id)}: ${printable(run.state)}, ` +
             `follow it with hammerkit remote logs ${printable(run.id)} --follow\n`
@@ -1289,16 +1484,20 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
             keys.push({ task, key: found.key })
           }
         }
-        const { name: serverName, server, token } = await connect(options.server, 'with --server <name>')
+        const { name: serverName, server } = await getServer(options.server, 'with --server <name>')
         const answer =
           keys.length > 0
-            ? await callServer<{ checks: LookedUpCheck[] }>(server, token, 'POST', '/v1/checks/lookup', { repo, keys })
-            : { body: { checks: [] as LookedUpCheck[] } }
+            ? await lookupChecks<LookedUpCheck>(getServerConnection(environment, serverName, server), repo, keys).catch(
+                (e) => {
+                  throw describeRefusal(server.url, e)
+                }
+              )
+            : { checks: [] as LookedUpCheck[] }
         const missing: string[] = []
         // by what was asked, never by what was answered: a task the answer leaves out, or
         // answers for another key, is not verified
         for (const { task, key } of keys) {
-          const check = answer.body.checks.find((answered) => answered.task === task && answered.key === key)
+          const check = answer.checks.find((answered) => answered.task === task && answered.key === key)
           if (check?.passed) {
             environment.stdout.write(`${printable(task)}: ${printable(describePassed(check.passed))}\n`)
           } else {
@@ -1345,9 +1544,9 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
           }
           query.append(filter.slice(0, index), filter.slice(index + 1))
         }
-        const { name: serverName, server, token } = await connect(name)
+        const { name: serverName, connection } = await connect(name)
         const path = `/v1/definitions${query.toString() !== '' ? `?${query}` : ''}`
-        const { body } = await callServer<{ definitions: VersionView[] }>(server, token, 'GET', path)
+        const { body } = await callServer<{ definitions: VersionView[] }>(connection, 'GET', path)
         if (body.definitions.length === 0) {
           environment.stdout.write(`${serverName}: no published versions${query.toString() !== '' ? ' match' : ''}\n`)
           return
@@ -1379,8 +1578,8 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
     .description('list the runs on a server that wait for your approval')
     .action(
       guarded('Remote approvals was not successful', async (name: string | undefined) => {
-        const { name: serverName, server, token } = await connect(name)
-        const { body } = await callServer<{ approvals: ApprovalView[] }>(server, token, 'GET', '/v1/approvals')
+        const { name: serverName, connection } = await connect(name)
+        const { body } = await callServer<{ approvals: ApprovalView[] }>(connection, 'GET', '/v1/approvals')
         if (body.approvals.length === 0) {
           environment.stdout.write(`${serverName}: no runs wait for your approval\n`)
           return
@@ -1395,18 +1594,18 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
     )
 
   // A version that is published: who published it, what its tasks do and every file.
-  const showPublished = async (hash: string, serverName: string, server: HostServer, token: string) => {
+  const showPublished = async (hash: string, serverName: string, connection: ServerConnection) => {
     const path = `/v1/definitions/${hash}`
     let version: PublishedView
     try {
-      version = (await callServer<PublishedView>(server, token, 'GET', path)).body
+      version = (await callServer<PublishedView>(connection, 'GET', path)).body
     } catch (e) {
       if (e instanceof ServerError && e.status === 404) {
         throw new Error(`${serverName} has no proposal or published version ${printable(hash)} you may see`)
       }
       throw e
     }
-    const files = (await callServer<Bundle>(server, token, 'GET', `${path}/files`)).body
+    const files = (await callServer<Bundle>(connection, 'GET', `${path}/files`)).body
     environment.stdout.write(
       `${colors.bold(printable(version.hash))} on ${serverName}, published by ${printable(
         version.publishedBy.sub
@@ -1439,21 +1638,21 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
             )} is not a run id or a version, list them with: hammerkit remote approvals, remote proposals or remote versions`
           )
         }
-        const { name: serverName, server, token } = await connect(name)
+        const { name: serverName, connection } = await connect(name)
         if (HASH_PATTERN.test(target)) {
           const path = `/v1/proposals/${target}`
           let proposal: ProposalView
           try {
-            proposal = (await callServer<ProposalView>(server, token, 'GET', path)).body
+            proposal = (await callServer<ProposalView>(connection, 'GET', path)).body
           } catch (e) {
             if (e instanceof ServerError && e.status === 404) {
-              await showPublished(target, serverName, server, token)
+              await showPublished(target, serverName, connection)
               return
             }
             throw e
           }
           if (proposal.state === 'approved') {
-            await showPublished(target, serverName, server, token)
+            await showPublished(target, serverName, connection)
             return
           }
           if (proposal.state !== 'waiting') {
@@ -1471,7 +1670,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
             environment.stdout.write('  its files are not kept once it is decided\n')
             return
           }
-          const files = (await callServer<Bundle>(server, token, 'GET', `${path}/files`)).body
+          const files = (await callServer<Bundle>(connection, 'GET', `${path}/files`)).body
           environment.stdout.write(
             `${colors.bold(printable(proposal.hash))} on ${serverName}, proposed by ${printable(
               proposal.proposedBy.sub
@@ -1487,7 +1686,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
           }
           return
         }
-        const view = (await callServer<ApprovalView>(server, token, 'GET', `/v1/approvals/${target}`)).body
+        const view = (await callServer<ApprovalView>(connection, 'GET', `/v1/approvals/${target}`)).body
         for (const line of describeApproval(view)) {
           environment.stdout.write(`${line}\n`)
         }
@@ -1502,8 +1701,8 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
     .description('list the proposed versions of build files you made or may approve')
     .action(
       guarded('Remote proposals was not successful', async (name: string | undefined) => {
-        const { name: serverName, server, token } = await connect(name)
-        const { body } = await callServer<{ proposals: ProposalView[] }>(server, token, 'GET', '/v1/proposals')
+        const { name: serverName, connection } = await connect(name)
+        const { body } = await callServer<{ proposals: ProposalView[] }>(connection, 'GET', '/v1/proposals')
         if (body.proposals.length === 0) {
           environment.stdout.write(`${serverName}: no proposed versions\n`)
           return
@@ -1531,7 +1730,7 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
             environment.stdout.write(`${line}\n`)
           }
           if (proposal.state === 'waiting') {
-            environment.stdout.write(`  decide before ${printable(proposal.expiresAt)}\n`)
+            environment.stdout.write(`  ${decideDue(proposal.expiresAt)}\n`)
           } else if (proposal.reason) {
             environment.stdout.write(`  ${printable(proposal.state)}: ${printable(proposal.reason)}\n`)
           }
@@ -1553,14 +1752,13 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
           if (!HASH_PATTERN.test(target)) {
             throw new Error(`${printable(target)} is not a version, name it by its hash: sha256:...`)
           }
-          const { name: serverName, server, token } = await connect(name)
-          await callServer(
-            server,
-            token,
-            'POST',
-            `/v1/definitions/${target}/${action}`,
-            options.reason ? { reason: options.reason } : undefined
-          )
+          const { name: serverName, connection } = await connect(name)
+          // a yank sent again after a lost answer ends the same, unless somebody let the version go on
+          // in between. An unyank is not repeated then: it would let a version go on that somebody yanked
+          await callServer(connection, 'POST', `/v1/definitions/${target}/${action}`, {
+            body: options.reason ? { reason: options.reason } : undefined,
+            repeat: action === 'yank' ? 'always' : 'unsent',
+          })
           environment.stdout.write(
             `${action === 'yank' ? 'yanked' : 'let go on'} ${printable(target)} on ${serverName}\n`
           )
@@ -1587,15 +1785,14 @@ export function registerWorkCommands(remote: Command, context: WorkCommandContex
               )} is not a run id or a proposed version, list them with: hammerkit remote approvals or remote proposals`
             )
           }
-          const { name: serverName, server, token } = await connect(name)
+          const { name: serverName, connection } = await connect(name)
           const path = proposal ? `/v1/proposals/${target}/${action}` : `/v1/approvals/${target}/${action}`
-          const { body } = await callServer<{ state: string }>(
-            server,
-            token,
-            'POST',
-            path,
-            options.reason ? { reason: options.reason } : undefined
-          )
+          // a decision taken twice is refused the second time (409): sent again only when the
+          // server did not take it
+          const { body } = await callServer<{ state: string }>(connection, 'POST', path, {
+            body: options.reason ? { reason: options.reason } : undefined,
+            repeat: 'unsent',
+          })
           const rejected = body.state === 'rejected'
           environment.stdout.write(
             proposal

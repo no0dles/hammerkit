@@ -26,6 +26,35 @@ describe('service run requests', () => {
     expect(parsed.success).toBe(true)
   })
 
+  describe('restart', () => {
+    const sandbox = { type: 'sandbox', id: 'sbx_0123456789abcdef' }
+    const issue = (request: object) => {
+      const parsed = parse(request)
+      return parsed.success ? null : parsed.error.issues[0].message
+    }
+
+    it('takes the services of a sandbox run that the run starts', () => {
+      expect(parse({ source: sandbox, services: ['web', 'api'], restart: ['api'] }).success).toBe(true)
+    })
+
+    it('is optional, so a request without it keeps its shape', () => {
+      const parsed = parse({ source: sandbox, services: ['web'] })
+      expect(parsed.success && parsed.data.restart).toBeUndefined()
+    })
+
+    it('refuses a service it does not start', () => {
+      expect(issue({ source: sandbox, services: ['web'], restart: ['db'] })).toBe(
+        'restart names services the run starts'
+      )
+    })
+
+    it('refuses restart on a run from a ref, which does not change with files', () => {
+      expect(issue({ services: ['web'], restart: ['web'] })).toBe(
+        'restart is for a service run from a sandbox, which changes with its files'
+      )
+    })
+  })
+
   it('refuses what a service run can not be', () => {
     const issue = (request: object) => {
       const parsed = parse(request)
@@ -84,6 +113,44 @@ describe('public paths of a service run', () => {
     })
     expect(tasks.success ? [] : tasks.error.issues.map((issue) => issue.message)).toContain(
       'public paths are for a run of services'
+    )
+  })
+
+  it('takes and gives the public paths of a service with a colon in its name, as an included file names it', () => {
+    const service = 'preview:preview-management'
+    const publicPaths = [{ run: 'tri-205', service, port: 4200, paths: ['/mcp', '/.well-known'] }]
+    const request = parse({
+      services: [service],
+      endpoints: [{ service, port: 4200 }],
+      publicPaths,
+    })
+    expect(request.success && request.data.publicPaths).toEqual(publicPaths)
+    expect(
+      toRunEndpoints(
+        [{ service, port: 4200 }],
+        ['tri-205-4200-abc'],
+        (host) => `https://${host}.run.test/`,
+        publicPaths
+      )
+    ).toEqual([
+      {
+        service,
+        port: 4200,
+        host: 'tri-205-4200-abc',
+        url: 'https://tri-205-4200-abc.run.test/',
+        publicPaths: ['/mcp', '/.well-known'],
+      },
+    ])
+    expect(refusePublicPaths({ publicPaths }, 'tri-205')).toBeNull()
+  })
+
+  it('refuses public paths of a service with a colon that the run does not publish', () => {
+    const service = 'preview:preview-management'
+    expect(issue([{ run: 'tri-205', service, port: 4200, paths: ['/mcp'] }], { endpoints: [] })).toBe(
+      'a public path names preview:preview-management:4200, which the run does not publish'
+    )
+    expect(issue([{ run: 'tri-205', service: 'preview', port: 4200, paths: ['/mcp'] }], { endpoints: [] })).toBe(
+      'a public path names preview:4200, which the run does not publish'
     )
   })
 
@@ -439,6 +506,34 @@ describe('refuseWake', () => {
     expect(
       refuseWake(config([{ ...dev, ...publish, accounts: { 'shop-dev': 'request' } }]), repos, run(['shop-dev']))
     ).toBe('its owner alice may only request shop-dev now, start it again')
+  })
+})
+
+describe('refuseWake of an account with commitOn', () => {
+  it('lets the run wake: its commit was checked at submit and stays pinned to it', () => {
+    const pinned = serverConfigSchema.parse({
+      issuers: [{ issuer: ISS, audience: 'hammerkit' }],
+      runs: { env: { allow: ['PATH'] } },
+      secretProviders: { echo: { command: ['echo', '{{ref}}'] } },
+      accounts: { 'shop-dev': { providers: { echo: { env: {} } }, source: ['ref'], commitOn: ['main'] } },
+      entitlements: [
+        {
+          group: { iss: ISS, name: 'dev' },
+          repos: ['github.com/corp/*'],
+          builds: 'run',
+          endpoints: [{ repo: 'github.com/corp/*', level: 'publish' }],
+          accounts: { 'shop-dev': 'use' },
+        },
+      ],
+    })
+    const run = {
+      id: 'run_abc',
+      owner: { iss: ISS, sub: 'alice', groups: ['dev'], claims: {} },
+      accounts: ['shop-dev'],
+      source: { ...source, commit: 'c'.repeat(40) },
+      up: { endpoints: [{ service: 'web', port: 80 }] },
+    } as any
+    expect(refuseWake(pinned, { readable: () => true }, run)).toBeUndefined()
   })
 })
 

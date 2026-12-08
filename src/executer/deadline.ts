@@ -1,4 +1,5 @@
 import { listenOnAbort } from '../utils/abort-event'
+import { MAX_TIMER_MS } from '../utils/long-timer'
 
 // How long a task may run: its own `timeout`, else the run's default (`--timeout`), and
 // never longer than the run's cap (`--max-timeout`), which also covers tasks with a
@@ -13,9 +14,6 @@ export function getTaskTimeout(
   }
   return timeout === null ? run.maxTimeout : Math.min(timeout, run.maxTimeout)
 }
-
-// the longest delay of setTimeout: Node fires a longer one after 1 ms
-const MAX_TIMER_MS = 2 ** 31 - 1
 
 // An abort signal that follows `parent` and additionally fires after `timeout`
 // ms, so a task deadline reuses the runtimes' existing abort/cleanup path. A

@@ -3,11 +3,14 @@ import { z } from 'zod'
 import { GitOutputTooLarge } from './git-checkout'
 import { HttpError, readJson, send } from './http'
 import { Principal } from './oauth'
-import { EditOp, FileStat, MAX_FILE_BYTES, SandboxFileError, SearchQuery } from './sandbox-files'
+import { EditOp, FileStat, MAX_FILE_BYTES, MAX_PATH_LENGTH, SandboxFileError, SearchQuery } from './sandbox-files'
 import { Sandbox, SandboxError, SandboxRegistry } from './sandboxes'
 
 // a batch of edits carries the content it writes
 export const MAX_EDITS_BODY_BYTES = 16 * 1024 * 1024
+
+// the files one patch may name in its ifHash
+const MAX_IF_HASH_FILES = 1000
 
 export type SandboxFileAction = 'tree' | 'search' | 'edits' | 'changes' | 'files'
 
@@ -35,7 +38,19 @@ const opSchema = z.discriminatedUnion('op', [
     .strict(),
   z.object({ op: z.literal('delete'), path: z.string(), ifHash: hashSchema.optional() }).strict(),
   z.object({ op: z.literal('move'), path: z.string(), to: z.string(), ifHash: hashSchema.optional() }).strict(),
-  z.object({ op: z.literal('patch'), patch: z.string().min(1) }).strict(),
+  z
+    .object({
+      op: z.literal('patch'),
+      patch: z.string().min(1),
+      // the files a patch reads, at most this many, each at most a path of checkPath
+      ifHash: z
+        .record(z.string().max(MAX_PATH_LENGTH), hashSchema)
+        .refine((map) => Object.keys(map).length <= MAX_IF_HASH_FILES, {
+          message: `at most ${MAX_IF_HASH_FILES} files`,
+        })
+        .optional(),
+    })
+    .strict(),
 ])
 
 const editsSchema = z.object({ dryRun: z.boolean().optional(), ops: z.array(opSchema).min(1).max(1000) }).strict()
@@ -86,10 +101,14 @@ const searchSchema = z.preprocess(
  *   PUT  /v1/sandboxes/<id>/files/<path>                  write bytes, If-Match: "<sha256>"
  *   POST /v1/sandboxes/<id>/search                        ripgrep
  *   POST /v1/sandboxes/<id>/edits                         { dryRun, ops }, all or nothing
- *   GET  /v1/sandboxes/<id>/changes?format=summary|diff|patch
+ *   GET  /v1/sandboxes/<id>/changes?format=summary|diff|patch  (diff: &path=… for some files)
  *
  * Reading a file works at any time. Writes, and the reads that walk the files (tree, search,
  * changes), are `409` while a run holds the sandbox.
+ *
+ * Who may read the sandbox, its owner and who observes, was decided by `handleSandboxes`:
+ * reads go as its owner. Writes go as the caller, so the registry answers anybody but the
+ * owner `404`.
  */
 export async function handleSandboxFiles(
   sandboxes: SandboxRegistry,
@@ -118,14 +137,14 @@ export async function handleSandboxFiles(
         limit: intParam(url, 'limit'),
         cursor: url.searchParams.get('cursor') ?? undefined,
       }
-      const tree = await sandboxes.read(principal, sandbox.id, (files) => files.tree(query))
+      const tree = await sandboxes.read(sandbox.owner, sandbox.id, (files) => files.tree(query))
       send(res, 200, tree)
     } else if (action === 'search') {
       if (method !== 'POST') {
         return send(res, 405, { error: 'method not allowed' }, { allow: 'POST' })
       }
       const query = parse(searchSchema, await readJson(req)) as SearchQuery
-      send(res, 200, await sandboxes.read(principal, sandbox.id, (files) => files.search(query)))
+      send(res, 200, await sandboxes.read(sandbox.owner, sandbox.id, (files) => files.search(query)))
     } else if (action === 'edits') {
       if (method !== 'POST') {
         return send(res, 405, { error: 'method not allowed' }, { allow: 'POST' })
@@ -140,7 +159,7 @@ export async function handleSandboxFiles(
       if (method !== 'GET') {
         return send(res, 405, { error: 'method not allowed' }, { allow: 'GET' })
       }
-      await handleChanges(sandboxes, principal, sandbox, res, url)
+      await handleChanges(sandboxes, sandbox, res, url)
     }
   } catch (e) {
     if (e instanceof SandboxFileError) {
@@ -164,9 +183,10 @@ async function handleFile(
   url: URL
 ): Promise<void> {
   const method = req.method
-  const files = sandboxes.files(principal, sandbox.id)
+  // reading, as its owner
+  const files = () => sandboxes.files(sandbox.owner, sandbox.id)
   if (method === 'HEAD') {
-    const stat = await files.stat(path)
+    const stat = await files().stat(path)
     if (!stat) {
       res.writeHead(404, { 'cache-control': 'no-store' })
       res.end()
@@ -176,11 +196,11 @@ async function handleFile(
     res.end()
   } else if (method === 'GET') {
     if (url.searchParams.has('stat')) {
-      const stat = await files.stat(path)
+      const stat = await files().stat(path)
       return stat ? send(res, 200, stat) : send(res, 404, { error: `${path} does not exist` })
     }
     if (url.searchParams.has('raw')) {
-      const raw = await files.raw(path)
+      const raw = await files().raw(path)
       const headers = { ...statHeaders(raw.stat), 'content-type': 'application/octet-stream' }
       if (raw.content) {
         res.writeHead(200, { ...headers, etag: `"${raw.sha256}"` })
@@ -202,7 +222,7 @@ async function handleFile(
       })
       return
     }
-    send(res, 200, await files.read(path, { offset: intParam(url, 'offset'), limit: intParam(url, 'limit') }))
+    send(res, 200, await files().read(path, { offset: intParam(url, 'offset'), limit: intParam(url, 'limit') }))
   } else if (method === 'PUT') {
     const content = await readBytes(req, MAX_FILE_BYTES)
     const ifMatch = /^(?:W\/)?"?([0-9a-fA-F]{64})"?$/.exec(req.headers['if-match'] ?? '')
@@ -220,16 +240,18 @@ async function handleFile(
   }
 }
 
+// the most files one diff may name
+const MAX_DIFF_PATHS = 100
+
 async function handleChanges(
   sandboxes: SandboxRegistry,
-  principal: Principal,
   sandbox: Sandbox,
   res: ServerResponse,
   url: URL
 ): Promise<void> {
   const format = url.searchParams.get('format') ?? 'summary'
   if (format === 'summary') {
-    const files = await sandboxes.read(principal, sandbox.id, (files) => files.changes())
+    const files = await sandboxes.read(sandbox.owner, sandbox.id, (files) => files.changes())
     return send(res, 200, { commit: sandbox.commit, files })
   }
   if (format !== 'diff' && format !== 'patch') {
@@ -240,7 +262,17 @@ async function handleChanges(
     email: textParam(url, 'email') ?? 'hammerkit@localhost',
     message: textParam(url, 'message', 4000, true) ?? `Changes of sandbox ${sandbox.id}`,
   }
-  const text = await sandboxes.read(principal, sandbox.id, (files) => files.diff(format, author))
+  // the diff of some files only, as a list of changes opens one; a rename names both its paths
+  const paths = url.searchParams.getAll('path')
+  if (paths.length > 0 && format !== 'diff') {
+    return send(res, 400, { error: 'path: only a diff takes paths, a patch is whole' })
+  }
+  if (paths.length > MAX_DIFF_PATHS || paths.some((path) => path === '' || path.length > 4096 || path.includes('\0'))) {
+    return send(res, 400, { error: `path: at most ${MAX_DIFF_PATHS}, each a path of the sandbox` })
+  }
+  const text = await sandboxes.read(sandbox.owner, sandbox.id, (files) =>
+    files.diff(format, author, paths.length > 0 ? paths : undefined)
+  )
   res.writeHead(200, { 'content-type': 'text/x-diff; charset=utf-8', 'cache-control': 'no-store' })
   res.end(text)
 }

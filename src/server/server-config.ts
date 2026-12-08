@@ -4,7 +4,8 @@ import { z } from 'zod'
 import { parse } from 'yaml'
 import { Environment } from '../executer/environment'
 import { getErrorMessage } from '../log'
-import { parseDuration, parseSize } from '../utils/units'
+import { parseDuration, parseQuantity, parseSize } from '../utils/units'
+import { BORROWED_RESOURCES, getBorrowedResource } from './borrowed-quota'
 import { getVersion } from '../version'
 import { getAllowListError, isAllowEntry, networkSchema } from '../schema/network-schema'
 import { LINUX_CAPABILITIES } from '../schema/capabilities-schema'
@@ -14,7 +15,9 @@ import {
 } from '../schema/build-file-secret-provider-schema'
 import { SecretCatalog } from '../secrets/secret-catalog'
 import { isRepoPattern } from './repo'
+import { ENTRY, isEntryPatternRefused, MAX_LISTED_ENTITLEMENTS, splitEntry } from '../secrets/entries'
 import { exceedsNetwork, formatNetwork, limitNetwork, parseWorkNetwork } from '../planner/work-network'
+import { parseRegistryReference } from '../cache/backends/registry/registry-reference'
 
 const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '::1']
 
@@ -97,12 +100,32 @@ const kubernetesNameSchema = z
   .string()
   .regex(/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/, 'a Kubernetes name: lower case letters, digits and -')
 
+// `<provider>:<pattern>` of the entries of secrets that an account or an entitlement lists, see ./entries
+const entryPatternSchema = z
+  .string()
+  .max(300)
+  .regex(ENTRY, 'expected provider:reference, such as op:op://payments/stripe-*')
+  .refine((pattern) => !isEntryPatternRefused(pattern), 'the reference has an empty, . or .. level, or starts with -')
+
+// What an account or an entitlement lists for an account: a pattern whose provider the account
+// has credentials for, else the config is refused. The message, or undefined when it is fine.
+export function listProviderProblem(pattern: string, account: string, providers: object): string | undefined {
+  const { provider } = splitEntry(pattern)
+  return Object.prototype.hasOwnProperty.call(providers, provider)
+    ? undefined
+    : `the entry ${pattern} names the provider ${provider}, which the account ${account} has no credentials for`
+}
+
 export const accountSchema = z
   .object({
     description: z.string().min(1).max(200).optional(),
     // per secret provider, the environment that makes its command act as this
     // account; the credentials are files and variables of the operator's machine
     providers: buildFileSecretAccountSchema.shape.providers.default({}),
+    // the entries of secrets this account may be read as, for a server that lists them: a secret
+    // outside them is refused when its build file is published, and a run of one is refused. Left
+    // out, every entry of the providers above.
+    secrets: z.array(entryPatternSchema).min(1).optional(),
     // where the code of a run using this account may come from: `upload` and `ref` when
     // left out; a sandbox, which holds unreviewed changes, only when it is listed
     source: z
@@ -112,6 +135,17 @@ export const accountSchema = z
     // the refs (branches or tags, `release/*` for a level) a run using this account
     // may be started from; a commit is not accepted then, it names no branch
     refs: z.array(z.string().min(1).max(200)).min(1).optional(),
+    // the branches a run from a ref is taken only when its commit is in the history of one of
+    // them: a tag or a commit that was never reviewed on these is refused. A name, not a pattern.
+    commitOn: z
+      .array(
+        z
+          .string()
+          .regex(/^[A-Za-z0-9][A-Za-z0-9._/-]*$/, 'a branch name, not a pattern')
+          .max(200)
+      )
+      .min(1)
+      .optional(),
     // On a Kubernetes backend: the credential the commands of the account's secrets
     // get in the Job of a task, under /var/run/hammerkit/account. The server holds
     // none of the secret manager's credentials.
@@ -130,6 +164,8 @@ export const accountSchema = z
       .refine((value) => value.serviceAccount || value.secret, 'name a serviceAccount, a secret or both')
       .refine((value) => !value.audience || value.serviceAccount, 'audience is the one of the serviceAccount token')
       .optional(),
+    // the PriorityClass of the runs that use this account, one of the backend's `priorityClasses`
+    priorityClass: kubernetesNameSchema.optional(),
   })
   .strict()
   .superRefine((account, ctx) => {
@@ -138,6 +174,14 @@ export const accountSchema = z
         code: z.ZodIssueCode.custom,
         path: ['refs'],
         message: 'refs only restricts runs from a git ref, set source: [ref] too, an upload names no ref',
+      })
+    }
+    if (account.commitOn && (account.source?.length !== 1 || account.source[0] !== 'ref')) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['commitOn'],
+        message:
+          'commitOn only restricts runs from a git ref, set source: [ref] too, a sandbox or an upload names no commit',
       })
     }
   })
@@ -316,8 +360,12 @@ const kubernetesBackendSchema = z
           .strict()
       )
       .default({}),
-    // the ResourceQuota of every caller's namespace, such as `requests.cpu: '8'`
+    // the ResourceQuota of every caller's namespace, such as `requests.cpu: '8'`: what each
+    // caller is promised
     quota: z.record(z.union([z.string().min(1), z.number()]).transform(String)).optional(),
+    // how far the CPU and memory of a caller's quota rise above `quota` while the nodes of the
+    // pools have room no other caller is promised (see BorrowedQuotas); never when left out
+    maxQuota: z.record(z.union([z.string().min(1), z.number()]).transform(String)).optional(),
     // what a container without `resources` requests (a LimitRange), so it is
     // admitted under a quota that limits compute
     defaultResources: z
@@ -352,6 +400,10 @@ const kubernetesBackendSchema = z
     // `runtimeClass` is a RuntimeClass of a sandbox, such as gvisor; the pods of tasks that
     // add capabilities run in it
     capabilities: z.object({ allow: capabilitiesAllowSchema, runtimeClass: kubernetesNameSchema }).strict().optional(),
+    // the PriorityClasses of the cluster, highest first, which the operator creates (hammerkit
+    // reads none of them). An entitlement or an account names one: the pods of the runs and
+    // sandboxes it covers take the highest of theirs, so they preempt lower ones under load
+    priorityClasses: z.array(kubernetesNameSchema).min(1).optional(),
   })
   .strict()
 
@@ -375,6 +427,22 @@ export function getMaxVolumeSize(backend: Pick<KubernetesBackend, 'volumeSize' |
 
 export const accountLevelSchema = z.enum(['use', 'request'])
 export type AccountLevel = z.infer<typeof accountLevelSchema>
+
+// What an entitlement gives an account: a level, or a level with the entries (`secrets`) the caller
+// may read the account's secrets as, which add up with those of the other entitlements that name it
+const entitlementAccountSchema = z.union([
+  accountLevelSchema,
+  z.object({ level: accountLevelSchema, secrets: z.array(entryPatternSchema).min(1).optional() }).strict(),
+])
+export type EntitlementAccount = z.infer<typeof entitlementAccountSchema>
+
+export function accountLevelOf(value: EntitlementAccount): AccountLevel {
+  return typeof value === 'string' ? value : value.level
+}
+
+export function accountSecretsOf(value: EntitlementAccount): string[] | undefined {
+  return typeof value === 'string' ? undefined : value.secrets
+}
 
 // What a caller may do with the build files: run what is published, propose new
 // versions that someone else approves, or publish. Each level includes the lower.
@@ -429,7 +497,7 @@ export const entitlementSchema = z
     ...whoShape,
     // `use`: runs on the account at once and approves the runs others request on it;
     // `request`: runs wait until somebody who may `use` the account approves them
-    accounts: z.record(accountNameSchema, accountLevelSchema).default({}),
+    accounts: z.record(accountNameSchema, entitlementAccountSchema).default({}),
     // the repositories (`host/path` patterns) the caller may run from a git ref
     repos: z.array(repoPatternSchema).default([]),
     builds: buildsLevelSchema.optional(),
@@ -445,6 +513,9 @@ export const entitlementSchema = z
     // `remote status`, `remote runs --all` and the dashboard: for operators, it stops,
     // extends and approves nothing
     observe: z.literal(true).optional(),
+    // the PriorityClass of the runs and sandboxes this entitlement covers, one of the
+    // backend's `priorityClasses`; the highest of an entitlement and an account wins
+    priorityClass: kubernetesNameSchema.optional(),
   })
   .strict()
   .superRefine((entitlement, ctx) => {
@@ -494,6 +565,41 @@ export type Source = z.infer<typeof sourceSchema>
 export type Issuer = z.infer<typeof issuerSchema>
 export type Entitlement = z.infer<typeof entitlementSchema>
 
+// A trusted run of these repositories and branches writes a registry cache, with the credential
+// of its registry. A build file can name the registry it reads from, never the credential; a run
+// writes only the registry of the first rule that covers it, and only with that credential.
+const cachePushSchema = z
+  .object({
+    // the repositories, as a pattern of `host/path`, such as github.com/corp/*
+    repo: repoPatternSchema,
+    // the branches a trusted run is from: the default branch, such as `main` or `release/*`. A
+    // commit is never one, nor a tag, so a sandbox and an upload never are.
+    refs: z.array(branchPatternSchema).min(1),
+    registry: z
+      .object({
+        // the repository of the build file's `backend.repository`, written the same way; a password
+        // goes over https only, so a registry on localhost is refused here
+        repository: z
+          .string()
+          .min(1)
+          .superRefine((value, ctx) => {
+            try {
+              if (parseRegistryReference(value).insecure) {
+                ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'a push credential goes over https only' })
+              }
+            } catch (e) {
+              ctx.addIssue({ code: z.ZodIssueCode.custom, message: getErrorMessage(e) })
+            }
+          }),
+        username: z.string().min(1),
+        // the variable of the server's environment that holds its password or token; it is read
+        // by the server and passed to the one run that pushes, never to a task
+        passwordEnv: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
+      })
+      .strict(),
+  })
+  .strict()
+
 // The server config is written by an operator and reviewed like code, so a typo
 // is an error and not a silently ignored key.
 export const serverConfigSchema = z
@@ -524,10 +630,14 @@ export const serverConfigSchema = z
     entitlements: z.array(entitlementSchema).default([]),
     approvals: z
       .object({
-        // how long a run waits for its approval before it is rejected
-        timeout: duration.default('1h'),
+        // how long a run waits for its approval before it is rejected, and a proposed version
+        // for its decision; unset, they wait until somebody decides
+        timeout: duration.optional(),
         // runs waiting at the same time, more are refused
         maxWaiting: z.number().int().min(1).default(100),
+        // proposed build file versions one proposer may have waiting at the same time, more are
+        // refused: without a time limit they wait until somebody decides
+        maxWaitingPerProposer: z.number().int().min(1).default(10),
         // after a version was rejected, who proposed it can not propose that build
         // file again, and nobody that version, for this long
         cooldown: duration.default('10m'),
@@ -546,6 +656,19 @@ export const serverConfigSchema = z
       .array(z.enum(['docker', 'local']))
       .min(1)
       .default(['docker']),
+    // the registry caches of the build files a server runs: the hosts a run may read from
+    // (`registries`, besides those of the `push` rules, which are allowed already), and the rules
+    // by which a trusted run writes one (see cachePushSchema). A registry is read anonymously
+    // unless a rule of `push` writes it; nothing is read from a host not listed here.
+    cache: z
+      .object({
+        registries: z
+          .array(z.string().regex(/^[A-Za-z0-9.-]+(:[0-9]{1,5})?$/, 'a registry host, such as ghcr.io'))
+          .default([]),
+        push: z.array(cachePushSchema).default([]),
+      })
+      .strict()
+      .default({}),
     // where the server keeps what must survive a restart: the published build files
     storage: z
       .object({ directory: z.string().min(1).optional() })
@@ -648,6 +771,20 @@ export const serverConfigSchema = z
           .default({}),
         // how long a passed check stays for `remote verify` to find (see checks.ts)
         checksKeep: duration.default('30d'),
+        // the outputs the tasks of a run export (`export: true`, and `export: always` of a task
+        // that failed), kept for `remote artifacts`; none of a run in which anything reads a
+        // secret or a variable of the server (run-artifacts.ts)
+        artifacts: z
+          .object({
+            // how long they stay after their run ended
+            keep: duration.default('1d'),
+            // what one run keeps, packed; an output that would take it over is left out
+            maxBytes: size.default('256Mi'),
+            // what all runs keep together; the oldest runs' go first
+            total: size.default('10Gi'),
+          })
+          .strict()
+          .default({}),
       })
       .strict()
       .default({}),
@@ -749,6 +886,17 @@ export const serverConfigSchema = z
   })
   .strict()
   .superRefine((config, ctx) => {
+    // the password of a cache push is the server's alone: a variable a run sees would reach its tasks
+    config.cache.push.forEach((rule, index) => {
+      const name = rule.registry.passwordEnv
+      if (config.runs.env.allow.includes(name) || Object.prototype.hasOwnProperty.call(config.runs.env.set, name)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['cache', 'push', index, 'registry', 'passwordEnv'],
+          message: `${name} is seen by the runs (runs.env), the password of a cache push may not be`,
+        })
+      }
+    })
     const issuers = config.issuers.map((i) => i.issuer)
     config.entitlements.forEach((entitlement, index) => {
       const iss = (entitlement.subject ?? entitlement.group ?? entitlement.claims)?.iss
@@ -785,6 +933,38 @@ export const serverConfigSchema = z
         }
       }
     })
+    // the entries a list names are of a provider the account has credentials for
+    for (const [name, account] of Object.entries(config.accounts)) {
+      account.secrets?.forEach((pattern, index) => {
+        const problem = listProviderProblem(pattern, name, account.providers)
+        if (problem) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['accounts', name, 'secrets', index], message: problem })
+        }
+      })
+    }
+    config.entitlements.forEach((entitlement, index) => {
+      for (const [account, value] of Object.entries(entitlement.accounts)) {
+        const rules = Object.prototype.hasOwnProperty.call(config.accounts, account)
+          ? config.accounts[account]
+          : undefined
+        accountSecretsOf(value)?.forEach((pattern, at) => {
+          const problem = rules && listProviderProblem(pattern, account, rules.providers)
+          if (problem) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['entitlements', index, 'accounts', account, 'secrets', at],
+              message: problem,
+            })
+          }
+        })
+      }
+    })
+    // the approvers of an account whose list applies are counted by the combinations of the entitlements
+    // that name it (see approverCovers), so there are few enough of them
+    const tooMany = listedEntitlementsProblem(config.entitlements, config.accounts)
+    if (tooMany) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['entitlements'], message: tooMany })
+    }
     config.sources.forEach((source, index) => {
       if (!source.secret) {
         return
@@ -887,7 +1067,31 @@ export const serverConfigSchema = z
       }
     })
     const backend = config.backend
+    // a priority class is one of the cluster's, which only a kubernetes backend has
+    const classes = backend.type === 'kubernetes' ? backend.priorityClasses ?? [] : []
+    const checkClass = (priorityClass: string | undefined, path: (string | number)[]) => {
+      if (priorityClass === undefined) {
+        return
+      }
+      if (backend.type !== 'kubernetes') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path,
+          message: 'priority classes are for backend.type: kubernetes',
+        })
+      } else if (!classes.includes(priorityClass)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path,
+          message: `the priority class ${priorityClass} is not in backend.priorityClasses`,
+        })
+      }
+    }
+    config.entitlements.forEach((entitlement, index) =>
+      checkClass(entitlement.priorityClass, ['entitlements', index, 'priorityClass'])
+    )
     for (const [name, account] of Object.entries(config.accounts)) {
+      checkClass(account.priorityClass, ['accounts', name, 'priorityClass'])
       if (account.kubernetes && backend.type !== 'kubernetes') {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -897,6 +1101,15 @@ export const serverConfigSchema = z
       }
     }
     if (backend.type === 'kubernetes') {
+      classes.forEach((name, index) => {
+        if (classes.indexOf(name) !== index) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['backend', 'priorityClasses', index],
+            message: `the priority class ${name} is listed twice`,
+          })
+        }
+      })
       const pools = new Set<string>()
       backend.pools.forEach((pool, index) => {
         if (pools.has(pool.name)) {
@@ -933,6 +1146,13 @@ export const serverConfigSchema = z
             })
           }
         }
+      }
+      for (const issue of getMaxQuotaIssues(backend.quota, backend.maxQuota)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['backend', 'maxQuota', ...issue.path],
+          message: issue.message,
+        })
       }
       if (backend.maxVolumeSize && parseSize(backend.volumeSize) > parseSize(backend.maxVolumeSize)) {
         ctx.addIssue({
@@ -1158,4 +1378,68 @@ export function detectPlatform(): ServerPlatform {
   const os = { darwin: 'macos', win32: 'windows' }[process.platform as string] ?? 'linux'
   const arch = process.arch === 'arm64' ? 'arm64' : 'amd64'
   return { os, arch } as ServerPlatform
+}
+
+// What is wrong with `backend.maxQuota`: a key a caller may borrow (CPU and memory, see
+// BORROWED_RESOURCES) that `quota` has too, no less than there, and a limit only with the
+// requests of its resource, which say how much room the caller takes of the nodes.
+export function getMaxQuotaIssues(
+  quota: Record<string, string> | undefined,
+  maxQuota: Record<string, string> | undefined
+): { path: string[]; message: string }[] {
+  if (!maxQuota) {
+    return []
+  }
+  if (!quota) {
+    return [{ path: [], message: 'a caller borrows above backend.quota, which is not set' }]
+  }
+  const issues: { path: string[]; message: string }[] = []
+  for (const [key, value] of Object.entries(maxQuota)) {
+    const resource = getBorrowedResource(key)
+    if (!resource) {
+      issues.push({
+        path: [key],
+        message: `${key} can't be borrowed, only ${Object.values(BORROWED_RESOURCES)
+          .flatMap((keys) => [...keys.requests, ...keys.limits])
+          .join(', ')}`,
+      })
+      continue
+    }
+    if (quota[key] === undefined) {
+      issues.push({ path: [key], message: `${key} is not in backend.quota, the share it rises from` })
+      continue
+    }
+    const max = parseQuantity(value)
+    const share = parseQuantity(quota[key])
+    if (max === undefined) {
+      issues.push({ path: [key], message: `expected a quantity such as 8, 500m or 16Gi` })
+    } else if (share !== undefined && max < share) {
+      issues.push({ path: [key], message: `${value} is less than ${quota[key]} of backend.quota` })
+    }
+    const requests: readonly string[] = BORROWED_RESOURCES[resource].requests
+    if (!requests.includes(key) && !requests.some((other) => maxQuota[other] !== undefined)) {
+      issues.push({
+        path: [key],
+        message: `${key} rises with the requests of ${resource}, add ${requests[0]} to backend.maxQuota`,
+      })
+    }
+  }
+  return issues
+}
+
+// The first account whose list applies (its own `secrets`, or one of its entitlements' lists) and that
+// more than MAX_LISTED_ENTITLEMENTS entitlements name: its message, or undefined when none does. Checked
+// at load, and at a reload against the accounts the server runs (see startServer's reload).
+export function listedEntitlementsProblem(
+  entitlements: Entitlement[],
+  accounts: { [name: string]: Account }
+): string | undefined {
+  for (const name of Object.keys(accounts)) {
+    const named = entitlements.filter((entitlement) => Object.prototype.hasOwnProperty.call(entitlement.accounts, name))
+    const listed = named.some((entitlement) => accountSecretsOf(entitlement.accounts[name]) !== undefined)
+    if ((listed || accounts[name].secrets) && named.length > MAX_LISTED_ENTITLEMENTS) {
+      return `${named.length} entitlements name the account ${name}, which has a secrets list: at most ${MAX_LISTED_ENTITLEMENTS} can, merge some of them`
+    }
+  }
+  return undefined
 }

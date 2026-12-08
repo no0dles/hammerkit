@@ -4,7 +4,7 @@ import { chmod, copyFile, lstat, mkdir, readdir, readlink, rm, stat, utimes } fr
 import { join, relative, sep } from 'path'
 import { git, isValidRef } from './git-checkout'
 import { SandboxContainers } from './sandbox-docker'
-import { HostSandboxFiles, PatchAuthor, SandboxFiles, SandboxGit } from './sandbox-files'
+import { HostSandboxFiles, PatchAuthor, SandboxFileError, SandboxFiles, SandboxGit } from './sandbox-files'
 
 // how many directories the walk reads at once, and how many entries of one it looks at at once
 const WALK_DIRECTORIES = 16
@@ -130,6 +130,12 @@ export interface SandboxStorage {
 
 // the commit a sandbox pushed last, in its own git data
 const PUSHED_REF = 'refs/hammerkit/pushed'
+
+// the directories a path is in, from the top: `a/b/c` is in `a` and `a/b`
+function ancestors(path: string): string[] {
+  const parts = path.split('/')
+  return parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join('/'))
+}
 
 /**
  * Sandboxes as directories below `directory`, one per sandbox: `files` is the checkout the
@@ -335,14 +341,56 @@ export class HostSandboxStorage implements SandboxStorage {
       fetch.signal,
       'fetch'
     )
-    await this.git(
-      id,
-      ['checkout', '--quiet', ...(force ? ['--force'] : []), 'FETCH_HEAD'],
-      fetch.env,
-      fetch.signal,
-      'check out'
-    )
+    try {
+      // a fetch does not let git write over an ignored file of the sandbox: git takes it for
+      // expendable, and the state of the sandbox does not count it as a change. Only a create
+      // passes force, into an empty work tree, which has no ignored file to write over.
+      await this.git(
+        id,
+        ['checkout', '--quiet', ...(force ? ['--force'] : ['--no-overwrite-ignore']), 'FETCH_HEAD'],
+        fetch.env,
+        fetch.signal,
+        'check out'
+      )
+    } catch (e) {
+      const ignored = force ? undefined : await this.ignoredInTheWay(id, fetch)
+      if (ignored === undefined) {
+        throw e
+      }
+      throw new SandboxFileError(
+        409,
+        `${JSON.stringify(ignored)} is ignored in the sandbox and ${fetch.ref} has something in its place: ` +
+          'a fetch would overwrite it, move or delete it first'
+      )
+    }
     return (await this.git(id, ['rev-parse', 'HEAD'], fetch.env, fetch.signal, 'read')).trim()
+  }
+
+  // The first ignored file of the sandbox that the ref has in its place: at its path, above it
+  // (the ref has a file where the sandbox has a directory of ignored files) or below it (the ref
+  // has files in a directory where the sandbox has an ignored file). A checkout over one of those
+  // would write over it. Read only once a checkout was refused.
+  private async ignoredInTheWay(id: string, fetch: SandboxFetch): Promise<string | undefined> {
+    // a listing that fails names no file, so git's own error stands
+    const list = (args: string[]) =>
+      this.git(id, args, fetch.env, fetch.signal, 'read', {
+        // a sandbox with node_modules lists many files
+        maxBuffer: 64 * 1024 * 1024,
+      }).then(
+        (out) => out.split('\0'),
+        () => [] as string[]
+      )
+    const ignored = await list(['ls-files', '-z', '--others', '--ignored', '--exclude-standard'])
+    if (ignored.every((path) => path === '')) {
+      return undefined
+    }
+    const tracked = await list(['ls-tree', '-r', '-z', '--name-only', 'FETCH_HEAD'])
+    const files = new Set(tracked)
+    const directories = new Set(tracked.flatMap(ancestors))
+    return ignored.find(
+      (path) =>
+        path !== '' && (files.has(path) || directories.has(path) || ancestors(path).some((dir) => files.has(dir)))
+    )
   }
 
   // One hold of the sandbox from the commit to the push: a prune in between would remove the

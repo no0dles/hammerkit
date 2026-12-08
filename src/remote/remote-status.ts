@@ -83,10 +83,11 @@ export function describeOverview(server: string, overview: Overview, now = Date.
     const accounts = (run.approvals ?? [])
       .filter((approval) => !approval.approvedBy)
       .map((approval) => approval.account)
+    const expiresAt = run.approvals?.[0]?.expiresAt
     lines.push(
-      `  ${printable(run.id)}  ${describeWork(run)}${ownerOf(run)}  needs ${accounts
-        .map(printable)
-        .join(', ')} until ${printable(run.approvals?.[0]?.expiresAt ?? '-')}`
+      `  ${printable(run.id)}  ${describeWork(run)}${ownerOf(run)}  needs ${accounts.map(printable).join(', ')}${
+        expiresAt ? ` until ${printable(expiresAt)}` : ' with no time limit'
+      }`
     )
   }
   lines.push(
@@ -138,7 +139,9 @@ export function describeCapacity(capacity: Capacity, short = false): string[] {
         group.owner ? ` of ${printable(group.owner.sub)}` : ''
       }${group.run ? ` ${printable(group.run)}` : ''}  ${plural(group.pods ?? 0, 'pod')}  requested ${resources(
         group.requested
-      )}${group.quota ? ` of ${resources(group.quota)}` : ''}${group.used ? `  in use ${resources(group.used)}` : ''}`
+      )}${group.quota ? ` of ${resources(group.quota)}` : ''}${
+        group.share ? ` (borrowed, share ${resources(group.share)})` : ''
+      }${group.used ? `  in use ${resources(group.used)}` : ''}`
     )
   }
   for (const problem of capacity.problems) {

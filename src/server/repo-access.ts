@@ -1,10 +1,15 @@
 import { Environment } from '../executer/environment'
+import { createLimit } from '../utils/limit'
 import { createSecretRegistry } from '../utils/redact'
 import { fetchProviderValue } from '../secrets/provider-values'
 import { declared, SecretCatalog } from '../secrets/secret-catalog'
-import { resolveRef } from './git-checkout'
+import { commitOnBranch, resolveRef } from './git-checkout'
 import { matchesAnyRepo } from './repo'
 import { ServerConfig, Source } from './server-config'
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
 
 // A token is read again after this long, so a short-lived one (a GitHub App
 // installation token minted by the provider command) is not used up and a revoked one
@@ -19,8 +24,21 @@ export interface RepoAccessOptions {
   url?: (repo: string) => string
   // how a ref is resolved to a commit; `git ls-remote` when left out
   resolve?: (repo: string, ref: string, signal: AbortSignal, only?: 'branch') => Promise<string>
+  // whether a commit is in the history of a branch; `git` when left out
+  onBranch?: (repo: string, commit: string, branch: string, signal: AbortSignal) => Promise<boolean>
   now?: () => number
 }
+
+// Whether the commit of a run is on a branch, or the reason the check failed: a fixed text the
+// caller may read, the detail goes to the log
+export type BranchCheck = boolean | string
+
+export const BRANCH_CHECK_FAILED = 'the branch check failed'
+
+// Branch checks that run at once on the server: each fetches a branch's history
+const BRANCH_CHECKS_AT_ONCE = 2
+
+const branchChecks = createLimit(BRANCH_CHECKS_AT_ONCE)
 
 /**
  * The repositories a server can run code from. What may be read is the operator's
@@ -71,6 +89,58 @@ export class RepoAccess {
     } catch (e) {
       throw this.scrub(e, credentials.values)
     }
+  }
+
+  /**
+   * The commit a ref points to now, and for each of `branches` whether that commit is on it. A
+   * check that fails is `BRANCH_CHECK_FAILED`, with its detail in `errors` for the log. Each
+   * branch gets its own timeout, and the checks of the server run a few at once.
+   */
+  async commitBranches(
+    repo: string,
+    ref: string,
+    branches: string[],
+    signal?: AbortSignal
+  ): Promise<{ commit: string; on: { [branch: string]: BranchCheck }; errors: { [branch: string]: string } }> {
+    const commit = await this.resolve(repo, ref, signal)
+    const on: { [branch: string]: BranchCheck } = Object.create(null)
+    const errors: { [branch: string]: string } = Object.create(null)
+    for (const branch of branches) {
+      const checked = await this.checkBranch(repo, commit, branch, signal)
+      if ('error' in checked) {
+        on[branch] = BRANCH_CHECK_FAILED
+        errors[branch] = checked.error
+      } else {
+        on[branch] = checked.on
+      }
+    }
+    return { commit, on, errors }
+  }
+
+  private checkBranch(
+    repo: string,
+    commit: string,
+    branch: string,
+    signal?: AbortSignal
+  ): Promise<{ on: boolean } | { error: string }> {
+    return branchChecks(async () => {
+      const timeout = AbortSignal.timeout(RESOLVE_TIMEOUT_MS)
+      const abort = signal ? AbortSignal.any([signal, timeout]) : timeout
+      if (this.options.onBranch) {
+        return this.options.onBranch(repo, commit, branch, abort).then(
+          (on) => ({ on }),
+          (e) => ({ error: errorText(e) })
+        )
+      }
+      let values: string[] = []
+      try {
+        const credentials = await this.credentials(repo)
+        values = credentials.values
+        return { on: await commitOnBranch(this.url(repo), commit, branch, credentials.env, abort) }
+      } catch (e) {
+        return { error: errorText(this.scrub(e, values)) }
+      }
+    })
   }
 
   /**

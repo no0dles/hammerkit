@@ -2,9 +2,14 @@ import { randomBytes } from 'crypto'
 import { displayName, Principal } from './oauth'
 import type { RunOptions } from './run-request'
 import type { TaskPlan } from './plan'
+import { admittedEntries, entriesOf } from '../secrets/entries'
+import { COMMAND_ID_PATTERN, CommandRecord, MAX_OUTPUT_COMMANDS } from '../executer/runner-commands'
 import type { RunStore } from './run-store'
 import { LogIndex } from './run-logs'
 import { formatDuration } from '../utils/units'
+import { setLongTimeout } from '../utils/long-timer'
+import type { PodLogCursor } from '../kubernetes/follow-pod-logs'
+import type { FileChanges } from '../runtime/runtime'
 
 export type RunState =
   | 'awaiting-approval'
@@ -35,7 +40,8 @@ type Identity = { iss: string; sub: string }
 // one person is enough when they use all of them.
 export interface RunApproval {
   account: string
-  expiresAt: string
+  // when it is rejected if nobody approved it by then; none when the server sets no timeout
+  expiresAt?: string
   approvedBy?: Identity
   approvedAt?: string
 }
@@ -49,7 +55,9 @@ export interface RunApproval {
 // together name the changes it held, and whether it held any. A run that waited for an
 // approval fails when the files are no longer the ones that were approved.
 export type RunSource =
-  | { type: 'ref'; repo: string; ref: string; commit: string }
+  // `branch`: the ref was a branch of the repository at `commit` when the run was submitted, so a
+  // run of it may write the caches that a branch of the operator's `cache.push` covers (cache-push.ts)
+  | { type: 'ref'; repo: string; ref: string; commit: string; branch?: true }
   | { type: 'upload'; snapshot: string }
   // `check`: the run works on a copy of the files `tree` names, not on the sandbox, so
   // what it passes counts for any commit with the same files (see checks.ts)
@@ -63,6 +71,9 @@ export interface RunSpec {
   // the accounts the run uses: the ones its secrets are read as, derived from the
   // published build file and never requested
   accounts: string[]
+  // per account, the entries (`<provider>:<ref>`) the run reads as it, admitted when the run was
+  // submitted: the executor reads no other (see ./entries). Missing on a run submitted before.
+  entries?: { [account: string]: string[] }
   // what the tasks and services of the run do, with their dependencies, for who
   // decides about it; read from the pinned files when the run was submitted
   plan?: Record<string, TaskPlan>
@@ -86,6 +97,10 @@ export interface ServiceRunSpec {
   name: string
   // the ports published at hosts of their own
   endpoints: RunEndpoint[]
+  // the services that start again with the files of their sandbox when it changes, as those of
+  // a service run from a sandbox on a cluster do (see RunRegistry.syncFiles); the others keep
+  // the files they started with
+  restart?: string[]
 }
 
 export interface RunEndpoint {
@@ -176,6 +191,19 @@ export interface Run extends RunSpec {
   // a service run that is up and moves to this commit: what changed is brought up beside the
   // services that answer, which the new ones replace once they are ready
   moving?: { commit: string; ref: string; since: string }
+  // a cancel came while it executed: a server that stops before the run did ends it as
+  // cancelled when it starts again, it is not resumed
+  cancelling?: true
+  // how often a restart of the server resumed it since it last got anywhere (a task that ended,
+  // its services up): one that takes the server down with it is not resumed for ever
+  resumes?: number
+  // the PriorityClass its pods take (see RunRegistryOptions.priorityClassOf): undefined until it
+  // starts, null when none applies
+  priorityClass?: string | null
+  // a server that was killed wrote the run down for the last time at this event: what the run
+  // said after it went with that server, and the events from the next one on were said again
+  // since (LogPage.lost)
+  lostAfter?: number
 }
 
 // A move of a service run to another commit of its repository. `error`: it did not get
@@ -212,13 +240,20 @@ export interface RunPhase {
 }
 
 export type RunEventData =
-  | { type: 'log'; task: string; stream: 'stdout' | 'stderr'; text: string }
+  // `cursor`: a line of the log of a pod, where that log got to with it. Kept by the registry
+  // per task for an execution that resumes the run (RunContext.resumed), not shown in the events.
+  | { type: 'log'; task: string; stream: 'stdout' | 'stderr'; text: string; cursor?: PodLogCursor }
   // the check key of a task (check-key.ts), before anything ran; null when its result says
   // nothing about its files. Kept by the registry, not shown in the events.
   | { type: 'key'; task: string; key: string | null }
   // a step of the run before its tasks, for its timeline. Kept by the registry in `phases`,
   // not shown in the events.
   | { type: 'phase'; phase: RunPhaseName; startedAt: string; finishedAt: string }
+  // a command the run started in a sandbox's runner, and how far the log holds its output
+  // after the lines up to there: the bytes of its stdout and stderr (`command` names its
+  // directory, see runner-commands.ts). Sent after the log lines it counts, on the same way.
+  // Kept by the registry for a run that resumes (RunContext.resumed), not shown in the events.
+  | ({ type: 'output'; command: string } & CommandRecord)
   | {
       type: 'task'
       task: string
@@ -243,6 +278,14 @@ export type RunEvent =
   | { type: 'truncated' }
 
 export type StoredEvent = RunEvent & { seq: number; time: string }
+
+// The log of a run as far as it was kept (RunRegistry.logs): `lostAfter` as Run.lostAfter
+export interface RunLog {
+  events: StoredEvent[]
+  index: LogIndex
+  truncated: boolean
+  lostAfter?: number
+}
 
 // how many past runs of a task its expected duration is the median of
 const DURATION_SAMPLES = 9
@@ -274,34 +317,69 @@ export interface RunContext {
   // another commit, whose execution took the services over, or this one was a move that did
   // not get there and the services stay the other's. Nothing: the services go with all they hold.
   keep?(): 'volumes' | 'everything' | undefined
+  // once `signal` aborted: the server stops, and the run resumes under its id when it starts
+  // again. The executor stops its process without cancelling the run's work, and leaves what
+  // runs on a cluster where it is; what can't outlive the process (a task on the host, a
+  // container of its docker) may stop, it runs again.
+  detached?(): boolean
+  // the run resumes after a restart of the server: what its execution before left on a
+  // cluster is taken over where it can be, and the logs of its pods are read on from where
+  // the log of the run got to, by task or service and per instance of its container
+  // `outputs`: the commands it started in a sandbox's runner, and how far its log holds their
+  // output, so a command that runs on is followed and one that ended is not run again
+  resumed?: { logs: Record<string, PodLogCursor[]>; outputs?: Record<string, CommandRecord> }
   // what the tasks of the run usually take, in ms by task name, from the past runs of its
   // repository: the run starts the tasks on its longest remaining chain first
   durations?: Record<string, number>
+  // where the executor keeps the outputs the tasks export, for a download once the run ended
+  // (`ARTIFACTS_MANIFEST` and the archives it lists), and what they may take together. Left
+  // out for a service run, and on a server that keeps none.
+  artifacts?: { directory: string; maxBytes: number }
+}
+
+// Whether the server stops and leaves the run to the next one (RunContext.detached)
+export function isDetached(context: Pick<RunContext, 'signal' | 'detached'>): boolean {
+  return context.signal.aborted && !!context.detached?.()
 }
 
 // What actually carries out a run. The registry only keeps its state; a run
 // succeeds when `execute` resolves and fails when it throws.
 export interface RunExecutor {
   execute(run: Run, context: RunContext): Promise<void>
-  // what a run holds while it executes, if anything: two runs that hold the same execute
-  // one after the other, the second waits in the queue
-  exclusive?(run: Run): string | undefined
+  // whether `run` may not execute while `other` does, as both hold something they would
+  // change at once: it waits in the queue until `other` ended
+  excludes?(run: Run, other: Run): boolean
   // A service run that slept with its volumes kept ended without waking (its ttl, a stop, a
-  // replacement, a wake that was refused): its volumes go.
+  // replacement, a wake that was refused): its volumes go. A run that resumed after a restart
+  // ended, executed again or not (cancelled in the queue): what an execution before the
+  // restart left goes.
   forget?(run: Run): Promise<void>
-  // Once the runs of a previous start are back: the service runs whose volumes are kept,
-  // all asleep. What the backend keeps for any other run may go.
+  // Once the runs of a previous start are back: the service runs whose volumes are kept, all
+  // asleep, and the runs that executed before the restart and resume, all queued, whose
+  // objects stay for them. What the backend keeps for any other run may go.
   restored?(runs: Run[]): void
   // Whether a service run that is up moves to another commit beside its services: the run is
   // executed again at the commit while the first execution keeps them up, and takes over the
   // services it finds unchanged once the others are ready. Without, the services stop, their
   // volumes kept, and start again at the commit.
   movesBeside?(run: Run): boolean
+  // Hands the changed files of a sandbox to the services of a service run that is up, which
+  // sync them in place (see RunRegistry.syncFiles). False when the run's services can not take
+  // them here.
+  syncFiles?(run: Run, changes: FileChanges): boolean
 }
 
 // The server can not take the run now; `status` is what the caller is told
 export class RunError extends Error {
   status: number = 503
+}
+
+// The server shuts down and took nothing of the request: a client may send it again, to the
+// server that comes up after it
+export class ShuttingDownError extends RunError {
+  constructor() {
+    super('the server is shutting down')
+  }
 }
 
 // A caller is over one of their limits, others may still submit
@@ -326,7 +404,7 @@ export type WaitReason =
   | { type: 'own-limit'; running: number; limit: number }
   // another run works on the same sandbox, which runs one at a time
   | { type: 'sandbox'; run: string }
-  // an executing run holds what it needs (RunExecutor.exclusive)
+  // an executing run holds what it needs (RunExecutor.excludes)
   | { type: 'held'; run: string }
   // every place of maxConcurrent is taken
   | { type: 'place'; used: number; max: number }
@@ -382,10 +460,26 @@ export interface RunRegistryOptions {
   // left out). `keepVolumes`: the volumes of a run's services stay while it sleeps
   // (`runs.up.keepVolumes`, on when left out).
   up?: { maxTtl: number; perCaller: number; total: number; asleep?: number; keepVolumes?: boolean }
-  // keeps the runs over a restart
+  // keeps the runs over a restart: the runs in flight when the server stops resume when it
+  // starts again
   store?: RunStore
+  // the priority class a run's pods take, decided once when the run first starts (after its
+  // approval, if any) and kept on the run: a resumed or woken run keeps the class it started with
+  priorityClassOf?: (run: Run) => string | undefined
+  // whether a class a run stored is still one of the backend's: one the operator removed is
+  // dropped from the run, so its pods take none
+  priorityClassListed?: (priorityClass: string) => boolean
+  // how often the record of a run that executes is written while it says something (ms): a
+  // server that is killed loses no more of its log
+  persistEvery?: number
+  // how long close waits for the executions to stop (ms), then the runs are written down as
+  // they are: within the grace period a pod gets to stop
+  closeTimeout?: number
   // told of every run that ended, with the check keys its executor reported per task
   onFinished?: (run: Run, keys: Record<string, string | null>) => void
+  // where each run that is not a service run keeps the outputs its tasks export, and what
+  // they may take together (RunContext.artifacts)
+  artifacts?: { directoryOf(id: string): string; maxBytes: number }
   log?: (line: string) => void
   now?: () => number
 }
@@ -398,6 +492,8 @@ export type DecisionResult =
   | { status: 'not-waiting'; state: RunState }
   // an approval of accounts that are all approved already: the run waits for others
   | { status: 'already-approved' }
+  // the run no longer fits its owner's lists (see `refusal` of decide): it failed with the reason
+  | { status: 'refused'; reason: string }
 
 interface Entry {
   run: Run
@@ -410,7 +506,8 @@ interface Entry {
   tails: Map<string, string[]>
   // where the lines of the log are, made when the log is first read
   index?: LogIndex
-  timer?: NodeJS.Timeout
+  // cancels the timer of the run: when it is rejected for want of an approval, or when it ends
+  timer?: () => void
   // the run was stopped because it took too long
   timedOut?: boolean
   // writes of the record one after the other
@@ -419,12 +516,26 @@ interface Entry {
   durationTimer?: NodeJS.Timeout
   // a service run that is up gave its place of maxConcurrent back
   released?: boolean
+  // the server stops: the execution was stopped without cancelling the run, which resumes
+  // when the server starts again
+  detached?: boolean
+  // taken back after a restart while it was queued or executing: what an execution before
+  // the restart left goes when the run ends (RunExecutor.forget)
+  resumed?: boolean
+  // the next write of the record of a run that executes, with what it said since the last
+  persistTimer?: NodeJS.Timeout
   // where the endpoints of a service run that is up are reached
   targets?: EndpointTarget[]
   // the services of a service run are stopped to sleep, not for good
   sleeping?: boolean
   // the check keys the executor reported, by task
   keys: Record<string, string | null>
+  // where the log of each instance of the pod of each task or service got to with its last
+  // line in the log, the newest instance last
+  cursors: Map<string, PodLogCursor[]>
+  // the commands the run started in a sandbox's runner, how far the log holds their output
+  // (`output` events)
+  outputs?: Record<string, CommandRecord>
   // the execution of a service run its services are the ones of: a move takes them over
   holder?: object
   // a move of a service run that is up, executing beside its services: it holds a place of
@@ -451,7 +562,9 @@ interface Entry {
   }
 }
 
-type AccountCheck = (account: string) => boolean
+// Whether the caller may see or decide about a run through an account it waits for, and the entries
+// the run reads as it (an approval counts only for the entries its approver covers)
+type AccountCheck = (account: string, entries: string[]) => boolean
 
 export const RUN_ID_PATTERN = /^run_[A-Za-z0-9_-]{16}$/
 export const SANDBOX_ID_PATTERN = /^sbx_[A-Za-z0-9_-]{16}$/
@@ -482,6 +595,19 @@ function servicePlaces(runs: Run[], asleep = false): Run[] {
 function onSandbox(run: Run, sandbox: string): boolean {
   return run.source.type === 'sandbox' && run.source.id === sandbox
 }
+
+// How long a server that stops waits for the executions it detaches: a pod gets 30s by
+// default, and the records are written after. The process of a detached run gets less than
+// this to stop its tasks on a host (DETACH_GRACE_MS in executor.ts), so what its execution
+// does after (its directory, a release of its volumes) fits too. A server without a store
+// cancels its runs and waits for them as long as they take (STOP_GRACE_MS, then a kill).
+export const CLOSE_TIMEOUT = 15_000
+// how often the record of a run that executes is written while it says something
+const PERSIST_EVERY = 2_000
+// how often a run is resumed in a row without getting anywhere, then it fails
+export const MAX_RESUMES = 3
+// what a move that waited or executed when the server stopped says
+const MOVE_LOST = 'not applied, the server restarted'
 
 // the tasks of a run whose check keys are kept, a build file has fewer
 const MAX_KEYED_TASKS = 1000
@@ -531,6 +657,166 @@ function taskEventSize(event: Extract<RunEvent, { type: 'task' }>): number {
   return 64 + causes + Buffer.byteLength(event.error ?? '') + (event.commands?.length ?? 0) * 64
 }
 
+// what an event weighs against the log limits of a run; a state change weighs nothing, it is
+// always kept
+function eventSize(event: RunEvent): number {
+  if (event.type === 'state') {
+    return 0
+  }
+  return event.type === 'log' ? Buffer.byteLength(event.text) + 64 : event.type === 'task' ? taskEventSize(event) : 64
+}
+
+// the instances of the container of a task or service whose cursors a run keeps: the kubelet
+// keeps the log of the one that runs and of the one before it
+export const MAX_CURSORS_PER_ITEM = 10
+// lines with the same time of a log, which has nanoseconds
+const MAX_CURSOR_COUNT = 1_000_000
+
+// The cursors of a record, as the registry keeps them: by task, those of a pod's log
+export function logCursors(cursors: unknown): Map<string, PodLogCursor[]> {
+  const kept = new Map<string, PodLogCursor[]>()
+  if (!cursors || typeof cursors !== 'object' || Array.isArray(cursors)) {
+    return kept
+  }
+  for (const [item, list] of Object.entries(cursors)) {
+    if (kept.size >= MAX_KEYED_TASKS) {
+      break
+    }
+    const valid = Array.isArray(list) ? list.filter(isLogCursor).slice(-MAX_CURSORS_PER_ITEM) : []
+    if (valid.length > 0) {
+      kept.set(item, valid.map(copyCursor))
+    }
+  }
+  return kept
+}
+
+export function isLogCursor(cursor: unknown): cursor is PodLogCursor {
+  const value = cursor as PodLogCursor | undefined
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    typeof value.container === 'string' &&
+    value.container.length > 0 &&
+    value.container.length <= 256 &&
+    typeof value.at === 'string' &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}$/.test(value.at) &&
+    Number.isSafeInteger(value.count) &&
+    value.count >= 0 &&
+    value.count <= MAX_CURSOR_COUNT
+  )
+}
+
+function copyCursor(cursor: PodLogCursor): PodLogCursor {
+  return { container: cursor.container, at: cursor.at, count: cursor.count }
+}
+
+// Where the log of an instance got to: in place of the cursor it had, the newest last
+function keepCursor(cursors: Map<string, PodLogCursor[]>, item: string, cursor: PodLogCursor): void {
+  const list = cursors.get(item)
+  if (!list) {
+    if (cursors.size < MAX_KEYED_TASKS) {
+      cursors.set(item, [copyCursor(cursor)])
+    }
+    return
+  }
+  const index = list.findIndex((kept) => kept.container === cursor.container)
+  if (index >= 0) {
+    list.splice(index, 1)
+  }
+  list.push(copyCursor(cursor))
+  list.splice(0, Math.max(0, list.length - MAX_CURSORS_PER_ITEM))
+}
+
+// without a prototype: an item may be named as a property of any object
+function cursorsOf(cursors: Map<string, PodLogCursor[]>): Record<string, PodLogCursor[]> {
+  const record: Record<string, PodLogCursor[]> = Object.create(null)
+  for (const [item, list] of cursors) {
+    record[item] = list.map(copyCursor)
+  }
+  return record
+}
+
+// The check keys of a record, as the registry keeps them: by task, a key or null
+function checkKeys(keys: unknown): Record<string, string | null> {
+  if (!keys || typeof keys !== 'object' || Array.isArray(keys)) {
+    return {}
+  }
+  return Object.fromEntries(
+    Object.entries(keys)
+      .filter(([, key]) => key === null || typeof key === 'string')
+      .slice(0, MAX_KEYED_TASKS)
+  )
+}
+
+// The commands of a record, as the registry keeps them (`output` events)
+function commandRecords(outputs: unknown): Record<string, CommandRecord> {
+  if (!outputs || typeof outputs !== 'object' || Array.isArray(outputs)) {
+    return {}
+  }
+  return Object.fromEntries(
+    Object.entries(outputs)
+      .flatMap(([command, record]) => {
+        const kept = toCommandRecord({ ...record, command })
+        return kept ? [[command, kept] as const] : []
+      })
+      .slice(0, MAX_OUTPUT_COMMANDS)
+  )
+}
+
+// What an `output` event says of its command, when it is one
+function toCommandRecord(event: any): CommandRecord | undefined {
+  const count = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0
+  if (
+    typeof event?.command !== 'string' ||
+    !COMMAND_ID_PATTERN.test(event.command) ||
+    typeof event.task !== 'string' ||
+    event.task.length > 1024 ||
+    ![event.step, event.execution, event.stdout, event.stderr].every(count)
+  ) {
+    return undefined
+  }
+  const { task, step, execution, stdout, stderr } = event
+  return {
+    task,
+    step,
+    execution,
+    stdout,
+    stderr,
+    ...(event.done === true ? { done: true } : {}),
+    ...(event.cut === true ? { cut: true } : {}),
+  }
+}
+
+// What keeps the run of a record from executing again: what it runs, from where, is not in it
+function unresumable(run: Run): string | undefined {
+  if (typeof run.id !== 'string' || !RUN_ID_PATTERN.test(run.id)) {
+    return 'its id is not one of a run'
+  }
+  if (!run.owner || typeof run.owner.iss !== 'string' || typeof run.owner.sub !== 'string') {
+    return 'it names no owner'
+  }
+  if (typeof run.definition !== 'string') {
+    return 'it names no build file'
+  }
+  if (!Array.isArray(run.tasks) || !Array.isArray(run.accounts) || !run.options || typeof run.options !== 'object') {
+    return 'it names no tasks'
+  }
+  if (!run.source || !['ref', 'upload', 'sandbox'].includes(run.source.type)) {
+    return 'it names no source'
+  }
+  if (
+    run.up &&
+    (typeof run.up.name !== 'string' ||
+      !Array.isArray(run.up.services) ||
+      !run.up.services.every((service) => typeof service === 'string') ||
+      !Array.isArray(run.up.endpoints) ||
+      !run.up.endpoints.every((endpoint) => endpoint && typeof endpoint.host === 'string'))
+  ) {
+    return 'it names no services'
+  }
+  return undefined
+}
+
 // Where runs are kept while the server is up. Everything is scoped to the
 // caller that submitted the run: the same id asked for by someone else is
 // "not found", so ids can't be used to find out which runs exist.
@@ -543,30 +829,36 @@ export class RunRegistry {
   private readonly keep: number
   private readonly maxEvents: number
   private readonly maxWaiting: number
-  private readonly approvalTimeout: number
+  // without it an approval waits until somebody decides
+  private readonly approvalTimeout?: number
   private readonly now: () => number
   private readonly maxLogBytes: number
   // callers that wait for a run to finish, let go when the server stops
   private readonly waiters = new Set<() => void>()
-  // the moves of service runs that execute beside their services
-  private readonly moving = new Set<Promise<void>>()
+  // the executions of runs, until they ended, and the moves of service runs that execute
+  // beside their services
+  private readonly executions = new Map<Promise<void>, Entry>()
+  private readonly moving = new Map<Promise<void>, Entry>()
   // the records of evicted runs still being removed from the store, waited for by close
   private readonly removing = new Set<Promise<void>>()
+  // close wrote every run down with all it said: a later write (a stop, an extend, a run that
+  // ends after the server stopped waiting for it) has it all too
+  private written = false
 
   constructor(private readonly options: RunRegistryOptions) {
     this.maxConcurrent = options.maxConcurrent ?? 4
     this.keep = options.keep ?? 200
     this.maxEvents = options.maxEvents ?? 5000
     this.maxWaiting = options.maxWaiting ?? 100
-    this.approvalTimeout = options.approvalTimeout ?? 60 * 60 * 1000
+    this.approvalTimeout = options.approvalTimeout
     this.now = options.now ?? Date.now
     this.maxLogBytes = options.maxLogBytes ?? Infinity
   }
 
   /**
    * Takes back the runs of a previous start. Those that waited for an approval wait
-   * again, for what is left of their time; those that were queued or running when the
-   * server stopped failed with it, and say so.
+   * again, for what is left of their time, and those that were asleep sleep on. Those that
+   * were queued, running or up go back in the queue under their id (resume).
    */
   async restore(): Promise<void> {
     const store = this.options.store
@@ -576,8 +868,10 @@ export class RunRegistry {
       return
     }
     const { records, skipped } = await store.load()
+    // the queue as it was: the runs that executed first, then the others as they were queued
+    const resuming: { entry: Entry; executed: boolean; queuedAt: string; clean: boolean }[] = []
     skipped.forEach((name) => this.options.log?.(`skip run record ${name}: it can not be read`))
-    for (const { run, events } of records) {
+    for (const { run, events, keys, cursors, outputs, clean } of records) {
       // a move that executed went with the server
       delete run.moving
       const entry: Entry = {
@@ -589,50 +883,139 @@ export class RunRegistry {
         bytes: 0,
         tails: new Map(Object.entries(run.results ?? {}).map(([task, result]) => [task, result.lastLog])),
         saving: Promise.resolve(),
-        keys: {},
+        keys: checkKeys(keys),
+        cursors: logCursors(cursors),
+        outputs: commandRecords(outputs),
       }
       this.entries.set(run.id, entry)
       if (run.state === 'awaiting-approval') {
-        const left = Date.parse(run.approvals?.[0]?.expiresAt ?? '') - this.now()
-        if (Number.isFinite(left) && left > 0) {
-          entry.timer = setTimeout(() => this.expire(entry), left)
-          entry.timer.unref()
-        } else {
-          this.finish(entry, 'rejected', 'nobody approved it in time')
-        }
-      } else if (this.maySleep(entry) && ['queued', 'running', 'up', 'asleep'].includes(run.state)) {
-        // the services went with the process that held them, the next request wakes them
-        if (run.state === 'queued' || run.state === 'running' || run.state === 'up') {
-          // a server that stopped without putting the run to sleep left its volumes where they
-          // were, for the wake to mount
-          if (this.keepsVolumes()) {
-            run.volumesKept = true
+        // no expiry means no time limit: it waits until somebody decides. An expiry that can not
+        // be read rejects it, as a fail-safe; one that is past rejects it too
+        const expiresAt = run.approvals?.[0]?.expiresAt
+        if (expiresAt !== undefined) {
+          const at = Date.parse(expiresAt)
+          const now = this.now()
+          if (!Number.isFinite(at) || at <= now) {
+            this.finish(entry, 'rejected', 'nobody approved it in time')
+          } else {
+            entry.timer = setLongTimeout(() => this.expire(entry), at - now)
           }
-          this.sleep(entry)
-        } else {
-          this.expireLater(entry)
-        }
-        if (!this.keepsVolumes()) {
-          // the backend no longer keeps them, the sweep below removes them
-          delete run.volumesKept
         }
       } else if (run.state === 'asleep') {
-        // its time ran out while the server was down: it ends now, and gives its place back
-        run.stoppedBy ??= 'ttl'
-        this.finish(entry, 'succeeded')
-      } else if (run.state === 'queued' || run.state === 'running') {
-        this.finish(entry, 'failed', `the server stopped while the run was ${run.state}, submit it again`)
-      } else if (run.state === 'up') {
-        // the services went with the process that held them
-        this.finish(entry, 'failed', 'the server stopped while the services were up, start them again')
+        if (this.maySleep(entry)) {
+          this.expireLater(entry)
+          if (!this.keepsVolumes()) {
+            // the backend no longer keeps them, the sweep below removes them
+            delete run.volumesKept
+          }
+        } else {
+          // its time ran out while the server was down: it ends now, and gives its place back
+          run.stoppedBy ??= 'ttl'
+          this.finish(entry, 'succeeded')
+        }
+      } else if (run.state === 'queued' || run.state === 'running' || run.state === 'up') {
+        resuming.push({
+          entry,
+          executed: run.state !== 'queued',
+          queuedAt: String(run.queuedAt ?? run.createdAt ?? ''),
+          clean: clean === true,
+        })
       }
     }
+    resuming
+      .sort((a, b) => Number(b.executed) - Number(a.executed) || a.queuedAt.localeCompare(b.queuedAt))
+      .forEach(({ entry, clean }) => this.resume(entry, clean))
     this.evict()
-    this.options.executor.restored?.(
-      [...this.entries.values()]
-        .filter((entry) => entry.run.volumesKept && !isFinal(entry.run.state))
-        .map((entry) => this.copy(entry.run))
+    try {
+      this.options.executor.restored?.(
+        [...this.entries.values()]
+          .filter((entry) => !isFinal(entry.run.state) && (entry.run.volumesKept || entry.resumed))
+          .map((entry) => this.copy(entry.run))
+      )
+    } catch (e) {
+      // the server starts all the same, what the backend kept is looked at again on the next start
+      this.options.log?.(`the backend could not take back what it kept: ${e instanceof Error ? e.message : e}`)
+    }
+    this.dispatch()
+  }
+
+  // A run that was queued or executing when the server stopped goes back in the queue, under
+  // its id and with what it was pinned to; its tasks that finished are taken from the cache.
+  // It ends instead when it was to end: a cancel or a stop came while the server stopped, its
+  // time ran out, or it took the server down too often. One that can not be read fails.
+  // `clean`: the server that stopped wrote it down with all it said.
+  private resume(entry: Entry, clean: boolean): void {
+    const run = entry.run
+    const was = run.state
+    // what an execution before the restart left goes when the run ends before it executes again
+    entry.resumed = !!run.startedAt
+    const unreadable = unresumable(run)
+    if (unreadable) {
+      // enough of a run to show how it ended, to nobody when its owner is not known
+      if (!run.owner || typeof run.owner.iss !== 'string' || typeof run.owner.sub !== 'string') {
+        run.owner = { iss: '', sub: '' }
+      }
+      run.tasks = Array.isArray(run.tasks) ? run.tasks : []
+      run.accounts = Array.isArray(run.accounts) ? run.accounts : []
+      run.options = run.options && typeof run.options === 'object' ? run.options : {}
+      if (!run.source || typeof run.source !== 'object') {
+        run.source = { type: 'upload', snapshot: '' }
+      }
+      this.finish(
+        entry,
+        'failed',
+        `the server stopped while the run was ${was} and its record can not resume it: ${unreadable}, submit it again`
+      )
+      return
+    }
+    if (run.cancelling) {
+      this.finish(entry, 'cancelled')
+      return
+    }
+    if (run.up && run.stoppedBy) {
+      // stopped while it was up, or replaced
+      this.finish(entry, 'succeeded')
+      return
+    }
+    if (run.up && run.upAt && !(Date.parse(run.expiresAt ?? '') > this.now())) {
+      run.stoppedBy = 'ttl'
+      this.finish(entry, 'succeeded')
+      return
+    }
+    // the time a run gets counts from its first start; a service run that was up gets it again
+    const limit = this.options.maxDuration
+    if (limit && run.startedAt && !run.upAt && this.now() - Date.parse(run.startedAt) >= limit) {
+      this.finish(entry, 'failed', this.tooLong())
+      return
+    }
+    if (was !== 'queued') {
+      run.resumes = (run.resumes ?? 0) + 1
+      if (run.resumes > MAX_RESUMES) {
+        this.finish(
+          entry,
+          'failed',
+          `the server stopped ${run.resumes} times in a row while the run was ${was}, it is not resumed again, submit it again`
+        )
+        return
+      }
+      if (!clean) {
+        // a server that was killed: what the run said since it was last written down is gone
+        run.lostAfter = entry.events.length
+      }
+    }
+    // what it said counts against its limits as before
+    entry.bytes = entry.events.reduce((sum, event) => sum + eventSize(event), 0)
+    delete run.sleepsAt
+    run.state = 'queued'
+    run.queuedAt = this.timestamp()
+    const lost = was !== 'queued' && !clean ? ', the last of its log before is lost' : ''
+    this.record(
+      entry,
+      { type: 'log', task: 'hammerkit', stream: 'stdout', text: `resumed after a server restart${lost}` },
+      true
     )
+    this.record(entry, { type: 'state', state: 'queued' })
+    this.queue.push(entry)
   }
 
   // A run that needs approvals (for the accounts named) waits for them, the others
@@ -643,7 +1026,7 @@ export class RunRegistry {
     approvalAccounts: string[] = []
   ): Run {
     if (this.closed) {
-      throw new RunError('the server is shutting down')
+      throw new ShuttingDownError()
     }
     const waiting = approvalAccounts.length > 0
     if (waiting && this.waiting().length >= this.maxWaiting) {
@@ -680,17 +1063,20 @@ export class RunRegistry {
       tails: new Map(),
       saving: Promise.resolve(),
       keys: {},
+      cursors: new Map(),
     }
     this.entries.set(run.id, entry)
     if (waiting) {
       // before the first event, which is written down with the run
-      const expiresAt = new Date(this.now() + this.approvalTimeout).toISOString()
-      run.approvals = approvalAccounts.map((account) => ({ account, expiresAt }))
+      const expiresAt =
+        this.approvalTimeout === undefined ? undefined : new Date(this.now() + this.approvalTimeout).toISOString()
+      run.approvals = approvalAccounts.map((account) => ({ account, ...(expiresAt ? { expiresAt } : {}) }))
     }
     this.record(entry, { type: 'state', state: run.state })
     if (waiting) {
-      entry.timer = setTimeout(() => this.expire(entry), this.approvalTimeout)
-      entry.timer.unref()
+      if (this.approvalTimeout !== undefined) {
+        entry.timer = setLongTimeout(() => this.expire(entry), this.approvalTimeout)
+      }
     } else {
       this.queue.push(entry)
     }
@@ -931,6 +1317,28 @@ export class RunRegistry {
     )?.run.id
   }
 
+  // The service runs of a sandbox that take its changed files: up, and not replaced or stopped
+  // (a run of the same name that replaces one stops it, and it is still up until it ended, so
+  // only the newest of a name syncs). A host's executor takes none: its sandbox's files are live.
+  upOn(sandbox: string): Run[] {
+    if (!this.options.executor.syncFiles) {
+      return []
+    }
+    return [...this.entries.values()]
+      .filter((entry) => entry.run.state === 'up' && !entry.run.stoppedBy && onSandbox(entry.run, sandbox))
+      .map((entry) => this.copy(entry.run))
+  }
+
+  // Hands the changed files of a sandbox to the services of a service run that is up. False when
+  // the run is not known here, is stopped, or its executor can not take them.
+  syncFiles(id: string, changes: FileChanges): boolean {
+    const entry = this.entries.get(id)
+    if (!entry || entry.run.stoppedBy) {
+      return false
+    }
+    return this.options.executor.syncFiles?.(this.copy(entry.run), changes) ?? false
+  }
+
   // Cancels every run on a sandbox and resolves when none of them runs anymore.
   async stopSandbox(sandbox: string, reason: string): Promise<void> {
     const on = () => [...this.entries.values()].filter((entry) => onSandbox(entry.run, sandbox))
@@ -947,11 +1355,15 @@ export class RunRegistry {
     } else if (entry.run.state === 'awaiting-approval') {
       this.finish(entry, 'cancelled', reason)
     } else if (entry.run.state === 'running') {
+      // written down at once: a server that stops before the run did ends it on its next start
+      entry.run.cancelling = true
+      this.persist(entry)
       entry.abort.abort()
     } else if (entry.run.state === 'up') {
       entry.run.stoppedBy ??= by ?? 'replaced'
       entry.sleeping = false
       entry.restartTo = undefined
+      this.persist(entry)
       entry.mover?.abort.abort()
       entry.abort.abort()
     } else if (entry.run.state === 'asleep') {
@@ -986,7 +1398,10 @@ export class RunRegistry {
     id: string,
     outcome: 'approved' | 'rejected',
     canDecide: AccountCheck,
-    reason?: string
+    reason?: string,
+    // the run is refused, and fails with the reason it gives, when it no longer fits its owner's
+    // lists at the approval (see refuseEntries)
+    refusal?: (run: Run) => string | undefined
   ): DecisionResult {
     const entry = this.entries.get(id)
     if (!entry || !this.mayDecide(entry, canDecide)) {
@@ -999,12 +1414,19 @@ export class RunRegistry {
       return { status: 'not-waiting', state: entry.run.state }
     }
     const by = { iss: decider.iss, sub: decider.sub }
-    const covered = entry.run.approvals.filter((approval) => !approval.approvedBy && canDecide(approval.account))
+    const covered = entry.run.approvals.filter(
+      (approval) => !approval.approvedBy && this.covers(entry, approval.account, canDecide)
+    )
     if (outcome === 'approved' && covered.length === 0) {
       return { status: 'already-approved' }
     }
+    const reasonNow = outcome === 'approved' ? refusal?.(this.copy(entry.run)) : undefined
+    if (reasonNow) {
+      this.finish(entry, 'failed', reasonNow)
+      return { status: 'refused', reason: reasonNow }
+    }
     const accounts = entry.run.approvals
-      .filter((approval) => canDecide(approval.account))
+      .filter((approval) => this.covers(entry, approval.account, canDecide))
       .map((approval) => approval.account)
     this.record(entry, { type: 'approval', outcome, by, accounts, ...(reason ? { reason } : {}) })
     if (outcome === 'rejected') {
@@ -1043,7 +1465,11 @@ export class RunRegistry {
     if (!entry) {
       return undefined
     }
-    const events = entry.events.filter((event) => event.seq > after)
+    // a cursor past the end comes from a server that was killed after it sent what it did not
+    // write down: those events are gone, the ones said again since have their numbers
+    const last = entry.events.length
+    const from = after > last ? Math.min(entry.run.lostAfter ?? last, last) : after
+    const events = entry.events.filter((event) => event.seq > from)
     const finished = FINAL_STATES.includes(entry.run.state)
     if (!finished) {
       entry.listeners.add(listener)
@@ -1094,54 +1520,54 @@ export class RunRegistry {
   }
 
   // The log of a run as far as it was kept, and whether it was cut off.
-  logs(
-    owner: Pick<Principal, 'iss' | 'sub'>,
-    id: string,
-    canUse?: AccountCheck
-  ): { events: StoredEvent[]; index: LogIndex; truncated: boolean } | undefined {
+  logs(owner: Pick<Principal, 'iss' | 'sub'>, id: string, canUse?: AccountCheck): RunLog | undefined {
     const entry = this.find(owner, id, canUse)
     if (!entry) {
       return undefined
     }
-    // only the events since the last read are looked at
-    entry.index ??= new LogIndex()
-    entry.index.update(entry.events)
-    return { events: entry.events, index: entry.index, truncated: entry.truncated }
+    return this.logOf(entry)
   }
 
   // The log of any run, for a caller whose right to read it was checked already (an
   // entitlement with `observe`).
-  logsOf(id: string): { events: StoredEvent[]; index: LogIndex; truncated: boolean } | undefined {
+  logsOf(id: string): RunLog | undefined {
     const entry = this.entries.get(id)
-    if (!entry) {
-      return undefined
-    }
-    entry.index ??= new LogIndex()
-    entry.index.update(entry.events)
-    return { events: entry.events, index: entry.index, truncated: entry.truncated }
+    return entry ? this.logOf(entry) : undefined
   }
 
-  // Stops accepting runs and aborts the ones in flight.
+  private logOf(entry: Entry): RunLog {
+    // only the events since the last read are looked at
+    entry.index ??= new LogIndex()
+    entry.index.update(entry.events)
+    return {
+      events: entry.events,
+      index: entry.index,
+      truncated: entry.truncated,
+      ...(entry.run.lostAfter !== undefined ? { lostAfter: entry.run.lostAfter } : {}),
+    }
+  }
+
+  /**
+   * Stops accepting runs. Without a store the runs in flight are cancelled. With one they are
+   * detached: a queued run stays in the queue of its record, and a running one or a service
+   * run that is up stops its execution without cancelling what it started (RunContext.detached).
+   * The next start takes them all back (restore). The executions get `closeTimeout` to stop,
+   * then every run is written down as it is.
+   */
   async close(): Promise<void> {
     this.closed = true
+    const detach = !!this.options.store
     for (const entry of this.queue.splice(0)) {
-      if (this.maySleep(entry) && this.options.store) {
-        // a woken service run sleeps again, the next start keeps it
-        this.sleep(entry)
-      } else {
+      if (!detach) {
         this.finish(entry, 'cancelled')
       }
     }
     for (const entry of this.entries.values()) {
-      if (entry.run.state === 'asleep') {
+      if (entry.run.state === 'awaiting-approval' && !detach) {
+        this.finish(entry, 'cancelled')
+      } else if (!isFinal(entry.run.state)) {
+        // the record keeps it waiting, asleep or up; the next start takes it back, with its time
         this.clearTimer(entry)
-      } else if (entry.run.state === 'awaiting-approval') {
-        if (this.options.store) {
-          // the record keeps it waiting, the next start takes it back
-          this.clearTimer(entry)
-        } else {
-          this.finish(entry, 'cancelled')
-        }
       }
     }
     // who waits for a run that waits for an approval is told how it stands now
@@ -1149,20 +1575,50 @@ export class RunRegistry {
       done()
     }
     for (const entry of this.entries.values()) {
+      if (detach && !isFinal(entry.run.state)) {
+        // the next server starts the run at the commit it is at
+        this.dropMove(entry)
+      }
       if (entry.run.state === 'running' || entry.run.state === 'up') {
-        // a service run that may sleep is asleep in its record, the next request after the
-        // start wakes it
-        entry.sleeping = this.maySleep(entry) && !!this.options.store
+        // one that stops already (a cancel, its ttl, a sleep, a move) ends as it would
+        if (detach && !entry.abort.signal.aborted) {
+          entry.detached = true
+          clearTimeout(entry.durationTimer)
+        }
         entry.mover?.abort.abort()
         entry.abort.abort()
       }
     }
-    while (
-      this.running > 0 ||
-      this.moving.size > 0 ||
-      [...this.entries.values()].some((entry) => entry.run.state === 'running' || entry.run.state === 'up')
-    ) {
+    // a server without a store waits for its cancels to clean up, however long they take
+    const deadline = detach ? Date.now() + (this.options.closeTimeout ?? CLOSE_TIMEOUT) : Infinity
+    const stopping = () =>
+      new Set([
+        ...this.executions.values(),
+        ...this.moving.values(),
+        ...[...this.entries.values()].filter(
+          (entry) => (entry.run.state === 'running' || entry.run.state === 'up') && !entry.detached
+        ),
+      ])
+    while (stopping().size > 0 && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    const left = stopping().size
+    if (left > 0) {
+      this.options.log?.(
+        `the server stops while ${left} ${
+          left === 1 ? 'run still stops, it is' : 'runs still stop, they are'
+        } written down as ${left === 1 ? 'it is' : 'they are'}`
+      )
+    }
+    if (detach) {
+      // with all they said, for the start that resumes them
+      this.written = true
+      for (const entry of this.entries.values()) {
+        clearTimeout(entry.persistTimer)
+        if (!isFinal(entry.run.state)) {
+          this.persist(entry, true)
+        }
+      }
     }
     // the runs that were stopped are written down before the server is gone, and the records
     // of evicted runs are gone from the store
@@ -1177,7 +1633,13 @@ export class RunRegistry {
 
   // Whoever uses an account the run needed approved is to see it and decide.
   private mayDecide(entry: Entry, canDecide: AccountCheck): boolean {
-    return (entry.run.approvals ?? []).some((approval) => canDecide(approval.account))
+    return (entry.run.approvals ?? []).some((approval) => this.covers(entry, approval.account, canDecide))
+  }
+
+  // whether the decider covers an account of the run: the entries the run reads as it are the ones
+  // they must be allowed to read
+  private covers(entry: Entry, account: string, canDecide: AccountCheck): boolean {
+    return canDecide(account, entriesOf(admittedEntries(entry.run), account))
   }
 
   private expire(entry: Entry): void {
@@ -1188,7 +1650,7 @@ export class RunRegistry {
 
   private clearTimer(entry: Entry): void {
     if (entry.timer) {
-      clearTimeout(entry.timer)
+      entry.timer()
       entry.timer = undefined
     }
   }
@@ -1315,25 +1777,32 @@ export class RunRegistry {
     return this.usage(owner).running.length
   }
 
-  // The run on the same sandbox that executes: a sandbox runs one at a time.
+  // The run on the same sandbox that executes: a sandbox runs one at a time. One that executed
+  // before a restart and resumes holds it from the queue too: what it runs on in the sandbox's
+  // runner is not another run's to clean up.
   private sandboxBusy(run: Run): string | undefined {
     const source = run.source
     if (source.type !== 'sandbox') {
       return undefined
     }
-    return [...this.entries.values()].find((entry) => entry.run.state === 'running' && onSandbox(entry.run, source.id))
-      ?.run.id
+    const resuming = this.entries.get(run.id)?.resumed
+    return [...this.entries.values()].find(
+      (entry) =>
+        onSandbox(entry.run, source.id) &&
+        (entry.run.state === 'running' ||
+          (entry.run.state === 'queued' && entry.resumed && !resuming && entry.run.id !== run.id))
+    )?.run.id
   }
 
-  // The run that executes and holds what the run would (RunExecutor.exclusive)
+  // The run that executes and holds what the run would (RunExecutor.excludes)
   private held(run: Run): string | undefined {
-    const exclusive = this.options.executor.exclusive?.bind(this.options.executor)
-    const key = exclusive?.(run)
-    if (key === undefined) {
+    const executor = this.options.executor
+    if (!executor.excludes) {
       return undefined
     }
-    return [...this.entries.values()].find((entry) => entry.run.state === 'running' && exclusive?.(entry.run) === key)
-      ?.run.id
+    return [...this.entries.values()].find(
+      (entry) => entry.run.state === 'running' && entry.run.id !== run.id && executor.excludes?.(run, entry.run)
+    )?.run.id
   }
 
   // What keeps a queued run from starting, checked as dispatch checks it: what holds it
@@ -1364,7 +1833,8 @@ export class RunRegistry {
   // does not keep the others from the machine. A run on a sandbox another run works on
   // waits for it, as does one that needs what an executing run holds.
   private dispatch(): void {
-    while (this.running < this.maxConcurrent) {
+    // the runs left in the queue start with the next server
+    while (this.running < this.maxConcurrent && !this.closed) {
       const perCaller = this.options.limits?.running ?? Infinity
       const index = this.queue.findIndex(
         (entry) => this.runningOf(entry.run.owner) < perCaller && !this.sandboxBusy(entry.run) && !this.held(entry.run)
@@ -1380,27 +1850,54 @@ export class RunRegistry {
       }
       const [entry] = this.queue.splice(index, 1)
       this.running++
-      this.execute(entry).finally(() => {
+      const execution: Promise<void> = this.execute(entry).finally(() => {
+        this.executions.delete(execution)
         // a service run that is up gave its place back already
         if (!entry.released) {
           this.running--
         }
         this.dispatch()
       })
+      this.executions.set(execution, entry)
     }
   }
 
   private async execute(entry: Entry): Promise<void> {
+    // a run that resumes executes again: what it left is this execution's to remove, and its
+    // time counts from its first start (a service run that was up gets it again)
+    const resumed = !!entry.resumed
+    const continues = resumed && !!entry.run.startedAt && !entry.run.upAt
+    entry.resumed = false
+    // the class its pods take: decided once, when a run without a class field first starts (or a
+    // record written before classes resumes), and kept after that. null means no class applies and
+    // stays null. A stored class the operator removed from the list becomes null and stays null.
+    if (entry.run.priorityClass === undefined) {
+      if (this.options.priorityClassOf) {
+        entry.run.priorityClass = this.options.priorityClassOf(entry.run) ?? null
+      }
+    } else if (
+      typeof entry.run.priorityClass === 'string' &&
+      this.options.priorityClassListed &&
+      !this.options.priorityClassListed(entry.run.priorityClass)
+    ) {
+      entry.run.priorityClass = null
+    }
     entry.run.state = 'running'
-    entry.run.startedAt = this.timestamp()
+    if (!continues) {
+      entry.run.startedAt = this.timestamp()
+    }
     this.record(entry, { type: 'state', state: 'running' })
     // a service run gets this long to be up, then its ttl counts
     const limit = this.options.maxDuration
+    const ran = continues ? Math.max(0, this.now() - Date.parse(entry.run.startedAt as string)) : 0
     entry.durationTimer = limit
-      ? setTimeout(() => {
-          entry.timedOut = true
-          entry.abort.abort()
-        }, limit)
+      ? setTimeout(
+          () => {
+            entry.timedOut = true
+            entry.abort.abort()
+          },
+          Math.max(0, limit - ran)
+        )
       : undefined
     entry.durationTimer?.unref()
     const token = {}
@@ -1415,7 +1912,26 @@ export class RunRegistry {
       await this.options.executor.execute(run, {
         emit: (event) => this.record(entry, event),
         signal: entry.abort.signal,
+        detached: () => !!entry.detached,
+        ...(resumed
+          ? {
+              resumed: {
+                logs: cursorsOf(entry.cursors),
+                // the commands it started in a sandbox's runner, which a run that went on
+                // takes up again
+                ...(continues ? { outputs: { ...entry.outputs } } : {}),
+              },
+            }
+          : {}),
         ...(Object.keys(durations).length > 0 ? { durations } : {}),
+        ...(this.options.artifacts && !entry.run.up
+          ? {
+              artifacts: {
+                directory: this.options.artifacts.directoryOf(run.id),
+                maxBytes: this.options.artifacts.maxBytes,
+              },
+            }
+          : {}),
         ...(entry.run.up
           ? {
               up: (targets: EndpointTarget[]) => this.markUp(entry, targets),
@@ -1423,8 +1939,8 @@ export class RunRegistry {
             }
           : {}),
       })
-      if (entry.holder !== token) {
-        // a move took the services over
+      if (entry.holder !== token || entry.detached) {
+        // a move took the services over, or the run resumes with the next server
         return
       }
       if (this.fallBack(entry, entry.timedOut ? this.tooLong() : 'its services stopped before they were up')) {
@@ -1444,7 +1960,7 @@ export class RunRegistry {
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
-      if (entry.holder !== token) {
+      if (entry.holder !== token || entry.detached) {
         return
       }
       if (this.fallBack(entry, entry.timedOut ? this.tooLong() : message)) {
@@ -1485,6 +2001,7 @@ export class RunRegistry {
       this.moveTo(entry, landing.change)
     }
     entry.run.state = 'up'
+    delete entry.run.resumes
     // one reading of the clock, so the ttl is exactly expiresAt - upAt
     const now = this.now()
     // the ttl counts from the first time, not from a wake
@@ -1709,7 +2226,7 @@ export class RunRegistry {
       ...(change.plan ? { plan: change.plan } : {}),
     }
     const execution = this.executeMove(entry, token, abort, run)
-    this.moving.add(execution)
+    this.moving.set(execution, entry)
     void execution.finally(() => this.moving.delete(execution))
   }
 
@@ -1721,6 +2238,7 @@ export class RunRegistry {
       await this.options.executor.execute(run, {
         emit: (event) => this.record(entry, event),
         signal: abort.signal,
+        detached: () => !!entry.detached,
         up: (targets) => this.moved(entry, token, targets),
         keep: () => (entry.holder === token ? this.keepOf(entry) : 'everything'),
       })
@@ -1733,6 +2251,10 @@ export class RunRegistry {
       failure = `the move took longer than ${formatDuration(this.options.maxDuration as number)} and was stopped`
     }
     this.releaseMover(mover)
+    if (entry.detached) {
+      // the run resumes with the next server, at the commit it is at
+      return
+    }
     if (entry.holder === token) {
       // the run's services were this execution's
       if (entry.restartTo || entry.sleeping) {
@@ -1802,11 +2324,7 @@ export class RunRegistry {
     if (this.closed) {
       // the record keeps it asleep, at the commit it was up at
       this.moveTo(entry, restart, 'the server stopped before the services were up at the commit')
-      if (this.maySleep(entry) && this.options.store) {
-        this.sleep(entry)
-      } else {
-        this.finish(entry, 'failed', 'the server stopped while the services were up, start them again')
-      }
+      this.leaveForRestart(entry)
       return
     }
     // up at its commit, the run is there (markUp); else it goes back (fallBack)
@@ -1844,15 +2362,48 @@ export class RunRegistry {
       text: `did not get up at ${landing.change.source.commit}, starting again at ${from.commit}: ${error}`,
     })
     if (this.closed) {
-      if (this.maySleep(entry) && this.options.store) {
-        this.sleep(entry)
-      } else {
-        this.finish(entry, 'failed', 'the server stopped while the services were up, start them again')
-      }
+      this.leaveForRestart(entry)
       return true
     }
     this.requeue(entry)
     return true
+  }
+
+  // The server stops: a move that waits, executes beside the services or starts them at its
+  // commit does not get there, the run stays at the commit it is at and says so
+  private dropMove(entry: Entry): void {
+    const landing = entry.landing && !entry.landing.recorded ? entry.landing : undefined
+    const change = entry.mover?.change ?? entry.pendingMove ?? landing?.change
+    if (!change) {
+      return
+    }
+    entry.pendingMove = undefined
+    if (landing) {
+      entry.landing = undefined
+      entry.run.source = { ...landing.from.source }
+      if (landing.from.plan) {
+        entry.run.plan = landing.from.plan
+      }
+    }
+    // the execution of a move ends with the server, its record says where it got
+    const mover = entry.mover
+    entry.mover = undefined
+    this.moveTo(entry, change, MOVE_LOST)
+    entry.mover = mover
+  }
+
+  // The server stops while the services of a run stop to start again at another commit: it
+  // sleeps in its record if it may, else the next server resumes it at the commit it was up at
+  private leaveForRestart(entry: Entry): void {
+    if (this.maySleep(entry) && this.options.store) {
+      this.sleep(entry)
+    } else if (this.options.store) {
+      entry.targets = undefined
+      entry.run.state = 'queued'
+      this.record(entry, { type: 'state', state: 'queued' })
+    } else {
+      this.finish(entry, 'failed', 'the server stopped while the services were up, start them again')
+    }
   }
 
   // where a run that moves goes back to: the commit it is at (service runs start from a ref)
@@ -1876,14 +2427,13 @@ export class RunRegistry {
     this.dispatch()
   }
 
-  // Stops a service run at its expiry, and puts one that is up to sleep at its sleepsAt. A
-  // timer can't wait longer than about 24 days, so a longer one looks again then.
+  // Stops a service run at its expiry, and puts one that is up to sleep at its sleepsAt.
   private expireLater(entry: Entry): void {
     this.clearTimer(entry)
     const expiresAt = Date.parse(entry.run.expiresAt ?? '')
     const sleepsAt = entry.run.state === 'up' ? Date.parse(entry.run.sleepsAt ?? '') : NaN
     const next = Number.isFinite(sleepsAt) ? Math.min(expiresAt, sleepsAt) : expiresAt
-    entry.timer = setTimeout(
+    entry.timer = setLongTimeout(
       () => {
         if (isFinal(entry.run.state)) {
           return
@@ -1914,9 +2464,8 @@ export class RunRegistry {
         }
         this.expireLater(entry)
       },
-      Math.max(0, Math.min(next - this.now(), 2 ** 31 - 1))
+      Math.max(0, next - this.now())
     )
-    entry.timer.unref()
   }
 
   private keepsVolumes(): boolean {
@@ -1928,8 +2477,8 @@ export class RunRegistry {
   // the record, so the volumes are removed (RunExecutor.forget) when the run ends asleep, or
   // when a stop came after the sleep began.
   private keepOf(entry: Entry): 'volumes' | undefined {
-    // a run that starts again at another commit keeps them on any server
-    if (entry.restartTo || entry.landing || (entry.sleeping && this.keepsVolumes())) {
+    // a run that starts again at another commit, or with the next server, keeps them on any server
+    if (entry.restartTo || entry.landing || entry.detached || (entry.sleeping && this.keepsVolumes())) {
       entry.run.volumesKept = true
       return 'volumes'
     }
@@ -1971,7 +2520,7 @@ export class RunRegistry {
     }
     const sleepTtl = entry.run.up.sleepTtl
     if (entry.run.state === 'up' && sleepTtl) {
-      // only kept in memory: a server that stops puts the run to sleep anyway
+      // only kept in memory: a run that resumes after a restart is up for its sleepTtl from then
       entry.run.sleepsAt = new Date(this.now() + sleepTtl).toISOString()
       return undefined
     }
@@ -2008,7 +2557,7 @@ export class RunRegistry {
   }
 
   // The end of a run that was up: stopped by somebody, its ttl or a newer run it succeeded,
-  // stopped by the server going away it failed, as its record says after a restart.
+  // stopped by a server without a store going away it failed (one with a store detaches it).
   private endServices(entry: Entry, failure: string): void {
     if (entry.timedOut) {
       this.finish(entry, 'failed', this.tooLong())
@@ -2035,9 +2584,11 @@ export class RunRegistry {
     entry.mover?.abort.abort()
     entry.mover = undefined
     delete entry.run.moving
-    if (entry.run.volumesKept) {
-      // it ends without waking: what was kept for it goes
+    if (entry.run.volumesKept || entry.resumed) {
+      // it ends without waking, or after a restart: what was kept for it, or what an execution
+      // before the restart left, goes
       delete entry.run.volumesKept
+      entry.resumed = false
       const run = this.copy(entry.run)
       Promise.resolve()
         .then(() => this.options.executor.forget?.(run))
@@ -2048,6 +2599,7 @@ export class RunRegistry {
             )
         )
     }
+    delete entry.run.cancelling
     entry.run.state = state
     entry.run.finishedAt = this.timestamp()
     if (error) {
@@ -2085,17 +2637,32 @@ export class RunRegistry {
       this.keepPhase(entry, recorded)
       return
     }
+    if (recorded.type === 'log' && 'cursor' in recorded) {
+      // with the line it came with: a record has the cursor of the last line it has
+      const { cursor, ...line } = recorded
+      if (isLogCursor(cursor)) {
+        keepCursor(entry.cursors, recorded.task, cursor)
+      }
+      recorded = line
+    }
+    if (recorded.type === 'output') {
+      this.keepCommand(entry, recorded)
+      return
+    }
     const event = recorded.type === 'task' ? bounded(recorded) : recorded
     if (event.type === 'log') {
       this.keepTail(entry, event.task, event.text)
     } else if (event.type === 'task') {
       this.keepResult(entry, event)
+      if (event.state === 'succeeded' || event.state === 'failed') {
+        // it got somewhere since the last restart
+        delete entry.run.resumes
+      }
     }
     // an executor that keeps talking can't fill the memory of the server or its disk; the
     // state changes, which are few, are always kept, and the results above are kept apart
     if (!force && event.type !== 'state') {
-      const size =
-        event.type === 'log' ? Buffer.byteLength(event.text) + 64 : event.type === 'task' ? taskEventSize(event) : 64
+      const size = eventSize(event)
       if (entry.events.length >= this.maxEvents || entry.bytes + size > this.maxLogBytes) {
         if (!entry.truncated) {
           entry.truncated = true
@@ -2106,6 +2673,30 @@ export class RunRegistry {
       entry.bytes += size
     }
     this.push(entry, event)
+  }
+
+  // the newest of each command; past MAX_OUTPUT_COMMANDS one that ended makes way for a new one,
+  // which a run that resumes would start again
+  private keepCommand(entry: Entry, event: Extract<RunEvent, { type: 'output' }>): void {
+    const record = toCommandRecord(event)
+    if (!record) {
+      return
+    }
+    const outputs = (entry.outputs ??= {})
+    const started = !(event.command in outputs)
+    if (started && Object.keys(outputs).length >= MAX_OUTPUT_COMMANDS) {
+      const ended = Object.keys(outputs).find((command) => outputs[command].done)
+      if (!ended) {
+        return
+      }
+      delete outputs[ended]
+    }
+    outputs[event.command] = record
+    if (started && !this.closed) {
+      // written down at once: a server killed before its next write would have the run resume
+      // without it, start the command again and kill the one that runs
+      this.persist(entry)
+    }
   }
 
   // once each, from the executor: a phase it reports again (a service run that wakes) is the
@@ -2185,19 +2776,39 @@ export class RunRegistry {
     for (const listener of entry.listeners) {
       listener(stored)
     }
-    // what a restart must not lose: the runs that wait, and how a run ended. A running
-    // run is not kept up to date, it fails with the server.
+    // what a restart must not lose: the runs that wait, and how a run ended, at once; what a
+    // run says while it executes every so often, as the next server resumes it
     if (event.type === 'state' || event.type === 'approval' || event.type === 'extended' || event.type === 'moved') {
       this.persist(entry)
+    } else if (this.options.store && !entry.persistTimer && !this.closed) {
+      entry.persistTimer = setTimeout(() => this.persist(entry), this.options.persistEvery ?? PERSIST_EVERY)
+      entry.persistTimer.unref()
     }
   }
 
-  private persist(entry: Entry): void {
+  // `clean`: the server stops, and the record has all the run said
+  private persist(entry: Entry, clean = false): void {
     const store = this.options.store
+    clearTimeout(entry.persistTimer)
+    entry.persistTimer = undefined
     if (!store) {
       return
     }
-    const record = { run: this.copy(entry.run), events: [...entry.events] }
+    // the check keys of a run that resumes are the ones from before anything of it ran
+    const keys = isFinal(entry.run.state) || Object.keys(entry.keys).length === 0 ? {} : { keys: { ...entry.keys } }
+    // where the logs of its pods got to, for the next server that resumes it
+    const cursors = isFinal(entry.run.state) || entry.cursors.size === 0 ? {} : { cursors: cursorsOf(entry.cursors) }
+    // what the log of a run that resumes holds of the output of its commands, as far as `events` go
+    const outputs =
+      isFinal(entry.run.state) || Object.keys(entry.outputs ?? {}).length === 0 ? {} : { outputs: { ...entry.outputs } }
+    const record = {
+      run: this.copy(entry.run),
+      events: [...entry.events],
+      ...keys,
+      ...cursors,
+      ...outputs,
+      ...(clean || this.written ? { clean: true as const } : {}),
+    }
     entry.saving = entry.saving
       .then(() => store.save(record))
       .catch((e) => this.options.log?.(`could not keep run ${record.run.id}: ${e instanceof Error ? e.message : e}`))

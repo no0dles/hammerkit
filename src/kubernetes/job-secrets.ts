@@ -13,6 +13,7 @@ import { KubernetesInstance } from './kubernetes-instance'
 import { getItemLabels, getResourceName } from './resources'
 import { getContainerSecurity } from './job-placement'
 import { formatNetwork, getEffectiveNetwork, WorkNetwork } from '../planner/work-network'
+import { entriesOf } from '../secrets/entries'
 
 // Where the values are in the pod (an in-memory volume), and where the init container
 // of a secret finds the credential of its account
@@ -118,14 +119,15 @@ export async function ensureJobCredentials(
   kubernetes: WorkKubernetesEnvironment,
   item: WorkItem<ContainerWorkTask | ContainerWorkService>,
   secrets: JobSecret[],
-  admitted: string[] | undefined
+  admitted: string[] | undefined,
+  admittedEntries?: { [account: string]: string[] }
 ): Promise<CredentialFiles> {
   const server = kubernetes.server
   const files: CredentialFiles = {}
   if (!server || secrets.length === 0) {
     return files
   }
-  assertJobAccounts(secrets, server, admitted)
+  assertJobAccounts(secrets, server, admitted, admittedEntries)
   const data: { [key: string]: string } = {}
   for (const account of accountsOf(secrets)) {
     const credentials = server.accounts[account]
@@ -192,18 +194,33 @@ export async function ensureJobCredentials(
 export function assertJobAccounts(
   secrets: JobSecret[],
   server: WorkKubernetesServer,
-  admitted: string[] | undefined
+  admitted: string[] | undefined,
+  admittedEntries?: { [account: string]: string[] }
 ): void {
   for (const { secret, source } of secrets) {
     const label = `secret ${getSecretName(secret)} (${describeSecretSource(secret)})`
     if (admitted && !admitted.includes(source.account)) {
       throw new Error(`${label}: the run was not admitted for the account ${source.account}`)
     }
+    assertAdmittedEntry(label, source, admittedEntries)
     if (!server.accounts[source.account]) {
       throw new Error(
         `${label}: the account ${source.account} has no credential on this cluster (accounts.${source.account}.kubernetes)`
       )
     }
+  }
+}
+
+// Refuses an entry of a secret the run was not admitted for, as the server does when it reads the
+// secret itself (see entries.ts). Nothing is minted or copied for it.
+function assertAdmittedEntry(
+  label: string,
+  source: ProviderSource,
+  admitted: { [account: string]: string[] } | undefined
+): void {
+  const entry = `${source.provider}:${source.ref}`
+  if (admitted && !entriesOf(admitted, source.account).includes(entry)) {
+    throw new Error(`${label}: the run was not admitted for the entry ${entry} of the account ${source.account}`)
   }
 }
 
@@ -294,6 +311,8 @@ export function getJobSecretSpec(
     if (allowed && !allowed.includes(source.account)) {
       throw new Error(`${label}: the run was not admitted for the account ${source.account}`)
     }
+    // the entry is refused before the init container that reads it is built, see assertAdmittedEntry
+    assertAdmittedEntry(label, source, environment.hosted?.entries)
     const image = server.providers[source.provider]?.image
     if (!image) {
       throw new Error(`${label}: this server names no image for the provider ${source.provider}`)

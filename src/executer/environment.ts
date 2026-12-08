@@ -6,6 +6,8 @@ import { Writable } from 'stream'
 import { SecretRegistry } from '../utils/redact'
 import type { SecretCatalog } from '../secrets/secret-catalog'
 import type { Prompt } from '../utils/terminal-prompt'
+import type { RunnerCommands } from './runner-commands'
+import type { CachePushCredential } from '../cache/backends/registry/push-credentials'
 
 // How a hammerkit server runs the engine for somebody else's build file. Its
 // secret providers and accounts are the operator's, never the build file's, and
@@ -15,6 +17,9 @@ export interface HostedPolicy {
   // the accounts the run may read secrets as; a secret of any other is refused when
   // it is fetched, whatever the plan said
   accounts?: string[]
+  // per account, the entries (`<provider>:<ref>`) of its secrets the run may read as it; a secret of any
+  // other is refused when it is fetched (see server/entries.ts)
+  entries?: { [account: string]: string[] }
   // where container tasks and services run: the cluster of the server's Kubernetes
   // backend, in place of the build file's environment
   kubernetes?: WorkKubernetesEnvironment
@@ -30,6 +35,14 @@ export interface HostedPolicy {
   // variables, not their values (withSymbolicValues). The processes it starts, such as the
   // git fetch of an include, still get `processEnvs`.
   buildFileEnvs?: { [key: string]: string | undefined }
+  // what the commands of a task in a sandbox's runner know of the run (see sandbox-runner.ts)
+  runnerCommands?: RunnerCommands
+  // the credential a trusted run writes its registry cache with, set by the server for that
+  // run only (see push-credentials.ts); left out for any other run, which only reads
+  cachePush?: CachePushCredential
+  // the registry hosts a server run may read its caches from (`cache.registries`, and the
+  // registry of each `cache.push` rule)
+  cacheRegistries?: string[]
 }
 
 export interface Environment {

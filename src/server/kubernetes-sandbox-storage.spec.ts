@@ -14,21 +14,59 @@ import {
 import { rm } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { Readable, Writable } from 'stream'
+import { pathToFileURL } from 'url'
+import { PassThrough, Readable, Writable } from 'stream'
+import { vi } from 'vitest'
 import { extract as extractTar } from 'tar'
 import { packArchive } from '../utils/tar'
 import { KubernetesInstance } from '../kubernetes/kubernetes-instance'
 import { getKubernetesPersistence, getSandboxAffinity, getWorkspacePodSpec } from '../kubernetes/volumes'
 import { getCallerNamespace } from './kubernetes-backend'
-import { AnswerReader, getSandboxNames, KubernetesSandboxStorage } from './kubernetes-sandbox-storage'
+import {
+  AnswerReader,
+  ConnectionClosedError,
+  getFilesPod,
+  getSandboxNames,
+  KubernetesSandboxStorage,
+} from './kubernetes-sandbox-storage'
+import { sandboxPriorityClass } from './priority-class'
 import { SandboxFileError } from './sandbox-files'
 import { sandboxPodMain } from './sandbox-pod'
 import { SandboxError, SandboxRegistry } from './sandboxes'
-import { KubernetesBackend, ServerConfig, serverConfigSchema } from './server-config'
+import { entitlementSchema, KubernetesBackend, ServerConfig, serverConfigSchema } from './server-config'
 
 const alice = { iss: 'https://idp.corp', sub: 'alice' }
 const bob = { iss: 'https://idp.corp', sub: 'bob' }
 const REPO = 'git.test/corp/payments'
+// the readyState values of a websocket
+const WS_OPEN = 1
+const WS_CLOSED = 3
+
+describe('the pod of the files of a sandbox', () => {
+  const backend = serverConfigSchema.parse({
+    issuers: [{ issuer: 'https://idp.corp', audience: 'hammerkit' }],
+    backend: { type: 'kubernetes', priorityClasses: ['hk-high', 'hk-low'] },
+  }).backend as KubernetesBackend
+  const order = backend.type === 'kubernetes' ? backend.priorityClasses : undefined
+  const key = { id: 'sbx_gQG2IOLhrECejrl2', owner: alice }
+  const entitlements = [
+    { subject: alice, builds: 'run', priorityClass: 'hk-low' },
+    { subject: bob, builds: 'run' },
+  ].map((entitlement) => entitlementSchema.parse(entitlement))
+
+  it('takes the priority class its owner’s entitlements give, and none when they give none', () => {
+    const owned = getFilesPod(backend, key, 'hammerkit-owner', sandboxPriorityClass(order, entitlements, alice))
+    expect(owned.spec?.priorityClassName).toBe('hk-low')
+    expect(owned.spec?.containers[0].name).toBe('files')
+    const unclassed = getFilesPod(
+      backend,
+      { ...key, owner: bob },
+      'hammerkit-bob',
+      sandboxPriorityClass(order, entitlements, bob)
+    )
+    expect(unclassed.spec).not.toHaveProperty('priorityClassName')
+  })
+})
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync(
@@ -57,6 +95,19 @@ function fakeCluster(root: string) {
   const podDeletes: { name: string; propagationPolicy?: string }[] = []
   let uids = 0
   let quotaFull = false
+  // what goes wrong in the next uploads, one each: `cut` the connection closes while the stdin of
+  // the upload is read, `abort` the same with the fetch cancelled then, `fail` tar fails once it
+  // read all of its input
+  const uploadFaults: ('cut' | 'abort' | 'fail')[] = []
+  let onAbort: (() => void) | undefined
+  // whether the next download (a tar that writes out of the pod) fails
+  let downloadFails = false
+  // how many of the next execs the cluster refuses before they get a connection
+  let refusals = 0
+  // how often the pods of a namespace were listed
+  let listed = 0
+  // commands (by program) that wait before they run, until `release`
+  const holds = new Map<string, { promise: Promise<void>; open: () => void; reached: number }>()
   // namespaces the server can not read: those of another server
   const forbidden = new Set<string>()
   // when the claims made next were made
@@ -101,6 +152,11 @@ function fakeCluster(root: string) {
     },
     appsApi: {
       async listNamespacedDeployment({ namespace, labelSelector }: any) {
+        const held = holds.get('list-deployments')
+        if (held) {
+          held.reached++
+          await held.promise
+        }
         const terms: string[][] = labelSelector.split(',').map((term: string) => term.split('='))
         return {
           items: [...objects.values()].filter(
@@ -140,6 +196,7 @@ function fakeCluster(root: string) {
         return read('Pod', namespace, name)
       },
       async listNamespacedPod({ namespace, labelSelector }: any) {
+        listed++
         const terms = labelSelector.split(',')
         const matches = (labels: { [key: string]: string } = {}) =>
           terms.every((term: string) =>
@@ -156,8 +213,11 @@ function fakeCluster(root: string) {
           ),
         }
       },
-      async deleteNamespacedPod({ name, namespace, propagationPolicy }: any) {
-        read('Pod', namespace, name)
+      async deleteNamespacedPod({ name, namespace, propagationPolicy, body }: any) {
+        const pod = read('Pod', namespace, name)
+        if (body?.preconditions?.uid && body.preconditions.uid !== pod.metadata.uid) {
+          throw Object.assign(new Error('the uid precondition failed'), { code: 409 })
+        }
         podDeletes.push({ name, propagationPolicy })
         objects.delete(keyOf('Pod', namespace, name))
       },
@@ -193,6 +253,14 @@ function fakeCluster(root: string) {
         _tty: boolean,
         status: (status: any) => void
       ) {
+        if (refusals > 0) {
+          // the cluster refuses the upgrade; the client has read stdin from the start, as it does
+          refusals--
+          stdin?.on('data', () => undefined)
+          // the refusal comes after the throttle has read the first bytes and waits for a connection
+          await new Promise((resolve) => setTimeout(resolve, 50))
+          throw new Error('unable to upgrade connection: pod not found')
+        }
         commands.push(command)
         const pod = read('Pod', namespace, podName)
         const claimOf = (volume: string) =>
@@ -218,19 +286,57 @@ function fakeCluster(root: string) {
         if (command[0] === 'timeout') {
           command = command.slice(2)
         }
-        const socket = new EventEmitter() as EventEmitter & { close(): void }
-        socket.close = () => undefined
+        // a websocket of the cluster: open until it is closed, which the client's own close does
+        const socket = Object.assign(new EventEmitter(), {
+          readyState: WS_OPEN,
+          close: () => {
+            socket.readyState = WS_CLOSED
+          },
+        })
         const run = async () => {
+          await holds.get(command[0])?.promise
           if (command[0] === 'hammerkit') {
             await sandboxPodMain(directory, stdin as Readable, stdout)
           } else if (command[0] === 'tar') {
+            if (downloadFails) {
+              downloadFails = false
+              throw new Error('tar: write error')
+            }
+            const archive: Buffer[] = []
             await new Promise<void>((resolve, reject) =>
               Readable.from(packArchive({ cwd: realpathSync(local(command[4])), portable: true }, ['.']))
                 .on('error', reject)
+                .on('data', (chunk) => archive.push(Buffer.from(chunk)))
                 .on('end', resolve)
-                .pipe(stdout, { end: false })
             )
+            // a pod that was deleted while its command ran ends the stream where it was
+            const whole = Buffer.concat(archive)
+            stdout.write(objects.get(keyOf('Pod', namespace, podName)) === pod ? whole : whole.subarray(0, 700))
           } else {
+            const fault = command[2]?.includes('tar xf') ? uploadFaults.shift() : undefined
+            if (fault) {
+              let cut = false
+              for await (const chunk of stdin as Readable) {
+                expect((chunk as Buffer).length).toBeGreaterThan(0)
+                if (!cut && fault !== 'fail') {
+                  // the connection is closed while the upload is read: the client drops what it is
+                  // given from now on, and reports the close only after the stdin ended
+                  cut = true
+                  socket.readyState = WS_CLOSED
+                  if (fault === 'abort') {
+                    onAbort?.()
+                  }
+                }
+              }
+              if (cut) {
+                socket.emit('close')
+              }
+              throw new Error(
+                fault === 'fail'
+                  ? 'tar: Damaged archive'
+                  : 'tar: Truncated input (needed 512 more bytes, only 0 available)'
+              )
+            }
             const target = local(command[4])
             await rm(target, { recursive: true, force: true })
             mkdirSync(target, { recursive: true })
@@ -266,6 +372,20 @@ function fakeCluster(root: string) {
     podDeletes,
     claimDirectory,
     fullQuota: () => (quotaFull = true),
+    // the next uploads, each with what goes wrong in it (see uploadFaults)
+    uploadFaults: (...faults: ('cut' | 'abort' | 'fail')[]) => uploadFaults.push(...faults),
+    onAbort: (run: () => void) => (onAbort = run),
+    failDownload: () => (downloadFails = true),
+    refuseExecs: (times: number) => (refusals = times),
+    hold: (program: string) => {
+      let open!: () => void
+      const promise = new Promise<void>((resolve) => (open = resolve))
+      holds.set(program, { promise, open, reached: 0 })
+    },
+    listed: () => listed,
+    // how many commands or calls waited at the hold of `program` so far
+    reached: (program: string) => holds.get(program)?.reached ?? 0,
+    release: (program: string) => holds.get(program)?.open(),
     forbid: (namespace: string) => forbidden.add(namespace),
     makeClaimsAt: (time: number) => (created = time),
   }
@@ -326,6 +446,100 @@ describe('sandboxes on a cluster', () => {
   })
 
   afterEach(() => rmSync(root, { recursive: true, force: true }))
+
+  // the uploads the cluster ran: each attempt of one is a command with `tar xf`
+  const uploads = () => cluster.commands.filter((command) => command[2]?.includes('tar xf')).length
+
+  it('retries a small upload whose connection closed while its stdin was read, once', async () => {
+    cluster.uploadFaults('cut')
+    const sandbox = await registryWith().create(alice, REPO, 'main')
+    expect(sandbox.commit).toBe(commit)
+    expect(uploads()).toBe(2)
+    const files = cluster.claimDirectory(namespace, getSandboxNames(sandbox.id).claim)
+    expect(readFileSync(join(files, 'files', 'src', 'app.ts'), 'utf8')).toContain('41')
+  })
+
+  it('fails with ConnectionClosedError when the retry closes too, and says so', async () => {
+    cluster.uploadFaults('cut', 'cut')
+    const storage = storageWith()
+    const fetch = {
+      url: pathToFileURL(repository).href,
+      ref: 'main',
+      env: { ...(process.env as Record<string, string>) },
+    }
+    const failed = await storage
+      .create({ id: 'sbx_closed', owner: alice }, { ...fetch, signal: AbortSignal.timeout(60_000) })
+      .catch((e: unknown) => e)
+    expect(failed).toBeInstanceOf(ConnectionClosedError)
+    expect((failed as Error).message).toBe('the connection to the files pod closed during the upload')
+    expect(uploads()).toBe(2)
+  })
+
+  it('keeps tar’s error for an upload whose stdin was sent whole, and does not retry it', async () => {
+    cluster.uploadFaults('fail')
+    await expect(registryWith().create(alice, REPO, 'main')).rejects.toThrow(
+      'sh in the pod of the sandbox failed: Error: tar: Damaged archive'
+    )
+    expect(uploads()).toBe(1)
+  })
+
+  it('keeps the error of a download, whose stdin is none, and does not retry it', async () => {
+    const storage = storageWith()
+    const sandbox = await registryWith(storage).create(alice, REPO, 'main')
+    cluster.failDownload()
+    const uploadsBefore = uploads()
+    const pod = { namespace, name: getSandboxNames(sandbox.id).pod }
+    const out = new Writable({ write: (_chunk, _encoding, callback) => callback() })
+    const download = (storage as unknown as { exec: (...args: unknown[]) => Promise<void> }).exec(
+      pod,
+      ['tar', 'cf', '-', '-C', '/claim/files', '.'],
+      null,
+      out,
+      new AbortController().signal
+    )
+    await expect(download).rejects.toThrow('tar in the pod of the sandbox failed: Error: tar: write error')
+    expect(uploads()).toBe(uploadsBefore)
+  })
+
+  it('stops reading the stdin of an exec the cluster refused, and polls for nothing after', async () => {
+    const storage = storageWith()
+    const sandbox = await registryWith(storage).create(alice, REPO, 'main')
+    const pod = { namespace, name: getSandboxNames(sandbox.id).pod }
+    // a stdin with its first bytes and no end yet: the throttle reads it, and waits for a connection
+    const stdin = new PassThrough()
+    stdin.write(Buffer.from('archive'))
+    cluster.refuseExecs(1)
+    const timers = vi.spyOn(globalThis, 'setTimeout')
+    const exec = (storage as unknown as { exec: (...args: unknown[]) => Promise<void> }).exec.bind(storage)
+    await expect(exec(pod, ['sh', '-c', 'tar xf -'], stdin, null, new AbortController().signal)).rejects.toThrow(
+      'unable to upgrade connection'
+    )
+    expect(stdin.destroyed).toBe(true)
+    // the throttle waits in steps of 10 ms: none is taken once the exec settled
+    const steps = () => timers.mock.calls.filter(([, delay]) => delay === 10).length
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const after = steps()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(steps()).toBe(after)
+    timers.mockRestore()
+  })
+
+  it('does not retry an upload whose fetch was cancelled while it went', async () => {
+    const storage = storageWith()
+    const controller = new AbortController()
+    cluster.uploadFaults('abort')
+    cluster.onAbort(() => controller.abort())
+    const fetch = {
+      url: pathToFileURL(repository).href,
+      ref: 'main',
+      env: { ...(process.env as { [key: string]: string }) },
+      signal: controller.signal,
+    }
+    await expect(storage.create({ id: 'sbx_cancelled', owner: alice }, fetch)).rejects.toThrow(
+      'in the pod of the sandbox was cancelled'
+    )
+    expect(uploads()).toBe(1)
+  })
 
   it('keeps a sandbox as a claim in the caller’s namespace, which its pod fetches into', async () => {
     const registry = registryWith()
@@ -711,6 +925,158 @@ describe('sandboxes on a cluster', () => {
         expect(cluster.objects.has(`${kind}/${namespace}/proxy-a`)).toBe(false)
         expect(cluster.objects.has(`${kind}/${namespace}/proxy-b`)).toBe(true)
       }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  // Lets timers and the work of the files go on, in turns, until `condition` holds. The bound is
+  // real time: a slow machine does real file work between the turns.
+  const until = async (condition: () => boolean) => {
+    const give = Date.now() + 60 * 1000
+    while (!condition() && Date.now() < give) {
+      await vi.advanceTimersByTimeAsync(10)
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    expect(condition()).toBe(true)
+  }
+
+  // What can start after a look at the pods of the run has started: a few turns past it
+  const settle = async () => {
+    await vi.advanceTimersByTimeAsync(500)
+    for (let turn = 0; turn < 20; turn++) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+  }
+
+  it('does not take the pod a request started while the pod of the run made way, and so cuts its copy', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const storage = storageWith()
+      const entered = vi.spyOn(storage, 'attach')
+      const registry = registryWith(storage)
+      const sandbox = await registry.create(alice, REPO, 'main')
+      const names = getSandboxNames(sandbox.id)
+      const attached = await registry.attach(sandbox.id, join(root, 'run', 'sandbox'))
+      // a request under way (a read of the sync of a service run) which the pod answers first
+      cluster.hold('hammerkit')
+      const before = cluster.commands.length
+      const reading = registry.files(alice, sandbox.id).read('src/app.ts', {})
+      await until(() => cluster.commands.length > before)
+      cluster.objects.set(`Pod/${namespace}/job-1`, {
+        kind: 'Pod',
+        metadata: { name: 'job-1', namespace, labels: { 'hammerkit.dev/sandbox': names.label } },
+        status: {
+          phase: 'Pending',
+          conditions: [
+            {
+              type: 'PodScheduled',
+              status: 'False',
+              reason: 'Unschedulable',
+              lastTransitionTime: new Date(Date.now() - 60 * 1000).toISOString(),
+            },
+          ],
+        },
+      })
+      await vi.advanceTimersByTimeAsync(3100)
+      // the next run of the sandbox copies its files while the pod waits for the read
+      cluster.hold('tar')
+      const copying = registry.attach(sandbox.id, join(root, 'next', 'sandbox'))
+      copying.catch(() => undefined)
+      // it waits for the pod that goes once its attach is in the storage (usePod is its first step)
+      await until(() => entered.mock.calls.length === 2)
+      cluster.release('hammerkit')
+      await until(() => cluster.podDeletes.length > 0)
+      cluster.release('tar')
+      let done = false
+      void copying.finally(() => (done = true))
+      await until(() => done)
+      const next = await copying
+      await reading
+      expect(readFileSync(join(root, 'next', 'sandbox', 'src', 'app.ts'), 'utf8')).toContain('41')
+      // the pod made way once: the one after it was not deleted by the name of the first
+      expect(cluster.podDeletes).toEqual([{ name: names.pod, propagationPolicy: 'Orphan' }])
+      next.release?.()
+      attached.release?.()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('copies the files for a run with the pod it holds, while the pod is stopped meanwhile', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const storage = storageWith()
+      const registry = registryWith(storage)
+      const sandbox = await registry.create(alice, REPO, 'main')
+      // the attach holds the pod and waits for the proxies of the run before
+      cluster.hold('list-deployments')
+      const attaching = registry.attach(sandbox.id, join(root, 'run', 'sandbox'))
+      attaching.catch(() => undefined)
+      await until(() => cluster.reached('list-deployments') > 0)
+      const stopping = (storage as unknown as { stopPod(key: unknown): Promise<void> }).stopPod({
+        id: sandbox.id,
+        owner: alice,
+      })
+      stopping.catch(() => undefined)
+      cluster.release('list-deployments')
+      let done = false
+      void attaching.finally(() => (done = true))
+      // well before the five minutes a pod waits for requests that do not end
+      await vi.advanceTimersByTimeAsync(1000)
+      await until(() => done)
+      const attached = await attaching
+      expect(readFileSync(join(root, 'run', 'sandbox', 'src', 'app.ts'), 'utf8')).toContain('41')
+      attached.release?.()
+      await until(() => cluster.podDeletes.length > 0)
+      await stopping
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the pod for a run that copies the files while the pod of another run finds no room', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const registry = registryWith()
+      const sandbox = await registry.create(alice, REPO, 'main')
+      const names = getSandboxNames(sandbox.id)
+      const first = await registry.attach(sandbox.id, join(root, 'first', 'sandbox'))
+      // the next run holds the pod too, and waits for the proxies of the run before its copy
+      cluster.hold('list-deployments')
+      const copying = registry.attach(sandbox.id, join(root, 'next', 'sandbox'))
+      copying.catch(() => undefined)
+      // it holds the pod once it waits for the proxies of the run before
+      await until(() => cluster.reached('list-deployments') > 0)
+      cluster.objects.set(`Pod/${namespace}/job-1`, {
+        kind: 'Pod',
+        metadata: { name: 'job-1', namespace, labels: { 'hammerkit.dev/sandbox': names.label } },
+        status: {
+          phase: 'Pending',
+          conditions: [
+            {
+              type: 'PodScheduled',
+              status: 'False',
+              reason: 'Unschedulable',
+              lastTransitionTime: new Date(Date.now() - 60 * 1000).toISOString(),
+            },
+          ],
+        },
+      })
+      const listed = cluster.listed()
+      await vi.advanceTimersByTimeAsync(3100)
+      await until(() => cluster.listed() > listed)
+      await settle()
+      // the pod of the first run found no room, and the copy of the next one is not over
+      expect(cluster.podDeletes).toEqual([])
+      cluster.release('list-deployments')
+      let done = false
+      void copying.finally(() => (done = true))
+      await until(() => done)
+      const next = await copying
+      expect(readFileSync(join(root, 'next', 'sandbox', 'src', 'app.ts'), 'utf8')).toContain('41')
+      next.release?.()
+      first.release?.()
     } finally {
       vi.useRealTimers()
     }

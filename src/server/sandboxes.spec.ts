@@ -251,6 +251,79 @@ describe('SandboxRegistry', () => {
     })
   })
 
+  it('refuses a fetch over an ignored file the ref has', async () => {
+    // an ignored file is no change: the sandbox is clean with it, and the checkout over the
+    // tracked file of the ref would overwrite it
+    writeFileSync(join(repository, '.gitignore'), 'node_modules\nlocal.cfg\n')
+    git(repository, 'commit', '--quiet', '-am', 'ignore local.cfg')
+    git(repository, 'checkout', '--quiet', 'next')
+    writeFileSync(join(repository, 'local.cfg'), 'from-next\n')
+    git(repository, 'add', '-f', 'local.cfg')
+    git(repository, 'commit', '--quiet', '-m', 'track local.cfg')
+    git(repository, 'checkout', '--quiet', 'main')
+    const sandboxes = registryWith()
+    const sandbox = await sandboxes.create(alice, REPO, 'main')
+    const local = join((await sandboxes.attach(sandbox.id, root)).directory, 'local.cfg')
+    writeFileSync(local, 'mine\n')
+    const before = await sandboxes.state(sandbox.id)
+    expect(before.clean).toBe(true)
+    await expect(sandboxes.fetch(alice, sandbox.id, 'next')).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringMatching(/"local\.cfg"/),
+    })
+    expect(readFileSync(local, 'utf8')).toBe('mine\n')
+    expect(sandboxes.get(alice, sandbox.id)?.ref).toBe('main')
+    expect(await sandboxes.state(sandbox.id)).toEqual(before)
+  })
+
+  it('refuses a fetch over an ignored directory the ref has as a file', async () => {
+    writeFileSync(join(repository, '.gitignore'), 'node_modules\nbuild/\n')
+    git(repository, 'commit', '--quiet', '-am', 'ignore build')
+    git(repository, 'checkout', '--quiet', 'next')
+    writeFileSync(join(repository, 'build'), 'from-next\n')
+    git(repository, 'add', 'build')
+    git(repository, 'commit', '--quiet', '-m', 'track build')
+    git(repository, 'checkout', '--quiet', 'main')
+    const sandboxes = registryWith()
+    const sandbox = await sandboxes.create(alice, REPO, 'main')
+    const files = (await sandboxes.attach(sandbox.id, root)).directory
+    mkdirSync(join(files, 'build'))
+    writeFileSync(join(files, 'build', 'out.txt'), 'mine\n')
+    const before = await sandboxes.state(sandbox.id)
+    expect(before.clean).toBe(true)
+    await expect(sandboxes.fetch(alice, sandbox.id, 'next')).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringMatching(/"build\/out\.txt"/),
+    })
+    expect(readFileSync(join(files, 'build', 'out.txt'), 'utf8')).toBe('mine\n')
+    expect(sandboxes.get(alice, sandbox.id)?.ref).toBe('main')
+    expect(await sandboxes.state(sandbox.id)).toEqual(before)
+  })
+
+  it('refuses a fetch over an ignored file the ref has as a directory', async () => {
+    writeFileSync(join(repository, '.gitignore'), 'node_modules\nlocal.cfg\n')
+    git(repository, 'commit', '--quiet', '-am', 'ignore local.cfg')
+    git(repository, 'checkout', '--quiet', 'next')
+    mkdirSync(join(repository, 'local.cfg'))
+    writeFileSync(join(repository, 'local.cfg', 'inner.txt'), 'from-next\n')
+    git(repository, 'add', 'local.cfg')
+    git(repository, 'commit', '--quiet', '-m', 'track local.cfg/inner.txt')
+    git(repository, 'checkout', '--quiet', 'main')
+    const sandboxes = registryWith()
+    const sandbox = await sandboxes.create(alice, REPO, 'main')
+    const local = join((await sandboxes.attach(sandbox.id, root)).directory, 'local.cfg')
+    writeFileSync(local, 'mine\n')
+    const before = await sandboxes.state(sandbox.id)
+    expect(before.clean).toBe(true)
+    await expect(sandboxes.fetch(alice, sandbox.id, 'next')).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringMatching(/"local\.cfg"/),
+    })
+    expect(readFileSync(local, 'utf8')).toBe('mine\n')
+    expect(sandboxes.get(alice, sandbox.id)?.ref).toBe('main')
+    expect(await sandboxes.state(sandbox.id)).toEqual(before)
+  })
+
   it('says what is wrong with a ref', async () => {
     const sandboxes = registryWith()
     await expect(sandboxes.create(alice, REPO, 'missing')).rejects.toMatchObject({
@@ -508,6 +581,17 @@ describe('SandboxRegistry', () => {
     await sandboxes.measure(sandbox.id)
     expect(sandboxes.get(alice, sandbox.id)?.bytes).toBeGreaterThanOrEqual(sandbox.bytes + 64 * 1024)
     expect(registryWith({ bytes: sandbox.bytes }).overLimit(alice)).toBeUndefined()
+  })
+
+  it('tells the listeners of a change after an edit and after a run wrote to the files', async () => {
+    const sandboxes = registryWith()
+    const sandbox = await sandboxes.create(alice, REPO, 'main')
+    const changed: string[] = []
+    sandboxes.onChange((id) => changed.push(id))
+    await sandboxes.edit(alice, sandbox.id, [{ op: 'write', path: 'notes/new.txt', content: 'hi' }])
+    expect(changed).toEqual([sandbox.id])
+    await sandboxes.measure(sandbox.id)
+    expect(changed).toEqual([sandbox.id, sandbox.id])
   })
 
   it('keeps edits within the server total, and counts what they free', async () => {
@@ -781,6 +865,108 @@ describe('SandboxRegistry', () => {
         message: `agent/mine is at ${pushed.commit}, which the sandbox is no longer on: push to a new branch`,
       })
       expect(git(repository, 'rev-parse', 'agent/mine')).toBe(pushed.commit)
+    })
+
+    it('pushes to the branch it was created from while the branch is still where the sandbox started', async () => {
+      const sandboxes = registryWith()
+      git(repository, 'branch', 'agent/own', 'main')
+      const sandbox = await sandboxes.create(alice, REPO, 'agent/own')
+      writeFileSync(join((await sandboxes.attach(sandbox.id, root)).directory, 'input.txt'), 'changed')
+      const pushed = await sandboxes.push(alice, sandbox.id, 'agent/own', author, allowed)
+      expect(git(repository, 'rev-parse', 'agent/own^')).toBe(first)
+      expect(pushed).toMatchObject({ commit: git(repository, 'rev-parse', 'agent/own'), ref: 'agent/own' })
+    })
+
+    it('refuses the branch it was created from once the branch moved since the sandbox started', async () => {
+      const sandboxes = registryWith()
+      git(repository, 'branch', 'agent/own', 'main')
+      const sandbox = await sandboxes.create(alice, REPO, 'agent/own')
+      const files = (await sandboxes.attach(sandbox.id, root)).directory
+      git(repository, 'branch', '--force', 'agent/own', 'next')
+      writeFileSync(join(files, 'input.txt'), 'changed')
+      await expect(sandboxes.push(alice, sandbox.id, 'agent/own', author, allowed)).rejects.toMatchObject({
+        status: 409,
+        message: 'agent/own moved since this sandbox started, push to a new branch',
+      })
+      expect(git(repository, 'rev-parse', 'agent/own')).toBe(second)
+    })
+
+    it('refuses another existing branch, even one at the commit the sandbox started from', async () => {
+      const sandboxes = registryWith()
+      git(repository, 'branch', 'agent/own', 'main')
+      const sandbox = await sandboxes.create(alice, REPO, 'agent/own')
+      const files = (await sandboxes.attach(sandbox.id, root)).directory
+      git(repository, 'branch', 'agent/twin', 'main')
+      writeFileSync(join(files, 'input.txt'), 'changed')
+      await expect(sandboxes.push(alice, sandbox.id, 'agent/twin', author, allowed)).rejects.toMatchObject({
+        status: 409,
+        message: 'agent/twin exists and this sandbox did not push it, push to a new branch',
+      })
+      expect(git(repository, 'rev-parse', 'agent/twin')).toBe(first)
+    })
+
+    it('pushes to the branch it was created from again, and keeps both commits on it', async () => {
+      const sandboxes = registryWith()
+      git(repository, 'branch', 'agent/own', 'main')
+      const sandbox = await sandboxes.create(alice, REPO, 'agent/own')
+      const files = (await sandboxes.attach(sandbox.id, root)).directory
+      writeFileSync(join(files, 'input.txt'), 'changed')
+      const once = await sandboxes.push(alice, sandbox.id, 'agent/own', author, allowed)
+      writeFileSync(join(files, 'input.txt'), 'changed again')
+      const twice = await sandboxes.push(alice, sandbox.id, 'agent/own', author, allowed)
+      expect(twice.commit).not.toBe(once.commit)
+      expect(git(repository, 'rev-parse', 'agent/own')).toBe(twice.commit)
+      expect(git(repository, 'rev-parse', 'agent/own^')).toBe(once.commit)
+      expect(git(repository, 'rev-parse', 'agent/own^^')).toBe(first)
+    })
+
+    it('refuses the branch it was created from once it pushed to it and the branch was reset', async () => {
+      const sandboxes = registryWith()
+      git(repository, 'branch', 'agent/own', 'main')
+      const sandbox = await sandboxes.create(alice, REPO, 'agent/own')
+      const files = (await sandboxes.attach(sandbox.id, root)).directory
+      writeFileSync(join(files, 'input.txt'), 'changed')
+      const pushed = await sandboxes.push(alice, sandbox.id, 'agent/own', author, allowed)
+      git(repository, 'branch', '--force', 'agent/own', first)
+      writeFileSync(join(files, 'input.txt'), 'changed again')
+      await expect(sandboxes.push(alice, sandbox.id, 'agent/own', author, allowed)).rejects.toMatchObject({
+        status: 409,
+        message: 'agent/own moved since this sandbox pushed it, push to a new branch',
+      })
+      expect(git(repository, 'rev-parse', 'agent/own')).toBe(first)
+      expect(pushed.commit).not.toBe(first)
+    })
+
+    it('refuses an existing branch the sandbox fetched, though the sandbox is on it', async () => {
+      const sandboxes = registryWith()
+      git(repository, 'branch', 'agent/other', 'next')
+      const sandbox = await sandboxes.create(alice, REPO, 'main')
+      await sandboxes.fetch(alice, sandbox.id, 'agent/other')
+      const files = (await sandboxes.attach(sandbox.id, root)).directory
+      writeFileSync(join(files, 'input.txt'), 'changed')
+      await expect(sandboxes.push(alice, sandbox.id, 'agent/other', author, allowed)).rejects.toMatchObject({
+        status: 409,
+        message: 'agent/other exists and this sandbox did not push it, push to a new branch',
+      })
+      expect(git(repository, 'rev-parse', 'agent/other')).toBe(second)
+    })
+
+    it('refuses the branch it was created from when the record was kept before the origin was', async () => {
+      const sandboxes = registryWith()
+      git(repository, 'branch', 'agent/own', 'main')
+      const sandbox = await sandboxes.create(alice, REPO, 'agent/own')
+      const record = join(root, 'records', `${sandbox.id}.json`)
+      const kept = JSON.parse(readFileSync(record, 'utf8'))
+      delete kept.origin
+      writeFileSync(record, JSON.stringify(kept))
+      const reloaded = registryWith()
+      await reloaded.load()
+      writeFileSync(join((await reloaded.attach(sandbox.id, root)).directory, 'input.txt'), 'changed')
+      await expect(reloaded.push(alice, sandbox.id, 'agent/own', author, allowed)).rejects.toMatchObject({
+        status: 409,
+        message: 'agent/own exists and this sandbox did not push it, push to a new branch',
+      })
+      expect(git(repository, 'rev-parse', 'agent/own')).toBe(first)
     })
 
     it('leaves it to the remote to refuse a branch that appeared or moved after it was read', async () => {

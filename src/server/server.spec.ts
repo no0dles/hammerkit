@@ -621,6 +621,16 @@ describe('server config policy', () => {
     expect(account({ source: ['upload', 'ref'], refs: ['main'] })).toBe(false)
   })
 
+  it('only takes commitOn for an account that takes nothing but a ref, and names branches not patterns', () => {
+    const account = (a: object) => serverConfigSchema.safeParse({ ...base, accounts: { a } }).success
+    expect(account({ source: ['ref'], refs: ['main', 'v*'], commitOn: ['main'] })).toBe(true)
+    expect(account({ source: ['ref'], commitOn: ['release/1.2'] })).toBe(true)
+    expect(account({ commitOn: ['main'] })).toBe(false)
+    expect(account({ source: ['ref', 'sandbox'], commitOn: ['main'] })).toBe(false)
+    expect(account({ source: ['ref'], commitOn: ['release/*'] })).toBe(false)
+    expect(account({ source: ['ref'], commitOn: [] })).toBe(false)
+  })
+
   describe('kubernetes backend', () => {
     const kubernetes = (backend: object, extra: object = {}) =>
       serverConfigSchema.safeParse({ ...base, ...extra, backend: { type: 'kubernetes', ...backend } })

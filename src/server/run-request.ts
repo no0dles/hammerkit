@@ -141,6 +141,9 @@ export const runRequestSchema = z
       .array(z.object({ service: name, port: z.number().int().min(1).max(65535) }).strict())
       .max(MAX_ENDPOINTS)
       .default([]),
+    // the services that start again with the files of their sandbox after an edit of it; the
+    // others keep the files they started with (see ServiceRunSpec.restart)
+    restart: z.array(name).max(20).optional(),
     // paths of those endpoints that need no sign-in of the server, such as an app's own sign-in
     // for an MCP client; the run they are written for must be the one the run gets (see
     // refusePublicPaths), and the endpoint one the run publishes
@@ -191,6 +194,14 @@ export const runRequestSchema = z
         request.endpoints.length === 0),
     { message: 'ttl, sleepTtl, name and endpoints are for a run of services', path: ['services'] }
   )
+  .refine((request) => (request.restart ?? []).every((service) => request.services.includes(service)), {
+    message: 'restart names services the run starts',
+    path: ['restart'],
+  })
+  .refine((request) => !request.restart?.length || request.source.type === 'sandbox', {
+    message: 'restart is for a service run from a sandbox, which changes with its files',
+    path: ['restart'],
+  })
   .refine(
     (request) =>
       new Set(request.endpoints.map((endpoint) => `${endpoint.service}:${endpoint.port}`)).size ===

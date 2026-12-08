@@ -56,7 +56,8 @@ import {
   StoredSandbox,
 } from './sandbox-storage'
 import { SandboxError, SandboxLimits } from './sandboxes'
-import { KubernetesBackend, ServerConfig } from './server-config'
+import { Entitlement, KubernetesBackend, ServerConfig } from './server-config'
+import { sandboxPriorityClass } from './priority-class'
 
 // A sandbox has two claims. One holds its files (in `files/`), which the tasks of runs
 // mount; the other holds its git data, which only the pod of its files mounts, so nothing a
@@ -90,6 +91,8 @@ const UNSCHEDULABLE_MS = 10000
 // how long a pod may take to start, its image pull included
 const POD_START_MS = 5 * 60 * 1000
 const REQUEST_TIMEOUT_MS = 5 * 60 * 1000
+// how long a pod of the files may take to be deleted, before the requests that wait for it go on
+const POD_REMOVE_MS = 2 * 60 * 1000
 const FETCH_TIMEOUT_MS = 10 * 60 * 1000
 // an answer is read into memory up to this; a diff is up to 64 MiB, as JSON a bit more
 const MAX_ANSWER_BYTES = 160 * 1024 * 1024
@@ -158,6 +161,9 @@ export class KubernetesSandboxStorage implements SandboxStorage {
   // one request at a time per sandbox, as a host has it: the objects `state` writes are
   // pruned again in the pod, which must not meet another request that still needs them
   private readonly queues = new Map<string, Promise<unknown>>()
+  // per sandbox, the pod that is being taken away: until it is gone no pod of the sandbox starts
+  private readonly leaving = new Map<string, Promise<void>>()
+  private readonly entitlements: Entitlement[]
 
   constructor(
     config: ServerConfig & { backend: KubernetesBackend },
@@ -169,6 +175,7 @@ export class KubernetesSandboxStorage implements SandboxStorage {
     instance?: KubernetesInstance
   ) {
     this.backend = config.backend
+    this.entitlements = config.entitlements
     const access = getClusterAccess(config.backend, env)
     this.instance =
       instance ??
@@ -420,7 +427,8 @@ export class KubernetesSandboxStorage implements SandboxStorage {
     const names = getSandboxNames(key.id)
     const namespace = this.namespaces.name(key.owner)
     const pod = await this.usePod(key)
-    pod.runs++
+    // the pod counts this run only once the copy is over: until then the pod is a request
+    // under way, which a pod that makes way for another run waits for (makeWayForRun)
     const leave = () => {
       pod.runs--
       this.leavePod(key, pod)
@@ -442,12 +450,14 @@ export class KubernetesSandboxStorage implements SandboxStorage {
         into,
         // what the run plans with: files, directories and links, nothing outside of it
         (_path, type) => ['File', 'OldFile', 'ContiguousFile', 'Directory', 'SymbolicLink'].includes(type),
-        AbortSignal.timeout(FETCH_TIMEOUT_MS)
+        AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        pod
       )
     } catch (e) {
-      leave()
+      this.leavePod(key, pod)
       throw e
     }
+    pod.runs++
     const watching = new AbortController()
     void this.makeWayForRun(key, pod, watching.signal)
     return {
@@ -505,16 +515,19 @@ export class KubernetesSandboxStorage implements SandboxStorage {
             )
         )
         if (stuck && !signal.aborted && this.pods.get(key.id) === pod) {
-          // requests under way are answered first; the next one starts a pod next to the run's
-          this.pods.delete(key.id)
-          clearTimeout(pod.idle)
-          for (let i = 0; pod.busy > pod.runs && i < REQUEST_TIMEOUT_MS / 100; i++) {
-            await sleep(100)
-          }
-          // what it owns stays for the run (the egress proxies of its tasks) and goes
-          // when the run released it
-          pod.movedAside = true
-          await this.deletePod(pod.namespace, pod.name, 'Orphan')
+          // requests under way are answered first; the next one starts a pod next to the run's,
+          // once this one is gone: it has the name of this one, and would be the one deleted
+          await this.retire(
+            key.id,
+            pod,
+            () => pod.runs,
+            async () => {
+              // what it owns stays for the run (the egress proxies of its tasks) and goes
+              // when the run released it
+              await this.deletePod(pod.namespace, pod.name, 'Orphan', pod.uid)
+              pod.movedAside = true
+            }
+          )
           return
         }
       } catch {
@@ -530,7 +543,9 @@ export class KubernetesSandboxStorage implements SandboxStorage {
     command: string[],
     into: string,
     keep: (path: string, type: string) => boolean,
-    signal: AbortSignal
+    signal: AbortSignal,
+    // the pod a caller holds already: asking for one again would wait for a pod that goes
+    held?: FilesPod
   ): Promise<void> {
     let bytes = 0
     const extract = extractTar({
@@ -551,7 +566,11 @@ export class KubernetesSandboxStorage implements SandboxStorage {
     })
     extracted.catch(() => undefined)
     counted.pipe(extract)
-    await this.withPod(key, (pod) => this.exec(pod, command, null, counted, signal))
+    if (held) {
+      await this.exec(held, command, null, counted, signal)
+    } else {
+      await this.withPod(key, (pod) => this.exec(pod, command, null, counted, signal))
+    }
     counted.end()
     await extracted
   }
@@ -651,14 +670,21 @@ export class KubernetesSandboxStorage implements SandboxStorage {
         op
       )
       const incoming = `${CLAIM_PATH}/${INCOMING}`
-      await this.withPod(key, (pod) =>
-        this.exec(
-          pod,
-          ['sh', '-c', 'rm -rf "$1" && mkdir -p "$1" && tar xf - -C "$1"', 'sh', incoming],
-          Readable.from(packArchive({ cwd: repository, portable: true }, ['.'])),
-          null,
-          fetch.signal
+      const upload = () =>
+        this.withPod(key, (pod) =>
+          this.exec(
+            pod,
+            ['sh', '-c', 'rm -rf "$1" && mkdir -p "$1" && tar xf - -C "$1"', 'sh', incoming],
+            Readable.from(packArchive({ cwd: repository, portable: true }, ['.'])),
+            null,
+            fetch.signal
+          )
         )
+      // a connection that closed in the middle of the upload is tried once more, with the whole
+      // archive: the pod unpacks it into a directory it empties first. Not once the fetch was
+      // cancelled: the cancel is the answer, not a retry.
+      await upload().catch((e) =>
+        e instanceof ConnectionClosedError && !fetch.signal.aborted ? upload() : Promise.reject(e)
       )
       return (await this.request<string>(key, { op, id: key.id }, fetch.signal)).result
     } finally {
@@ -755,6 +781,10 @@ export class KubernetesSandboxStorage implements SandboxStorage {
 
   // The running pod of the sandbox's files, which stays until `leavePod`.
   private async usePod(key: SandboxKey): Promise<FilesPod> {
+    // a pod that goes (stopPod, makeWayForRun) has the name the next one gets
+    while (this.leaving.has(key.id)) {
+      await this.leaving.get(key.id)
+    }
     let pod = this.pods.get(key.id)
     if (pod?.started !== undefined && pod.busy === 0 && Date.now() - pod.started > POD_RENEW_MS) {
       // nothing uses it and its deadline nears: a new one, before a run needs it for long
@@ -807,34 +837,89 @@ export class KubernetesSandboxStorage implements SandboxStorage {
 
   // Takes the pod of the sandbox's files down, once the requests under way are answered.
   private async stopPod(key: SandboxKey, namespace = this.namespaces.name(key.owner)): Promise<void> {
-    const pod = this.pods.get(key.id)
-    if (pod) {
-      this.pods.delete(key.id)
-      clearTimeout(pod.idle)
-      for (let i = 0; pod.busy > 0 && i < REQUEST_TIMEOUT_MS / 100; i++) {
-        await sleep(100)
-      }
+    // no await between the last look at `leaving` and `retire`, which sets it
+    while (this.leaving.has(key.id)) {
+      await this.leaving.get(key.id)
     }
-    await this.deletePod(namespace, getSandboxNames(key.id).pod)
+    await this.retire(
+      key.id,
+      this.pods.get(key.id),
+      () => 0,
+      () => this.deletePod(namespace, getSandboxNames(key.id).pod)
+    )
   }
 
-  private async deletePod(namespace: string, name: string, propagationPolicy?: 'Orphan'): Promise<void> {
+  /**
+   * Takes `pod` (if there is one) out of use, waits until no more than `keep()` of its users are
+   * left (the requests under way are answered, the runs that hold it stay) and then runs
+   * `remove`, for at most POD_REMOVE_MS. A pod after it has the same name, so none starts
+   * (usePod) before this is over: it would take the pod that goes, or be deleted by its name.
+   */
+  private async retire(
+    id: string,
+    pod: FilesPod | undefined,
+    keep: () => number,
+    remove: () => Promise<void>
+  ): Promise<void> {
+    if (pod) {
+      if (this.pods.get(id) === pod) {
+        this.pods.delete(id)
+      }
+      clearTimeout(pod.idle)
+    }
+    const gone = (async () => {
+      for (let i = 0; pod && pod.busy > keep() && i < REQUEST_TIMEOUT_MS / 100; i++) {
+        await sleep(100)
+      }
+      let timer: NodeJS.Timeout | undefined
+      try {
+        await Promise.race([
+          remove(),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error('the pod of the sandbox did not go in time')), POD_REMOVE_MS)
+          }),
+        ])
+      } finally {
+        clearTimeout(timer)
+      }
+    })()
+    // a remove that is stuck must not hold the requests of the sandbox: `leaving` always settles
+    const settled = gone.catch(() => undefined)
+    this.leaving.set(id, settled)
+    try {
+      await gone
+    } finally {
+      await settled
+      if (this.leaving.get(id) === settled) {
+        this.leaving.delete(id)
+      }
+    }
+  }
+
+  // Deletes a pod and waits until it is gone. With its `uid` only that pod goes: one that has
+  // the name now is another, which a late delete must not remove.
+  private async deletePod(namespace: string, name: string, propagationPolicy?: 'Orphan', uid?: string): Promise<void> {
     try {
       await this.instance.coreApi.deleteNamespacedPod({
         name,
         namespace,
         gracePeriodSeconds: 0,
         ...(propagationPolicy ? { propagationPolicy } : {}),
+        ...(uid ? { body: { preconditions: { uid } } } : {}),
       })
     } catch (e) {
-      if (statusCodeOf(e) === 404) {
+      // 409: the precondition failed, the pod of that uid is gone
+      if (statusCodeOf(e) === 404 || (uid && statusCodeOf(e) === 409)) {
         return
       }
       throw e
     }
     for (let attempt = 0; attempt < 120; attempt++) {
       try {
-        await this.instance.coreApi.readNamespacedPod({ name, namespace })
+        const found = await this.instance.coreApi.readNamespacedPod({ name, namespace })
+        if (uid && found.metadata?.uid !== uid) {
+          return
+        }
       } catch (e) {
         if (statusCodeOf(e) === 404) {
           return
@@ -859,64 +944,9 @@ export class KubernetesSandboxStorage implements SandboxStorage {
     if (existing) {
       await this.deletePod(namespace, names.pod)
     }
-    // where the pods of runs go: the first pool, which container tasks run on, so that a
-    // claim a zonal class provisions for this pod is where the tasks can mount it
-    const pool = this.backend.pools[0]
-    const resources = this.backend.sandboxes.resources
-    const pod: V1Pod & KubernetesObjectHeader = {
-      apiVersion: 'v1',
-      kind: 'Pod',
-      metadata: {
-        name: names.pod,
-        namespace,
-        // the NetworkPolicy of the caller's namespace for pods with an open network leaves
-        // it out: its own policy, no network at all, is all it gets
-        labels: { ...MANAGED, [SANDBOX_LABEL]: names.label, [FILES_LABEL]: 'true', [NETWORK_LABEL]: 'limited' },
-        annotations: { 'hammerkit.dev/version': getVersion() },
-      },
-      spec: {
-        automountServiceAccountToken: false,
-        enableServiceLinks: false,
-        restartPolicy: 'Never',
-        activeDeadlineSeconds: POD_DEADLINE_SECONDS,
-        terminationGracePeriodSeconds: 0,
-        nodeSelector: {
-          'kubernetes.io/os': pool.platform.os,
-          'kubernetes.io/arch': pool.platform.arch,
-          ...pool.nodeSelector,
-        },
-        ...(pool.tolerations.length > 0 ? { tolerations: pool.tolerations } : {}),
-        affinity: getSandboxAffinity(names.label),
-        securityContext: { seccompProfile: { type: 'RuntimeDefault' } },
-        containers: [
-          {
-            name: 'files',
-            image: this.backend.sandboxes.image,
-            command: ['sleep', String(POD_DEADLINE_SECONDS)],
-            workingDir: CLAIM_PATH,
-            env: [{ name: 'HOME', value: '/tmp' }],
-            ...(resources.requests || resources.limits ? { resources } : {}),
-            // root, as tasks may run as root and write files only root may change, but
-            // with no more than the capabilities to own and change any file of the claims
-            securityContext: {
-              allowPrivilegeEscalation: false,
-              readOnlyRootFilesystem: true,
-              capabilities: { drop: ['ALL'], add: ['CHOWN', 'DAC_OVERRIDE', 'FOWNER'] },
-            },
-            volumeMounts: [
-              { name: 'git', mountPath: CLAIM_PATH },
-              { name: 'files', mountPath: `${CLAIM_PATH}/${key.id}/files`, subPath: FILES_DIRECTORY },
-              { name: 'tmp', mountPath: '/tmp' },
-            ],
-          },
-        ],
-        volumes: [
-          { name: 'git', persistentVolumeClaim: { claimName: names.git } },
-          { name: 'files', persistentVolumeClaim: { claimName: names.claim } },
-          { name: 'tmp', emptyDir: {} },
-        ],
-      },
-    }
+    // the class of the caller's entitlements, which the sandbox is theirs by
+    const priorityClass = sandboxPriorityClass(this.backend.priorityClasses, this.entitlements, key.owner)
+    const pod = getFilesPod(this.backend, key, namespace, priorityClass)
     await this.instance.objectApi.create(pod)
     const deadline = Date.now() + POD_START_MS
     for (;;) {
@@ -1005,47 +1035,68 @@ export class KubernetesSandboxStorage implements SandboxStorage {
     let status: V1Status | undefined
     // the stdin of the command waits on the connection, which is there once it started
     const connection: { socket?: WebSocket } = {}
-    const socket = await this.instance.exec.exec(
-      pod.namespace,
-      pod.name,
-      'files',
-      command,
-      stdout ?? new Writable({ write: (_chunk, _encoding, callback) => callback() }),
-      errors,
-      stdin && throttle(stdin, () => connection.socket),
-      false,
-      (received) => {
-        status = received
+    // whether all of stdin was handed to an open connection: the client drops what it is given
+    // once the connection closed, so a stdin that did not end while it was open is an upload
+    // cut short (ConnectionClosedError)
+    let stdinSent = stdin === null
+    const settled = new AbortController()
+    const sent = stdin && throttle(stdin, () => connection.socket, settled.signal)
+    // a chunk that the connection did not take ends the stream with an error, read below
+    sent?.on('error', () => undefined)
+    sent?.on('end', () => (stdinSent = connection.socket?.readyState === WS_OPEN))
+    try {
+      const socket = await this.instance.exec.exec(
+        pod.namespace,
+        pod.name,
+        'files',
+        command,
+        stdout ?? new Writable({ write: (_chunk, _encoding, callback) => callback() }),
+        errors,
+        sent ?? null,
+        false,
+        (received) => {
+          status = received
+        }
+      )
+      connection.socket = socket
+      if (stdout) {
+        holdBack(socket, stdout)
       }
-    )
-    connection.socket = socket
-    if (stdout) {
-      holdBack(socket, stdout)
-    }
-    await new Promise<void>((resolve, reject) => {
-      const abort = () => {
-        socket.close()
-        reject(new Error(`${command[0]} in the pod of the sandbox was cancelled`))
-      }
-      if (signal.aborted) {
-        abort()
-        return
-      }
-      signal.addEventListener('abort', abort, { once: true })
-      socket.on('error', (e) => {
-        signal.removeEventListener('abort', abort)
-        reject(e)
-      })
-      socket.on('close', () => {
-        signal.removeEventListener('abort', abort)
-        if (status?.status === 'Success') {
-          resolve()
+      await new Promise<void>((resolve, reject) => {
+        const abort = () => {
+          socket.close()
+          reject(new Error(`${command[0]} in the pod of the sandbox was cancelled`))
+        }
+        if (signal.aborted) {
+          abort()
           return
         }
-        const reason = stderr.trim().split('\n').pop() || status?.message || 'the connection to the pod closed'
-        reject(new Error(`${command[0]} in the pod of the sandbox failed: ${reason}`))
+        signal.addEventListener('abort', abort, { once: true })
+        socket.on('error', (e) => {
+          signal.removeEventListener('abort', abort)
+          reject(stdinSent ? e : new ConnectionClosedError(e))
+        })
+        socket.on('close', () => {
+          signal.removeEventListener('abort', abort)
+          if (!stdinSent) {
+            reject(new ConnectionClosedError())
+            return
+          }
+          if (status?.status === 'Success') {
+            resolve()
+            return
+          }
+          const reason = stderr.trim().split('\n').pop() || status?.message || 'the connection to the pod closed'
+          reject(new Error(`${command[0]} in the pod of the sandbox failed: ${reason}`))
+        })
       })
-    })
+    } finally {
+      // what a failed attempt left of its archive and of the throttle that reads it: the throttle
+      // stops waiting, and its stream is destroyed
+      settled.abort()
+      sent?.destroy()
+      stdin?.destroy()
+    }
   }
 }
 
@@ -1083,14 +1134,41 @@ function defined(env: { [key: string]: string | undefined }): { [key: string]: s
   return result
 }
 
+// The readyState values of a websocket (ws), which is only a type in this file
+const WS_CONNECTING = 0
+const WS_OPEN = 1
+
+// A command's connection to the files pod closed before all of its stdin was sent: what the
+// client sends after the close is dropped, so the command could only have read its input short
+export class ConnectionClosedError extends Error {
+  constructor(cause?: unknown) {
+    super('the connection to the files pod closed during the upload', { cause })
+    this.name = 'ConnectionClosedError'
+  }
+}
+
 // The client of the cluster sends what stdin has as fast as it comes: this waits while the
-// connection has more than MAX_STDIN_BUFFERED not sent yet.
-function throttle(stdin: Readable, connection: () => WebSocket | undefined): Readable {
+// connection has more than MAX_STDIN_BUFFERED not sent yet, and hands a chunk on only while the
+// connection is open, else it fails with ConnectionClosedError (the client would drop it).
+// `settled` ends the wait: once the exec is over, no connection comes for the chunk, and the
+// stream returns instead of polling for one.
+function throttle(stdin: Readable, connection: () => WebSocket | undefined, settled: AbortSignal): Readable {
   return Readable.from(
     (async function* () {
       for await (const chunk of stdin) {
-        while ((connection()?.bufferedAmount ?? 0) > MAX_STDIN_BUFFERED) {
+        let socket = connection()
+        while (!settled.aborted && (socket === undefined || socket.readyState === WS_CONNECTING)) {
           await sleep(10)
+          socket = connection()
+        }
+        while (!settled.aborted && socket?.readyState === WS_OPEN && socket.bufferedAmount > MAX_STDIN_BUFFERED) {
+          await sleep(10)
+        }
+        if (settled.aborted) {
+          return
+        }
+        if (socket?.readyState !== WS_OPEN) {
+          throw new ConnectionClosedError()
         }
         yield chunk
       }
@@ -1267,8 +1345,9 @@ class KubernetesSandboxFiles implements SandboxFiles {
     return this.ask({ op: 'changes' })
   }
 
-  diff(format: 'diff' | 'patch', author: PatchAuthor): Promise<string> {
-    return this.ask({ op: 'diff', format, author })
+  diff(format: 'diff' | 'patch', author: PatchAuthor, paths?: string[]): Promise<string> {
+    // a pod of an older image leaves `paths` out and answers the whole diff
+    return this.ask({ op: 'diff', format, author, ...(paths ? { paths } : {}) })
   }
 
   async commit(author: PatchAuthor): Promise<string | undefined> {
@@ -1289,3 +1368,74 @@ class KubernetesSandboxFiles implements SandboxFiles {
 }
 
 type DistributiveOmit<T, K extends keyof any> = T extends any ? Omit<T, K> : never
+
+// The pod of a sandbox's files: the files of the sandbox and its git data, in claims, on the nodes
+// of the first pool, with the priority class its owner's entitlements give (see sandboxPriorityClass).
+export function getFilesPod(
+  backend: KubernetesBackend,
+  key: SandboxKey,
+  namespace: string,
+  priorityClass: string | undefined
+): V1Pod & KubernetesObjectHeader {
+  const names = getSandboxNames(key.id)
+  // where the pods of runs go: the first pool, which container tasks run on, so that a
+  // claim a zonal class provisions for this pod is where the tasks can mount it
+  const pool = backend.pools[0]
+  const resources = backend.sandboxes.resources
+  const pod: V1Pod & KubernetesObjectHeader = {
+    apiVersion: 'v1',
+    kind: 'Pod',
+    metadata: {
+      name: names.pod,
+      namespace,
+      // the NetworkPolicy of the caller's namespace for pods with an open network leaves
+      // it out: its own policy, no network at all, is all it gets
+      labels: { ...MANAGED, [SANDBOX_LABEL]: names.label, [FILES_LABEL]: 'true', [NETWORK_LABEL]: 'limited' },
+      annotations: { 'hammerkit.dev/version': getVersion() },
+    },
+    spec: {
+      automountServiceAccountToken: false,
+      enableServiceLinks: false,
+      restartPolicy: 'Never',
+      activeDeadlineSeconds: POD_DEADLINE_SECONDS,
+      terminationGracePeriodSeconds: 0,
+      nodeSelector: {
+        'kubernetes.io/os': pool.platform.os,
+        'kubernetes.io/arch': pool.platform.arch,
+        ...pool.nodeSelector,
+      },
+      ...(pool.tolerations.length > 0 ? { tolerations: pool.tolerations } : {}),
+      ...(priorityClass ? { priorityClassName: priorityClass } : {}),
+      affinity: getSandboxAffinity(names.label),
+      securityContext: { seccompProfile: { type: 'RuntimeDefault' } },
+      containers: [
+        {
+          name: 'files',
+          image: backend.sandboxes.image,
+          command: ['sleep', String(POD_DEADLINE_SECONDS)],
+          workingDir: CLAIM_PATH,
+          env: [{ name: 'HOME', value: '/tmp' }],
+          ...(resources.requests || resources.limits ? { resources } : {}),
+          // root, as tasks may run as root and write files only root may change, but
+          // with no more than the capabilities to own and change any file of the claims
+          securityContext: {
+            allowPrivilegeEscalation: false,
+            readOnlyRootFilesystem: true,
+            capabilities: { drop: ['ALL'], add: ['CHOWN', 'DAC_OVERRIDE', 'FOWNER'] },
+          },
+          volumeMounts: [
+            { name: 'git', mountPath: CLAIM_PATH },
+            { name: 'files', mountPath: `${CLAIM_PATH}/${key.id}/files`, subPath: FILES_DIRECTORY },
+            { name: 'tmp', mountPath: '/tmp' },
+          ],
+        },
+      ],
+      volumes: [
+        { name: 'git', persistentVolumeClaim: { claimName: names.git } },
+        { name: 'files', persistentVolumeClaim: { claimName: names.claim } },
+        { name: 'tmp', emptyDir: {} },
+      ],
+    },
+  }
+  return pod
+}

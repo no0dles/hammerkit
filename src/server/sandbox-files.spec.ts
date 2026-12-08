@@ -1,4 +1,5 @@
 import { execFileSync } from 'child_process'
+import { createHash } from 'crypto'
 import {
   existsSync,
   lstatSync,
@@ -14,9 +15,28 @@ import {
 } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { createRequire } from 'module'
 import { GitOutputTooLarge } from './git-checkout'
-import { EditLimits, HostSandboxFiles, SandboxFileError, SandboxFiles } from './sandbox-files'
+import { EditLimits, HostSandboxFiles, ripgrepBinary, SandboxFileError, SandboxFiles } from './sandbox-files'
 import { HostSandboxStorage } from './sandbox-storage'
+
+// The ripgrep of the dev dependency, when the server's setting names none: the search runs
+// on a machine without rg on its PATH (the sandbox of a coder) as on one that has it.
+function installedRipgrep(): string | undefined {
+  try {
+    return createRequire(join(process.cwd(), 'package.json'))('@vscode/ripgrep').rgPath as string
+  } catch {
+    return undefined
+  }
+}
+
+describe('ripgrep binary', () => {
+  it('is rg on the PATH, unless the server names another binary', () => {
+    expect(ripgrepBinary({})).toBe('rg')
+    expect(ripgrepBinary({ HAMMERKIT_RG_PATH: '' })).toBe('rg')
+    expect(ripgrepBinary({ HAMMERKIT_RG_PATH: '/opt/ripgrep/bin/rg' })).toBe('/opt/ripgrep/bin/rg')
+  })
+})
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync(
@@ -50,6 +70,26 @@ async function failure(promise: Promise<unknown>): Promise<SandboxFileError> {
 }
 
 describe('sandbox files', () => {
+  // the search runs the ripgrep of the dev dependency unless the environment names one
+  const rgBefore = process.env.HAMMERKIT_RG_PATH
+  beforeAll(() => {
+    if (process.env.HAMMERKIT_RG_PATH) {
+      return
+    }
+    const bundled = installedRipgrep()
+    if (!bundled || !existsSync(bundled)) {
+      throw new Error('no ripgrep for the search: set HAMMERKIT_RG_PATH, or install @vscode/ripgrep')
+    }
+    process.env.HAMMERKIT_RG_PATH = bundled
+  })
+  afterAll(() => {
+    if (rgBefore === undefined) {
+      delete process.env.HAMMERKIT_RG_PATH
+    } else {
+      process.env.HAMMERKIT_RG_PATH = rgBefore
+    }
+  })
+
   let root: string
   let repository: string
   let storage: HostSandboxStorage
@@ -489,6 +529,126 @@ describe('sandbox files', () => {
       expect(stale.message).toMatch(/README\.md changed since you read it/)
     })
 
+    it('refuses a patch over a file that changed since it was read, and changes none of its files', async () => {
+      const app = await files.read('src/app.ts', {})
+      const readme = await files.read('README.md', {})
+      writeFileSync(join(work, 'README.md'), 'changed by a run\n')
+      const patch = [
+        '*** Begin Patch',
+        '*** Update File: src/app.ts',
+        '@@',
+        '-  return 1',
+        '+  return 3',
+        '*** Update File: README.md',
+        '@@',
+        '-changed by a run',
+        '+changed by you',
+        '*** End Patch',
+      ].join('\n')
+      const stale = await failure(
+        files.plan([
+          {
+            op: 'patch',
+            patch,
+            ifHash: { 'src/app.ts': app.sha256, 'README.md': readme.sha256 },
+          },
+        ])
+      )
+      expect(stale.status).toBe(412)
+      expect(stale.message).toMatch(/README\.md changed since you read it.*read it again/)
+      // the refusal does not name the hash the file has now
+      expect(stale.message).not.toMatch(/sha256|[0-9a-f]{64}/)
+      expect(readFileSync(join(work, 'src', 'app.ts'), 'utf8')).toContain('return 1')
+      expect(readFileSync(join(work, 'README.md'), 'utf8')).toBe('changed by a run\n')
+    })
+
+    it('refuses an ifHash of a file the patch does not read, and changes no file', async () => {
+      const app = await files.read('src/app.ts', {})
+      const readme = await files.read('README.md', {})
+      const patch = '*** Begin Patch\n*** Update File: src/app.ts\n@@\n-  return 1\n+  return 3\n*** End Patch'
+      const unread = await failure(
+        files.plan([{ op: 'patch', patch, ifHash: { 'src/app.ts': app.sha256, 'README.md': readme.sha256 } }])
+      )
+      expect(unread).toMatchObject({ status: 422 })
+      expect(unread.message).toMatch(/README\.md is in ifHash, but the patch does not read it/)
+      expect(readFileSync(join(work, 'src', 'app.ts'), 'utf8')).toContain('return 1')
+    })
+
+    it('checks the hash of a file an earlier op of the batch changed', async () => {
+      const readme = await files.read('README.md', {})
+      const patch = '*** Begin Patch\n*** Update File: README.md\n@@\n-new\n+newer\n*** End Patch'
+      // the hash the agent read is not the file's any more: the write before the patch changed it
+      const stale = await failure(
+        files.plan([
+          { op: 'write', path: 'README.md', content: 'new\n' },
+          { op: 'patch', patch, ifHash: { 'README.md': readme.sha256 } },
+        ])
+      )
+      expect(stale.status).toBe(412)
+      expect(stale.message).toMatch(/README\.md changed since you read it/)
+      // the hash of what the write made is the file's, so the patch applies over it
+      const written = createHash('sha256').update('new\n').digest('hex')
+      await (
+        await files.plan([
+          { op: 'write', path: 'README.md', content: 'new\n' },
+          { op: 'patch', patch, ifHash: { 'README.md': written } },
+        ])
+      ).commit()
+      expect(readFileSync(join(work, 'README.md'), 'utf8')).toBe('newer\n')
+    })
+
+    it('refuses a patch over a file that does not exist any more, to be read again', async () => {
+      const readme = await files.read('README.md', {})
+      rmSync(join(work, 'README.md'))
+      const patch = '*** Begin Patch\n*** Update File: README.md\n@@\n-hello world\n+hello sandbox\n*** End Patch'
+      const gone = await failure(files.plan([{ op: 'patch', patch, ifHash: { 'README.md': readme.sha256 } }]))
+      expect(gone.status).toBe(412)
+      expect(gone.message).toMatch(/README\.md does not exist any more, read it again/)
+    })
+
+    it('applies a patch over the files with the hashes they were read with', async () => {
+      const app = await files.read('src/app.ts', {})
+      const readme = await files.read('README.md', {})
+      const patch = [
+        '*** Begin Patch',
+        '*** Update File: src/app.ts',
+        '@@',
+        '-  return 1',
+        '+  return 3',
+        '*** Update File: README.md',
+        '@@',
+        '-hello world',
+        '+hello sandbox',
+        '*** End Patch',
+      ].join('\n')
+      await (
+        await files.plan([
+          {
+            op: 'patch',
+            patch,
+            ifHash: { 'src/app.ts': app.sha256, 'README.md': readme.sha256.toUpperCase() },
+          },
+        ])
+      ).commit()
+      expect(readFileSync(join(work, 'src', 'app.ts'), 'utf8')).toContain('return 3')
+      expect(readFileSync(join(work, 'README.md'), 'utf8')).toBe('# payments\n\nhello sandbox\n')
+    })
+
+    it('applies a patch without ifHash over a file that changed since it was read', async () => {
+      await files.read('README.md', {})
+      writeFileSync(join(work, 'README.md'), 'changed by a run\n')
+      const patch = [
+        '*** Begin Patch',
+        '*** Update File: README.md',
+        '@@',
+        '-changed by a run',
+        '+kept',
+        '*** End Patch',
+      ]
+      await (await files.plan([{ op: 'patch', patch: patch.join('\n') }])).commit()
+      expect(readFileSync(join(work, 'README.md'), 'utf8')).toBe('kept\n')
+    })
+
     it('applies a git diff and an apply_patch body', async () => {
       const diff = [
         'diff --git a/src/app.ts b/src/app.ts',
@@ -669,6 +829,27 @@ describe('sandbox files', () => {
       expect((await files.tree({})).entries.map((entry) => entry.path)).not.toContain('.SSH')
     })
 
+    it('leaves the output of the commands of runs out of the files, the changes and the diffs', async () => {
+      // what a command in the sandbox's runner keeps there while it runs
+      const command = join(work, '.hammerkit', 'commands', 'a'.repeat(24), 'b'.repeat(24))
+      mkdirSync(command, { recursive: true })
+      writeFileSync(join(command, 'out'), 'what the command said\n')
+      writeFileSync(join(command, 'exit'), '0\n')
+      writeFileSync(join(work, 'added.txt'), 'added\n')
+      const path = `.hammerkit/commands/${'a'.repeat(24)}/${'b'.repeat(24)}/out`
+      expect(await failure(files.read(path, {}))).toMatchObject({ status: 403 })
+      expect((await failure(files.raw(path))).status).toBe(403)
+      // nor can anything be put there through the API, which would pass for how a command ended
+      expect((await failure(files.plan([{ op: 'write', path: `${path}/../exit`, content: '0\n' }]))).status).toBe(400)
+      expect((await failure(files.plan([{ op: 'write', path, content: 'forged\n' }]))).status).toBe(403)
+      expect((await files.tree({ depth: 8 })).entries.map((entry) => entry.path)).not.toContainEqual(
+        expect.stringContaining('.hammerkit/commands')
+      )
+      expect((await files.search({ pattern: 'what the command said' })).files).toEqual([])
+      expect((await files.changes()).map((file) => file.path)).toEqual(['added.txt'])
+      expect(await files.diff('diff', { name: 'a', email: 'a@b', message: 'm' })).not.toContain('.hammerkit')
+    })
+
     it('leaves a repository a task made out of the changes', async () => {
       const nested = join(work, 'nested')
       mkdirSync(nested)
@@ -683,6 +864,24 @@ describe('sandbox files', () => {
       expect(diff).not.toContain(commit)
       expect(diff).not.toContain('Subproject')
       expect(await files.diff('patch', { name: 'a', email: 'a@b', message: 'm' })).not.toContain(commit)
+    })
+
+    it('diffs only the files asked for, a rename by both its names', async () => {
+      const author = { name: 'a', email: 'a@b', message: 'm' }
+      writeFileSync(join(work, 'one.txt'), 'one\n')
+      writeFileSync(join(work, 'two.txt'), 'two\n')
+      renameSync(join(work, 'README.md'), join(work, 'MOVED.md'))
+      const one = await files.diff('diff', author, ['one.txt'])
+      expect(one).toContain('diff --git a/one.txt b/one.txt')
+      expect(one).not.toContain('two.txt')
+      expect(one).not.toContain('MOVED.md')
+      const moved = await files.diff('diff', author, ['MOVED.md', 'README.md'])
+      expect(moved).toContain('rename from README.md')
+      expect(moved).not.toContain('one.txt')
+      // a name with glob characters is that file, not a pattern
+      expect(await files.diff('diff', author, ['*.txt'])).toBe('')
+      // without paths, all of them
+      expect(await files.diff('diff', author)).toContain('two.txt')
     })
 
     it("leaves hammerkit's own run state out of the changes", async () => {

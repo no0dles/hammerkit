@@ -1,7 +1,7 @@
 import { createHash } from 'crypto'
 import { join } from 'path'
 import { execFileSync } from 'child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { createTestCase } from '../testing/test-case'
 import { createTestKey, signToken, startTestIssuer } from '../testing/test-issuer'
@@ -13,6 +13,8 @@ import { RepoAccessOptions } from './repo-access'
 import { Environment } from '../executer/environment'
 import { RunExecutor, RunRegistry } from './runs'
 import { RunningServer, startServer } from './server'
+import { RETRY_HEADER } from './http'
+import { LOCAL_TASKS_REFUSAL } from './run-artifacts'
 
 // alice requests runs on prod, which bob approves; bob publishes the build files,
 // carol only runs what needs no credentials of prod
@@ -25,13 +27,14 @@ accounts:
   op-payments-dev: { providers: { echo: { env: {} } } }
   op-payments-ci: { providers: { echo: { env: {} } } }
   op-payments-prod: { providers: { echo: { env: {} } }, source: [ref], refs: [main, "release/*"] }
+  op-payments-registry: { providers: { echo: { env: {} } }, source: [ref], refs: [main, "v*"], commitOn: [main] }
 entitlements:
   - subject: { iss: ISSUER, sub: alice }
     accounts: { op-payments-dev: use, op-payments-ci: use, op-payments-prod: request }
     repos: [github.com/corp/*]
     builds: run
   - subject: { iss: ISSUER, sub: bob }
-    accounts: { op-payments-dev: use, op-payments-ci: use, op-payments-prod: use }
+    accounts: { op-payments-dev: use, op-payments-ci: use, op-payments-prod: use, op-payments-registry: use }
     repos: [github.com/corp/*, gitlab.corp.com/**]
     builds: publish
   - subject: { iss: ISSUER, sub: carol }
@@ -165,6 +168,10 @@ const bundle = {
       '    secrets:',
       '      - { from: "echo:ci", account: op-payments-ci, env: TOKEN }',
       '    cmds: [echo ci]',
+      '  push:',
+      '    secrets:',
+      '      - { from: "echo:registry", account: op-payments-registry, env: TOKEN }',
+      '    cmds: [echo push]',
       '  deploy:',
       '    deps: [build]',
       '    secrets:',
@@ -296,7 +303,8 @@ describe('runs api', () => {
       expect(run).toMatchObject({
         state: 'awaiting-approval',
         accounts: ['op-payments-prod'],
-        approvals: [{ account: 'op-payments-prod', expiresAt: expect.any(String) }],
+        // no approvals.timeout is set, so the approval has no time limit
+        approvals: [{ account: 'op-payments-prod' }],
       })
       expect(api.log.join('\n')).toContain('accounts=[op-payments-prod] source=ref tasks=1 approval=[op-payments-prod]')
       // bob uses prod and approves; the account is read from the files, not from the request
@@ -755,6 +763,87 @@ describe('runs api', () => {
     })
   })
 
+  it('pages the runs and the tasks, filtered on the server, and answers the values of a filter', async () => {
+    await withApi('runs-api-pages', done, async (api) => {
+      const submitted = []
+      for (const tasks of [['build'], ['test'], ['build'], ['build', 'test'], ['test']]) {
+        const run = await (await api.submit({ ...request, tasks })).json()
+        submitted.push(await untilState(api, run.id, ['succeeded']))
+      }
+      const newest = [...submitted].reverse().map((run) => run.id)
+      const ids = (body: { runs: { id: string }[] }) => body.runs.map((run) => run.id)
+
+      // without a limit everything, as before
+      const whole = await (await api.call('GET', '/v1/runs')).json()
+      expect(whole.next).toBeUndefined()
+      expect(ids(whole)).toEqual(newest)
+
+      // a page at a time, newest first, until no more remain
+      const first = await (await api.call('GET', '/v1/runs?limit=2')).json()
+      expect(ids(first)).toEqual(newest.slice(0, 2))
+      expect(first.oldest).toBe(submitted[0].createdAt)
+      const second = await (await api.call('GET', `/v1/runs?limit=2&cursor=${first.next}`)).json()
+      expect(ids(second)).toEqual(newest.slice(2, 4))
+      const last = await (await api.call('GET', `/v1/runs?limit=2&cursor=${second.next}`)).json()
+      expect(ids(last)).toEqual(newest.slice(4))
+      expect(last.next).toBeUndefined()
+
+      // filtered before it is paged
+      const tests = await (await api.call('GET', '/v1/runs?limit=2&task=test')).json()
+      expect(ids(tests)).toEqual([submitted[4].id, submitted[3].id])
+      expect(tests.next).toBeDefined()
+      expect(ids(await (await api.call('GET', `/v1/runs?source=${REPO}&state=succeeded&task=build`)).json())).toEqual([
+        submitted[3].id,
+        submitted[2].id,
+        submitted[0].id,
+      ])
+      expect(ids(await (await api.call('GET', '/v1/runs?source=upload')).json())).toEqual([])
+      expect(ids(await (await api.call('GET', `/v1/runs?q=${submitted[1].id}`)).json())).toEqual([submitted[1].id])
+
+      // the values of a filter, counted over what the others let through
+      expect(await (await api.call('GET', '/v1/runs?values=task')).json()).toEqual({
+        values: [
+          { value: 'build', count: 3 },
+          { value: 'test', count: 3 },
+        ],
+      })
+      expect(await (await api.call('GET', '/v1/runs?values=task&task=build&search=TE')).json()).toEqual({
+        values: [{ value: 'test', count: 3 }],
+      })
+      expect(await (await api.call('GET', '/v1/runs?values=source&task=test')).json()).toEqual({
+        values: [{ value: REPO, count: 3 }],
+      })
+      const states = await (await api.call('GET', '/v1/runs?values=task&limit=1')).json()
+      expect(states.values).toHaveLength(1)
+      expect(
+        (await (await api.call('GET', `/v1/runs?values=task&limit=1&cursor=${states.next}`)).json()).values
+      ).toEqual([{ value: 'test', count: 3 }])
+      // nobody else's values show
+      expect(await (await api.call('GET', '/v1/runs?values=task', { sub: 'carol' })).json()).toEqual({ values: [] })
+
+      for (const query of ['limit=0', 'limit=201', 'cursor=abc', 'limit=1&cursor=abc', 'values=owner']) {
+        expect((await api.call('GET', `/v1/runs?${query}`)).status).toBe(400)
+      }
+
+      // the tasks a page at a time, in the order of a column
+      const byRuns = await (await api.call('GET', '/v1/tasks?sort=task&order=asc&limit=1')).json()
+      expect(byRuns.tasks.map((task: { task: string }) => task.task)).toEqual(['build'])
+      expect(byRuns.oldest).toBe(submitted[0].createdAt)
+      const rest = await (await api.call('GET', `/v1/tasks?sort=task&order=asc&limit=1&cursor=${byRuns.next}`)).json()
+      expect(rest.tasks.map((task: { task: string }) => task.task)).toEqual(['test'])
+      expect(rest.next).toBeUndefined()
+      expect((await (await api.call('GET', '/v1/tasks?q=TES')).json()).tasks).toEqual([
+        // the executor of this test finishes the first task of a run only
+        expect.objectContaining({ task: 'test', runs: 2 }),
+      ])
+      expect((await (await api.call('GET', '/v1/tasks?source=upload')).json()).tasks).toEqual([])
+      expect(await (await api.call('GET', '/v1/tasks?values=source')).json()).toEqual({
+        values: [{ value: REPO, count: 2 }],
+      })
+      expect((await api.call('GET', '/v1/tasks?sort=colour')).status).toBe(400)
+    })
+  })
+
   it('cancels a running run', async () => {
     await withApi('runs-api-cancel', gated().executor, async (api) => {
       const run = await (await api.submit(request)).json()
@@ -762,6 +851,26 @@ describe('runs api', () => {
       const cancelled = await api.call('POST', `/v1/runs/${run.id}/cancel`)
       expect(cancelled.status).toBe(200)
       expect((await untilState(api, run.id, ['cancelled'])).state).toBe('cancelled')
+    })
+  })
+
+  it('refuses a run while it shuts down, and says that a client may submit it again', async () => {
+    // a run that takes its time to stop, so the server is still there while it shuts down
+    let release = () => undefined as void
+    const slow: RunExecutor = {
+      execute: () => new Promise<void>((resolve) => (release = resolve)),
+    }
+    await withApi('runs-api-shutting-down', slow, async (api) => {
+      const run = await (await api.submit(request)).json()
+      await untilState(api, run.id, ['running'])
+      const restarting = api.restart(done)
+      await sleep(50)
+      const refused = await api.submit(request)
+      expect(refused.status).toBe(503)
+      expect(refused.headers.get(RETRY_HEADER)).toBe('safe')
+      expect((await refused.json()).error).toBe('the server is shutting down')
+      release()
+      await restarting
     })
   })
 
@@ -822,7 +931,14 @@ describe('runs api', () => {
   it('pins the ref to a commit when the run is submitted, or says why it can not', async () => {
     await withApi('runs-api-pin', undefined, async (api) => {
       const run = await (await api.submit(request)).json()
-      expect(run.source).toEqual({ type: 'ref', repo: REPO, ref: 'main', commit: COMMIT })
+      // main is a branch of the repository at that commit, so a run of it may write a cache
+      expect(run.source).toEqual({ type: 'ref', repo: REPO, ref: 'main', commit: COMMIT, branch: true })
+
+      // a tag is no branch, and a commit names none: neither carries the flag
+      const tag = await (await api.submit({ ...request, source: { type: 'ref', repo: REPO, ref: 'v1' } })).json()
+      expect(tag.source).toEqual({ type: 'ref', repo: REPO, ref: 'v1', commit: COMMIT })
+      const byCommit = await (await api.submit({ ...request, source: { type: 'ref', repo: REPO, ref: COMMIT } })).json()
+      expect(byCommit.source).toEqual({ type: 'ref', repo: REPO, ref: COMMIT, commit: COMMIT })
 
       const missing = await api.submit({ ...request, source: { type: 'ref', repo: REPO, ref: 'missing' } })
       expect(missing.status).toBe(400)
@@ -852,6 +968,164 @@ describe('runs api', () => {
         const bad = await api.submit({ ...request, source: { type: 'ref', repo, ref: 'main' } })
         expect(bad.status).toBe(400)
       }
+    })
+  })
+
+  describe('commitOn of an account', () => {
+    // a run of the registry account, the one with `commitOn: [main]`, submitted by bob
+    const registry = (ref: string) => ({ ...request, tasks: ['push'], source: { type: 'ref', repo: REPO, ref } })
+
+    it('takes a tag whose commit is on main, and pins the commit that was checked', async () => {
+      const checked: string[] = []
+      const repos: RepoAccessOptions = {
+        ...fakeRepos,
+        onBranch: async (_repo, commit, branch) => {
+          checked.push(`${commit}:${branch}`)
+          return branch === 'main'
+        },
+      }
+      await withApi(
+        'runs-api-commit-on-tag',
+        undefined,
+        async (api) => {
+          const taken = await api.submit(registry('v1'), 'bob')
+          expect(taken.status).toBe(202)
+          expect((await taken.json()).source).toEqual({ type: 'ref', repo: REPO, ref: 'v1', commit: COMMIT })
+          expect(checked).toEqual([`${COMMIT}:main`])
+        },
+        '',
+        repos
+      )
+    })
+
+    it('refuses a tag whose commit is not on main, naming the account and the branches', async () => {
+      const repos: RepoAccessOptions = { ...fakeRepos, onBranch: async () => false }
+      await withApi(
+        'runs-api-commit-on-off',
+        undefined,
+        async (api) => {
+          const refused = await api.submit(registry('v1'), 'bob')
+          expect(refused.status).toBe(403)
+          expect((await refused.json()).error).toBe(
+            'the account op-payments-registry is only used by runs from commits on main, this commit is on none of them'
+          )
+          expect((await (await api.call('GET', '/v1/runs')).json()).runs).toEqual([])
+        },
+        '',
+        repos
+      )
+    })
+
+    it('takes a branch run on main', async () => {
+      const repos: RepoAccessOptions = { ...fakeRepos, onBranch: async (_repo, _commit, branch) => branch === 'main' }
+      await withApi(
+        'runs-api-commit-on-branch',
+        undefined,
+        async (api) => {
+          const taken = await api.submit(registry('main'), 'bob')
+          expect(taken.status).toBe(202)
+          expect((await taken.json()).source).toMatchObject({ ref: 'main', commit: COMMIT })
+        },
+        '',
+        repos
+      )
+    })
+
+    it('leaves an account without commitOn as it was, and checks nothing', async () => {
+      const checked: string[] = []
+      const repos: RepoAccessOptions = {
+        ...fakeRepos,
+        onBranch: async (_repo, _commit, branch) => {
+          checked.push(branch)
+          return false
+        },
+      }
+      await withApi(
+        'runs-api-commit-on-none',
+        undefined,
+        async (api) => {
+          const ci = await api.submit(
+            { ...request, tasks: ['ci-secret'], source: { type: 'ref', repo: REPO, ref: 'v1' } },
+            'bob'
+          )
+          expect(ci.status).toBe(202)
+          expect(checked).toEqual([])
+        },
+        '',
+        repos
+      )
+    })
+
+    it('refuses when the check failed, with the fixed text, and logs the detail', async () => {
+      const repos: RepoAccessOptions = {
+        ...fakeRepos,
+        onBranch: async () => {
+          throw new Error('fatal: unable to access the token github-token-value')
+        },
+      }
+      await withApi(
+        'runs-api-commit-on-failed',
+        undefined,
+        async (api) => {
+          const failed = await api.submit(registry('v1'), 'bob')
+          expect(failed.status).toBe(409)
+          expect((await failed.json()).error).toBe(
+            'the commit of the run could not be checked to be on main for the account op-payments-registry: the branch check failed'
+          )
+          expect(api.log.some((line) => line.includes('fatal: unable to access the token'))).toBe(true)
+        },
+        '',
+        repos
+      )
+    })
+
+    it('answers a resolve that says the ref is unknown with 400, and any other failure with 502', async () => {
+      const repos: RepoAccessOptions = {
+        ...fakeRepos,
+        resolve: async (repo, ref, signal, only) => {
+          if (ref === 'broken') {
+            throw new Error('network down')
+          }
+          return (fakeRepos.resolve as NonNullable<RepoAccessOptions['resolve']>)(repo, ref, signal, only)
+        },
+      }
+      await withApi(
+        'runs-api-commit-on-resolve',
+        undefined,
+        async (api) => {
+          const unknown = await api.submit(registry('missing'), 'bob')
+          expect(unknown.status).toBe(400)
+          expect((await unknown.json()).error).toBe('there is no branch or tag missing')
+          const down = await api.submit(registry('broken'), 'bob')
+          expect(down.status).toBe(502)
+          expect((await down.json()).error).toBe('could not resolve broken: network down')
+        },
+        '',
+        repos
+      )
+    })
+
+    it('pins the commit that was checked, even when the ref answers another one afterwards', async () => {
+      let calls = 0
+      const repos: RepoAccessOptions = {
+        ...fakeRepos,
+        resolve: async () => {
+          calls++
+          return calls === 1 ? COMMIT : 'd'.repeat(40)
+        },
+        onBranch: async () => true,
+      }
+      await withApi(
+        'runs-api-commit-on-moved',
+        undefined,
+        async (api) => {
+          const taken = await api.submit(registry('v1'), 'bob')
+          expect(taken.status).toBe(202)
+          expect((await taken.json()).source).toMatchObject({ ref: 'v1', commit: COMMIT })
+        },
+        '',
+        repos
+      )
     })
   })
 
@@ -1086,6 +1360,68 @@ describe('runs api', () => {
       expect((await api.call('POST', `/v1/runs/${run.id}/logs`)).status).toBe(405)
       release()
       await untilState(api, run.id, ['succeeded'])
+    })
+  })
+
+  describe('artifacts', () => {
+    // a run that keeps the screenshots of a failed test, once the test lets it fail
+    function keeping() {
+      let fail = () => undefined as void
+      const executor: RunExecutor = {
+        execute: (run, { emit, artifacts }) =>
+          new Promise<void>((_resolve, reject) => {
+            emit({ type: 'task', task: run.tasks[0], state: 'running' })
+            fail = () => {
+              const directory = artifacts?.directory as string
+              mkdirSync(directory, { recursive: true })
+              writeFileSync(join(directory, '0.tgz'), 'the archive')
+              writeFileSync(
+                join(directory, 'artifacts.json'),
+                JSON.stringify({
+                  outputs: [{ task: 'build', path: 'app/screenshots', file: '0.tgz', bytes: 11 }],
+                  left: [{ task: 'build', path: 'app/videos', reason: 'more than the 10B a run keeps' }],
+                })
+              )
+              emit({ type: 'task', task: run.tasks[0], state: 'failed', exitCode: 1 })
+              reject(new Error('build failed'))
+            }
+          }),
+      }
+      return { executor, fail: () => fail() }
+    }
+
+    // the server of this spec runs local tasks on its host, so it serves nothing of what a run
+    // kept: the store is not read, whoever asks (ArtifactStore, localTasksOnHost)
+    it('serves nothing a failed run kept on a host whose local tasks run as the server, and says why', async () => {
+      const { executor, fail } = keeping()
+      await withApi('runs-api-artifacts', executor, async (api) => {
+        const run = await (await api.submit(request)).json()
+        await untilState(api, run.id, ['running'])
+        const early = await api.call('GET', `/v1/runs/${run.id}/artifacts`)
+        expect(early.status).toBe(409)
+        expect((await early.json()).error).toBe('the run is running, what it keeps is there once it ended')
+        fail()
+        await untilState(api, run.id, ['failed'])
+
+        const listed = await api.call('GET', `/v1/runs/${run.id}/artifacts`)
+        expect(listed.status).toBe(200)
+        expect(await listed.json()).toEqual({ outputs: [], left: [], reason: LOCAL_TASKS_REFUSAL })
+        expect((await api.call('GET', `/v1/runs/${run.id}/artifacts/0`)).status).toBe(404)
+        expect((await api.call('GET', `/v1/runs/${run.id}/artifacts/0`, { sub: 'erin' })).status).toBe(404)
+        expect((await api.call('GET', `/v1/runs/${run.id}/artifacts`, { sub: 'carol' })).status).toBe(404)
+      })
+    })
+
+    it('says why a run kept nothing, on a host whose local tasks run as the server', async () => {
+      await withApi('runs-api-artifacts-none', done, async (api) => {
+        const run = await (await api.submit(request)).json()
+        await untilState(api, run.id, ['succeeded'])
+        expect(await (await api.call('GET', `/v1/runs/${run.id}/artifacts`)).json()).toEqual({
+          outputs: [],
+          left: [],
+          reason: LOCAL_TASKS_REFUSAL,
+        })
+      })
     })
   })
 
@@ -1467,7 +1803,7 @@ describe('retrying a run', () => {
       // the approval was for that run: alice's retry waits for one of its own
       const again = await (await api.call('POST', `/v1/runs/${deploy.id}/retry`)).json()
       expect(again).toMatchObject({ state: 'awaiting-approval', retryOf: deploy.id, accounts: ['op-payments-prod'] })
-      expect(again.approvals).toEqual([{ account: 'op-payments-prod', expiresAt: expect.any(String) }])
+      expect(again.approvals).toEqual([{ account: 'op-payments-prod' }])
 
       // bob decided about it and uses the account: his retry is his run, and needs nobody
       const bobs = (await (await api.call('GET', `/v1/runs/${deploy.id}`, { sub: 'bob' })).json()).may

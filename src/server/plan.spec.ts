@@ -1,7 +1,6 @@
 import { tmpdir } from 'os'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
-import { parse, stringify } from 'yaml'
 import { environmentMock } from '../executer/environment-mock'
 import { Environment } from '../executer/environment'
 import { Bundle } from '../remote/bundle'
@@ -650,6 +649,42 @@ tasks:
     ).rejects.toThrow('includes.lint: pin ref to a commit')
   })
 
+  it('publishes no base, and plans a task extending one with the accounts of its secrets', async () => {
+    const shared = [
+      'tasks:',
+      '  deploy:',
+      '    abstract: true',
+      '    secrets:',
+      '      - from: gsm:deploy-token',
+      '        account: prod',
+      '        env: TOKEN',
+      '    cmds:',
+      '      - echo deploy',
+    ].join('\n')
+    const yaml = (include: string) =>
+      bundle(`includes:\n  shared: ${include}\ntasks:\n  api:\n    extend: shared:deploy\n    cmds: [echo api]\n`, {
+        'shared.yaml': shared,
+      })
+    const planned = await planBundle(yaml('./shared.yaml'), hosted, { policy })
+    expect(planned.tasks).toEqual(['api'])
+    expect(Object.keys(planned.plan)).toEqual(['api'])
+    expect(Object.keys(planned.inputs)).toEqual(['api'])
+    expect(planned.accounts).toEqual(['prod'])
+    expect(planned.plan.api).toMatchObject({ cmds: ['echo deploy', 'echo api'], accounts: ['prod'] })
+
+    // a run doesn't name it
+    await expect(
+      planBundle(yaml('./shared.yaml'), hosted, { policy, scope: { taskNames: ['shared:deploy'] } })
+    ).rejects.toThrow("shared:deploy is abstract, a base for extend that doesn't run")
+    // left out, it is not there to extend
+    await expect(planBundle(yaml('{ path: ./shared.yaml, publish: false }'), hosted, { policy })).rejects.toThrow(
+      'api extends shared:deploy, which is not published (its build file is included with publish: false)'
+    )
+    await expect(
+      planBundle(bundle(`${shared}\n    publish: false\n  api:\n    extend: deploy\n`), hosted, { policy })
+    ).rejects.toThrow('api extends deploy, which is not published (publish: false)')
+  })
+
   it('does not read the host config of the machine it runs on', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'hammerkit-plan-host-'))
     try {
@@ -781,6 +816,10 @@ tasks:
       /caches.shared/
     )
     await refuse(
+      'caches:\n  shared: { method: checksum, backend: { type: registry, repository: ghcr.io/o/c, insecure: true } }\ntasks:\n  a:\n    cmds: [echo]\n',
+      /caches.shared: a server keeps its own cache/
+    )
+    await refuse(
       'services:\n  api:\n    kubeconfig: /home/x/.kube/config\n    selector: { type: deployment, name: api }\n    ports: [80]\ntasks:\n  a:\n    cmds: [echo]\n',
       /services.api: Kubernetes services are not supported on a server/
     )
@@ -811,6 +850,51 @@ tasks:
       'services:\n  db:\n    image: postgres\n    volumes: ["/etc:/data:ro"]\n',
       "db: volume /etc is not a volume name, a path of the server can't be mounted"
     )
+  })
+
+  it('refuses a registry cache the server would read over http, or one not on its allowlist', async () => {
+    const allowing = { policy: { ...policy, cacheRegistries: ['ghcr.io'] } }
+    const cache = (backend: string) =>
+      bundle(`caches:\n  ci: { method: checksum, backend: ${backend} }\ntasks:\n  a:\n    cmds: [echo]\n`)
+    const refuse = (backend: string, message: RegExp) =>
+      expect(planBundle(cache(backend), hosted, allowing)).rejects.toThrow(message)
+
+    // a registry the build file names on this machine, or as an address of the server's own network
+    await refuse('{ type: registry, repository: localhost:5000/o/c }', /caches.ci: a server keeps its own cache/)
+    await refuse('{ type: registry, repository: 127.0.0.1/o/c }', /caches.ci: a server keeps its own cache/)
+    await refuse('{ type: registry, repository: "[::1]/o/c" }', /caches.ci: a server keeps its own cache/)
+    // a registry the operator did not list, and an s3 bucket (the server keeps the cache on its own)
+    await refuse(
+      '{ type: registry, repository: evil.example/o/c }',
+      /caches.ci: registry evil.example is not one of the registries/
+    )
+    await refuse('{ type: s3, bucket: b }', /caches.ci: a server keeps its own cache/)
+    // a repository that is not a valid reference
+    await refuse('{ type: registry, repository: "ghcr.io/o/c:latest" }', /caches.ci: .*must not contain a tag/)
+    // and nothing is refused for a registry the operator listed
+    await expect(
+      planBundle(cache('{ type: registry, repository: ghcr.io/o/c }'), hosted, allowing)
+    ).resolves.toBeTruthy()
+  })
+
+  it('accepts a registry cache and a local one without a path, which the server reads and writes itself', async () => {
+    await expect(
+      planBundle(
+        bundle(
+          'caches:\n  ci: { method: checksum, backend: { type: registry, repository: ghcr.io/no0dles/hammerkit-cache } }\n' +
+            'tasks:\n  a:\n    cmds: [echo]\n'
+        ),
+        hosted,
+        { policy: { ...policy, cacheRegistries: ['ghcr.io'] } }
+      )
+    ).resolves.toBeTruthy()
+    await expect(
+      planBundle(
+        bundle('caches:\n  own: { method: checksum, backend: { type: local } }\ntasks:\n  a:\n    cmds: [echo]\n'),
+        hosted,
+        { policy }
+      )
+    ).resolves.toBeTruthy()
   })
 
   it('says when a mount is in the home directory, which $PWD names', async () => {
@@ -851,6 +935,20 @@ tasks:
   it('takes mounts inside the bundle', async () => {
     const yaml = 'tasks:\n  a:\n    image: alpine\n    mounts: ["./cache:/cache"]\n    cmds: [echo]\n'
     await expect(planBundle(bundle(yaml), hosted, { policy })).resolves.toMatchObject({ tasks: ['a'] })
+  })
+
+  it('names a mount without a target as the build file does, not where the server read it', async () => {
+    const yaml =
+      'includes:\n  sub: sub/.hammerkit.yaml\n' +
+      'tasks:\n  a:\n    image: alpine\n    mounts: [".", "src", "./cache:/cache", "conf:/etc/app:ro"]\n    cmds: [echo]\n'
+    const sub = 'tasks:\n  b:\n    image: alpine\n    mounts: [.]\n    cmds: [echo]\n'
+    const first = await planBundle(bundle(yaml, { 'sub/.hammerkit.yaml': sub }), hosted, { policy })
+    expect(first.plan.a.mounts).toEqual(['.', 'src', 'cache:/cache', 'conf:/etc/app:ro'])
+    // nothing of the directory the server read it in, an include's neither
+    expect(JSON.stringify(first.plan)).not.toMatch(/hammerkit-definition-/)
+    // the same bundle planned again is the same plan
+    const again = await planBundle(bundle(yaml, { 'sub/.hammerkit.yaml': sub }), hosted, { policy })
+    expect(again.plan).toEqual(first.plan)
   })
 
   it('names what a task generates where it is in the bundle', async () => {
@@ -985,14 +1083,10 @@ describe("hammerkit's own build files on a server", () => {
       network: { type: 'allow' as const, hosts: ['registry.npmjs.org'] },
       args: 'declared' as const,
     }
-    // master's plan check refuses registry caches; release/2.2.0 accepts them from listed hosts (TRI-258)
-    const document = parse(content)
-    delete document.caches
-    const plan = await planBundle(
-      { entry: '.hammerkit.yaml', files: { '.hammerkit.yaml': stringify(document) } },
-      hosted,
-      { policy: strict }
-    )
+    // its `ci` cache is a registry cache on ghcr.io, which this server reads (cache.registries)
+    const plan = await planBundle({ entry: '.hammerkit.yaml', files: { '.hammerkit.yaml': content } }, hosted, {
+      policy: { ...strict, cacheRegistries: ['ghcr.io'] },
+    })
     // the published tasks: the shells and installs of the sandboxes, the changelog the website
     // service needs, and the unit suite; the dashboard and website services
     expect([...plan.tasks].sort()).toEqual([

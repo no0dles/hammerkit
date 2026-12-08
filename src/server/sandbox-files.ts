@@ -1,6 +1,7 @@
 import { spawn } from 'child_process'
 import { createHash, randomBytes } from 'crypto'
 import { constants } from 'fs'
+import { isRelativePath } from '../utils/project-path'
 import {
   FileHandle,
   lstat,
@@ -20,6 +21,7 @@ import { Readable } from 'stream'
 import { Minimatch } from 'minimatch'
 import { deniedSourcePath, MAX_SOURCE_FILE_BYTES } from '../remote/source-manifest'
 import { FilePatch, MAX_COMPARED_LINES, parsePatch, PatchBudget, PatchError } from './sandbox-patch'
+import { RUNNER_COMMANDS_DIRECTORY } from '../executer/runner-commands'
 
 // The largest file the API reads into memory, edits or writes: the limit of an upload.
 export const MAX_FILE_BYTES = MAX_SOURCE_FILE_BYTES
@@ -200,12 +202,17 @@ export interface PatchAuthor {
   message: string
 }
 
+// the longest path of a file the API takes
+export const MAX_PATH_LENGTH = 4096
+
 export type EditOp =
   | { op: 'replace'; path: string; old_string: string; new_string: string; replace_all?: boolean; ifHash?: string }
   | { op: 'write'; path: string; content: string | Buffer; encoding?: 'utf8' | 'base64'; ifHash?: string }
   | { op: 'delete'; path: string; ifHash?: string }
   | { op: 'move'; path: string; to: string; ifHash?: string }
-  | { op: 'patch'; patch: string }
+  // `ifHash`: the sha256 of each file the patch reads, by path, checked before the patch changes any
+  // file; a path the patch does not read is refused
+  | { op: 'patch'; patch: string; ifHash?: { [path: string]: string } }
 
 export interface EditedFile {
   path: string
@@ -234,7 +241,8 @@ export interface SandboxFiles {
   raw(path: string): Promise<RawFile>
   search(query: SearchQuery): Promise<SearchResult>
   changes(): Promise<ChangedFile[]>
-  diff(format: 'diff' | 'patch', author: PatchAuthor): Promise<string>
+  // `paths`: the diff of only these files (a rename needs both its names); a patch is always whole
+  diff(format: 'diff' | 'patch', author: PatchAuthor, paths?: string[]): Promise<string>
   // a commit of the changes on top of the commit the sandbox is at, in its git data, which
   // no branch points to; none when nothing changed
   commit(author: PatchAuthor): Promise<string | undefined>
@@ -259,15 +267,7 @@ export interface SandboxGit {
  * deny list of uploads names (`.git/`, `.env`, keys).
  */
 export function checkPath(path: string): string {
-  if (
-    path.length === 0 ||
-    path.length > 4096 ||
-    path.startsWith('/') ||
-    path.includes('\\') ||
-    path.includes('\0') ||
-    /^[A-Za-z]:/.test(path) ||
-    path.split('/').some((part) => part === '' || part === '.' || part === '..')
-  ) {
+  if (!isRelativePath(path, MAX_PATH_LENGTH)) {
     throw new SandboxFileError(
       400,
       `${JSON.stringify(path.slice(0, 200))} is not a path in the sandbox: relative, / between names, no . or ..`
@@ -281,8 +281,13 @@ export function checkPath(path: string): string {
 }
 
 // The deny list of uploads, with the last name taken as a directory too, so `.git` itself
-// is as denied as what is in it.
+// is as denied as what is in it. The output of the commands of runs in the sandbox's runner
+// is denied too: it is the runs' to read (their logs), not a file of the sandbox, and a file
+// written there could pass for how a command ended.
 export function deniedPath(path: string): string | null {
+  if (path === RUNNER_COMMANDS_DIRECTORY || path.startsWith(`${RUNNER_COMMANDS_DIRECTORY}/`)) {
+    return 'the commands of runs keep their output there'
+  }
   return deniedSourcePath(path) ?? deniedSourcePath(`${path}/-`)
 }
 
@@ -426,6 +431,13 @@ interface SearchTarget {
   // nothing to search: the file is larger than a search reads
   skip?: boolean
   release(): Promise<void>
+}
+
+// The ripgrep a search runs: HAMMERKIT_RG_PATH, rg on the PATH when it is not set. It is the
+// operator's setting, read from the server's own environment, never from a run's: a run's
+// variables reach ripgrep as its environment (this.env), not here.
+export function ripgrepBinary(env: { [key: string]: string | undefined }): string {
+  return env.HAMMERKIT_RG_PATH || 'rg'
 }
 
 export class HostSandboxFiles implements SandboxFiles {
@@ -972,7 +984,7 @@ export class HostSandboxFiles implements SandboxFiles {
       }
     }
     return new Promise((resolve, reject) => {
-      const child = spawn('rg', args, {
+      const child = spawn(ripgrepBinary(process.env), args, {
         cwd: target.cwd,
         env,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -1078,10 +1090,11 @@ export class HostSandboxFiles implements SandboxFiles {
     })
   }
 
-  async diff(format: 'diff' | 'patch', author: PatchAuthor): Promise<string> {
+  async diff(format: 'diff' | 'patch', author: PatchAuthor, paths?: string[]): Promise<string> {
     return this.withFilesIndex(async (run) => {
       if (format === 'diff') {
-        return run(['diff', '--cached', '-M', 'HEAD'], 'read', { maxBuffer: this.maxChangesBytes })
+        const only = paths && paths.length > 0 ? ['--', ...paths.map((path) => `:(literal)${path}`)] : []
+        return run(['diff', '--cached', '-M', 'HEAD', ...only], 'read', { maxBuffer: this.maxChangesBytes })
       }
       // a commit of the changes on top of the commit the sandbox is at, which no branch
       // points to, written out as `git format-patch` writes it
@@ -1452,9 +1465,7 @@ class EditBatch {
     if (actual !== ifHash.toLowerCase()) {
       throw new SandboxFileError(
         412,
-        actual
-          ? `${path} changed since you read it (sha256 ${actual}), read it again`
-          : `${path} does not exist any more, read it again`
+        actual ? `${path} changed since you read it, read it again` : `${path} does not exist any more, read it again`
       )
     }
   }
@@ -1495,7 +1506,7 @@ class EditBatch {
 
   async apply(op: EditOp): Promise<void> {
     if (op.op === 'patch') {
-      return this.patch(op.patch)
+      return this.patch(op.patch, op.ifHash)
     }
     const path = checkPath(op.path)
     await this.checkHash(path, op.ifHash)
@@ -1577,8 +1588,21 @@ class EditBatch {
     }
   }
 
-  private async patch(text: string): Promise<void> {
-    for (const file of parsePatch(text)) {
+  private async patch(text: string, ifHash: { [path: string]: string } | undefined): Promise<void> {
+    const files = parsePatch(text)
+    // the files the patch reads: a hash is only for one of them
+    const read = new Set(files.flatMap((file) => (file.from === undefined ? [] : [checkPath(file.from)])))
+    const hashes = Object.entries(ifHash ?? {}).map(([path, hash]): [string, string] => [checkPath(path), hash])
+    for (const [path] of hashes) {
+      if (!read.has(path)) {
+        throw new PatchError(`${path} is in ifHash, but the patch does not read it`)
+      }
+    }
+    // all the hashes are checked before the first file changes, so a refused patch changes none
+    for (const [path, hash] of hashes) {
+      await this.checkHash(path, hash)
+    }
+    for (const file of files) {
       await this.patchFile(file)
     }
   }

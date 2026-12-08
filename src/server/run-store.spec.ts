@@ -41,6 +41,22 @@ describe('FileRunStore', () => {
     ])
   })
 
+  it('keeps the branch flag of a run source across a restart, and sets none a run did not have', async () => {
+    const store = new FileRunStore(join(directory, 'records'))
+    const branch = record('run_bbbbbbbbbbbbbbbb', '2026-01-02T00:00:00.000Z')
+    branch.run.source = { type: 'ref', repo: 'github.com/corp/app', ref: 'main', commit: 'c'.repeat(40), branch: true }
+    const tag = record('run_aaaaaaaaaaaaaaaa', '2026-01-01T00:00:00.000Z')
+    tag.run.source = { type: 'ref', repo: 'github.com/corp/app', ref: 'v1', commit: 'c'.repeat(40) }
+    await store.save(branch)
+    await store.save(tag)
+
+    // a new store reads the records the last one wrote, as after a restart
+    const { records } = await new FileRunStore(join(directory, 'records')).load()
+    expect(records.map((r) => r.run.source)).toEqual([tag.run.source, branch.run.source])
+    expect(records[1].run.source).toMatchObject({ branch: true })
+    expect(records[0].run.source).not.toHaveProperty('branch')
+  })
+
   it('writes records only the user of the server can read, and no temporary files stay', async () => {
     const store = new FileRunStore(join(directory, 'records'))
     await store.save(record('run_aaaaaaaaaaaaaaaa', '2026-01-01T00:00:00.000Z'))

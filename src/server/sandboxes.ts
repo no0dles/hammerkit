@@ -3,11 +3,11 @@ import { mkdir, readdir, readFile, rename, rm, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { formatSize } from '../utils/units'
 import { assertBranchName, isValidBranch, RefError, remoteBranch } from './git-checkout'
-import { Principal } from './oauth'
+import { displayName, Principal } from './oauth'
 import { RepoAccess } from './repo-access'
 import { SANDBOX_ID_PATTERN } from './runs'
 import { matchesRef } from './repo'
-import { EditedFile, EditOp, PatchAuthor, SandboxFiles } from './sandbox-files'
+import { EditedFile, EditOp, PatchAuthor, SandboxFileError, SandboxFiles } from './sandbox-files'
 import {
   SandboxAttachment,
   SandboxKey,
@@ -23,6 +23,8 @@ const FETCH_TIMEOUT_MS = 10 * 60 * 1000
 const ORPHAN_GRACE_MS = 60 * 60 * 1000
 
 type Owner = Pick<Principal, 'iss' | 'sub'>
+// who creates a sandbox, with what their token names them by
+type Creator = Owner & Partial<Pick<Principal, 'claims' | 'name'>>
 
 /**
  * A checkout of a repository that belongs to one caller and that runs work on. It is
@@ -31,12 +33,17 @@ type Owner = Pick<Principal, 'iss' | 'sub'>
  */
 export interface Sandbox {
   id: string
-  owner: { iss: string; sub: string }
+  // `name`: how their token named them when they created it (displayName), left out by
+  // records of before it was kept
+  owner: { iss: string; sub: string; name?: string }
   // `host/path`, as a ref run names it
   repo: string
   // what it was fetched from last, and the commit that was
   ref: string
   commit: string
+  // the branch it was created from, and the commit that branch was at then. Only `create` sets
+  // it. Records saved before this field existed have none, so they can't push to their ref.
+  origin?: { branch: string; commit: string }
   // what it takes on the server, measured after it was fetched and after each run
   bytes: number
   createdAt: string
@@ -83,7 +90,8 @@ export interface SandboxRegistryOptions {
 
 /**
  * The sandboxes of a server: who owns which, the limits, and one change at a time per
- * sandbox. Everything is scoped to the owner: somebody else's sandbox is "not found".
+ * sandbox. Everything is scoped to the owner: somebody else's sandbox is "not found". Only
+ * `all` and `peek` show the sandboxes of everybody, for who may read them (`observe`).
  */
 export class SandboxRegistry {
   private readonly sandboxes = new Map<string, Sandbox>()
@@ -97,6 +105,8 @@ export class SandboxRegistry {
   // the measures of runs that are over, which a run's result does not wait for
   private readonly measuring = new Map<string, Promise<void>>()
   private readonly locks = new Map<string, Promise<unknown>>()
+  // what hears of the files of a sandbox changing: an edit, or a run that wrote to them
+  private readonly listeners = new Set<(id: string) => void>()
   private readonly now: () => number
   private runs: SandboxRuns = { holder: () => undefined, stop: async () => undefined }
 
@@ -107,6 +117,18 @@ export class SandboxRegistry {
   // The runs are made after the executor, which needs the sandboxes.
   useRuns(runs: SandboxRuns): void {
     this.runs = runs
+  }
+
+  // Calls `listener` with the id of a sandbox whose files may have changed: after each edit,
+  // and after each run that wrote to them (measure). It may come when nothing changed.
+  onChange(listener: (id: string) => void): void {
+    this.listeners.add(listener)
+  }
+
+  private changed(id: string): void {
+    for (const listener of this.listeners) {
+      listener(id)
+    }
   }
 
   get limits(): SandboxLimits {
@@ -178,6 +200,20 @@ export class SandboxRegistry {
     return sandbox && owns(owner, sandbox) && !this.deleting.has(id) ? copy(sandbox) : undefined
   }
 
+  // The sandboxes of everybody, oldest first: what who observes sees.
+  all(): Sandbox[] {
+    return [...this.sandboxes.values()]
+      .filter((sandbox) => !this.deleting.has(sandbox.id))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map(copy)
+  }
+
+  // A sandbox of anybody, for who observes: to read, never to change.
+  peek(id: string): Sandbox | undefined {
+    const sandbox = this.sandboxes.get(id)
+    return sandbox && !this.deleting.has(id) ? copy(sandbox) : undefined
+  }
+
   holder(id: string): string | undefined {
     return this.runs.holder(id)
   }
@@ -215,11 +251,11 @@ export class SandboxRegistry {
    * Fetches a branch of a repository into a new sandbox of the owner. Whether they may is the
    * caller's to decide (`decideSandbox`); this checks the limits.
    */
-  async create(owner: Owner, repo: string, ref: string): Promise<Sandbox> {
+  async create(owner: Creator, repo: string, ref: string): Promise<Sandbox> {
     return this.growing(owner, () => this.createGrowing(owner, repo, ref))
   }
 
-  private async createGrowing(owner: Owner, repo: string, ref: string): Promise<Sandbox> {
+  private async createGrowing(owner: Creator, repo: string, ref: string): Promise<Sandbox> {
     const { limits, storage, repos } = this.options
     await this.measured(owner)
     const usage = this.usage(owner)
@@ -270,12 +306,14 @@ export class SandboxRegistry {
       }
       this.creating.set(id, { owner: { iss: owner.iss, sub: owner.sub }, bytes })
       const at = this.timestamp()
+      const name = displayName(owner)
       const sandbox: Sandbox = {
         id,
-        owner: { iss: owner.iss, sub: owner.sub },
+        owner: { iss: owner.iss, sub: owner.sub, ...(name ? { name } : {}) },
         repo,
         ref,
         commit,
+        origin: { branch: ref, commit },
         bytes,
         createdAt: at,
         lastUsedAt: at,
@@ -331,6 +369,10 @@ export class SandboxRegistry {
         signal,
       })
     } catch (e) {
+      // a file of the sandbox in the way of the ref, which a checkout would overwrite
+      if (e instanceof SandboxFileError && e.status === 409) {
+        throw new SandboxError(409, repos.scrub(e, credentials.values).message)
+      }
       throw new SandboxError(502, repos.scrub(e, credentials.values).message)
     }
     sandbox.ref = ref
@@ -348,10 +390,16 @@ export class SandboxRegistry {
 
   /**
    * Commits the changes of a sandbox as its owner and pushes them to a branch the operator
-   * allows (`sources[].push.branches`). The branch must not exist yet, or be one this
-   * sandbox pushed and still at what it pushed: a sandbox never writes over somebody
-   * else's work. The sandbox is at the pushed commit afterwards, so its changes are what
-   * is not pushed yet and the next push to the branch adds a commit to it.
+   * allows (`sources[].push.branches`).
+   *
+   * The branch must not exist yet, or be one of these, and still be at the commit the
+   * sandbox last pushed to it or was created at:
+   * - a branch this sandbox pushed;
+   * - the branch the sandbox was created from, but not one it only fetched.
+   *
+   * A sandbox never writes over somebody else's work. Each push is a fast-forward with a
+   * lease on the commit it read. The sandbox is at the pushed commit afterwards, so its
+   * changes are what is not pushed yet, and the next push to the branch adds a commit to it.
    */
   // `allowed` are the branches the owner's entitlements let them push to from a sandbox of
   // its repository
@@ -385,13 +433,12 @@ export class SandboxRegistry {
         throw new SandboxError(502, repos.scrub(e, read.values).message)
       }
       const pushed = sandbox.pushed?.[branch]
-      if (current && current !== pushed) {
-        throw new SandboxError(
-          409,
-          pushed
-            ? `${branch} moved since this sandbox pushed it, push to a new branch`
-            : `${branch} exists and this sandbox did not push it, push to a new branch`
-        )
+      // the branch a sandbox was created from is its own until it moves
+      const created = sandbox.origin?.branch === branch
+      // until the sandbox pushes it: after that, only what it pushed last is its own
+      const own = !pushed && created && current === sandbox.origin?.commit
+      if (current && current !== pushed && !own) {
+        throw new SandboxError(409, refusedBranch(branch, pushed, created))
       }
       let write: { env: { [key: string]: string }; values: string[] }
       try {
@@ -535,6 +582,7 @@ export class SandboxRegistry {
       sandbox.bytes = Math.max(0, sandbox.bytes + plan.bytes)
       sandbox.lastUsedAt = this.timestamp()
       await this.save(sandbox)
+      this.changed(id)
       return plan.files
     })
   }
@@ -572,6 +620,7 @@ export class SandboxRegistry {
       }
       sandbox.bytes = await this.options.storage.usage(keyOf(sandbox))
       await this.save(sandbox)
+      this.changed(id)
     })
     const settled = measure.catch(() => undefined)
     this.measuring.set(id, settled)
@@ -656,13 +705,25 @@ export class SandboxRegistry {
   }
 }
 
+// why a branch that exists is not one the sandbox may push to
+function refusedBranch(branch: string, pushed: string | undefined, created: boolean): string {
+  if (pushed) {
+    return `${branch} moved since this sandbox pushed it, push to a new branch`
+  }
+  if (created) {
+    return `${branch} moved since this sandbox started, push to a new branch`
+  }
+  return `${branch} exists and this sandbox did not push it, push to a new branch`
+}
+
 function owns(owner: Owner, sandbox: Owner | Sandbox): boolean {
   const of = 'owner' in sandbox ? sandbox.owner : sandbox
   return of.iss === owner.iss && of.sub === owner.sub
 }
 
+// what the storage keeps a sandbox by: its owner's identity, not the name they had
 function keyOf(sandbox: Sandbox): SandboxKey {
-  return { id: sandbox.id, owner: sandbox.owner }
+  return { id: sandbox.id, owner: { iss: sandbox.owner.iss, sub: sandbox.owner.sub } }
 }
 
 function copy(sandbox: Sandbox): Sandbox {
@@ -670,5 +731,6 @@ function copy(sandbox: Sandbox): Sandbox {
     ...sandbox,
     owner: { ...sandbox.owner },
     ...(sandbox.pushed ? { pushed: { ...sandbox.pushed } } : {}),
+    ...(sandbox.origin ? { origin: { ...sandbox.origin } } : {}),
   }
 }
