@@ -1,0 +1,207 @@
+# The suites. unit, docker:unit, docker:containers and kubernetes run on the host (ripgrep, git,
+# the Docker daemon and the cluster of the runner), their node_modules come from a plain
+# `npm ci` of the workflow. Included from .hammerkit.yaml.
+
+envs:
+  NODE_IMAGE: ${NODE_IMAGE}
+
+includes:
+  install:
+    path: .hammerkit.install.yaml
+    with:
+      NODE_IMAGE: '${NODE_IMAGE}'
+
+tasks:
+  sandbox:
+    description: the unit suite (no docker or kubernetes), args are vitest's, such as a spec file; the specs that search need rg, which this image lacks
+    image: $NODE_IMAGE
+    deps: [install:npm]
+    src:
+      - src
+      - catalog
+      - examples
+      - scripts
+      - tsconfig.json
+      - vitest.config.ts
+      - .hammerkit.yaml
+      - .hammerkit.install.yaml
+      - .hammerkit.build.yaml
+      - .hammerkit.dashboard.yaml
+      - .hammerkit.website.yaml
+      - .hammerkit.test.yaml
+      - website/content/docs
+      - website/components/home
+    args: true
+    cmds:
+      - node_modules/.bin/vitest run
+    network: none
+    timeout: 15m
+
+  # the unit suite on the host: its specs need ripgrep and git, which the node image lacks
+  unit:
+    description: unit tests, no docker or kubernetes needed (on the host, with ripgrep and git)
+    publish: false
+    src:
+      - src
+      - catalog
+      - examples
+      - scripts
+      - tsconfig.json
+      - vitest.config.ts
+      - .hammerkit.yaml
+      - .hammerkit.install.yaml
+      - .hammerkit.build.yaml
+      - .hammerkit.dashboard.yaml
+      - .hammerkit.website.yaml
+      - .hammerkit.test.yaml
+      - package.json
+      - package-lock.json
+      - README.md
+      - website/content/docs
+      - website/components/home
+    envs:
+      # the flags the specs and vitest read; part of the cache key, so a run
+      # with other flags never reuses this result
+      CI: ${CI:-}
+      GITHUB_ACTIONS: ${GITHUB_ACTIONS:-}
+      VERBOSE: ${VERBOSE:-}
+      HOME: ${HOME:-}
+      APPDATA: ${APPDATA:-}
+    cmds:
+      - node_modules/.bin/vitest run
+
+  integration:
+    description: the whole suite, including docker and kubernetes specs
+    publish: false
+    deps: [docker, kubernetes]
+
+  # The suite is split in two so CI runs the halves side by side and starts a
+  # cluster only for the second. The split is by file name: the specs that need a
+  # cluster are the ones named below (requiresKubernetes), everything else needs at
+  # most Docker. A cluster spec missing from the list runs in `test:docker:containers`,
+  # where HAMMERKIT_FULL_INTEGRATION makes its missing CLUSTER_NAME fail instead of pass.
+  docker:
+    description: the integration suite without the specs that need a Kubernetes cluster
+    publish: false
+    deps: [docker:unit, docker:containers]
+
+  # The unit specs of the docker suite, on the host: they need ripgrep and git (see test)
+  docker:unit:
+    description: the unit specs, with a coverage report of their own (on the host, with ripgrep and git)
+    publish: false
+    src:
+      - src
+      - catalog
+      - examples
+      - scripts
+      - tsconfig.json
+      - vitest.config.ts
+      - .hammerkit.yaml
+      - .hammerkit.install.yaml
+      - .hammerkit.build.yaml
+      - .hammerkit.dashboard.yaml
+      - .hammerkit.website.yaml
+      - .hammerkit.test.yaml
+      - package.json
+      - package-lock.json
+      - README.md
+      - website/content/docs
+      - website/components/home
+      # the busybox the specs of the runner's scripts run them with (CI copies the runner's)
+      - temp/busybox
+    generates:
+      - coverage/docker-unit
+    envs:
+      CI: ${CI:-}
+      GITHUB_ACTIONS: ${GITHUB_ACTIONS:-}
+      VERBOSE: ${VERBOSE:-}
+      HOME: ${HOME:-}
+      HAMMERKIT_TEST_TIMEOUT: ${HAMMERKIT_TEST_TIMEOUT:-}
+      # the busybox the specs of the runner's scripts run them with (CI copies the runner's)
+      HAMMERKIT_TEST_BUSYBOX: ${HAMMERKIT_TEST_BUSYBOX:-}
+    cmds:
+      - >-
+        node_modules/.bin/vitest run --maxWorkers=2 --minWorkers=1
+        --coverage.reportsDirectory=coverage/docker-unit --coverage.reporter=lcovonly
+
+  # The specs that use Docker run one file at a time, since they share one daemon.
+  # Needs the Docker daemon of the runner and its registry, so it runs on the host, with
+  # the node_modules of a plain `npm ci` in the workflow (not an install task).
+  docker:containers:
+    description: the specs that need at most Docker (runs on the host, with its Docker daemon)
+    publish: false
+    src:
+      - src
+      - catalog
+      - examples
+      - scripts
+      - tsconfig.json
+      - vitest.config.ts
+      - package.json
+      - package-lock.json
+      - README.md
+      - website/content/docs
+      - website/components/home
+    generates:
+      - coverage/docker
+    envs:
+      CI: ${CI:-}
+      GITHUB_ACTIONS: ${GITHUB_ACTIONS:-}
+      VERBOSE: ${VERBOSE:-}
+      HOME: ${HOME:-}
+      LINUX_CONTAINERS: ${LINUX_CONTAINERS:-}
+      REGISTRY: ${REGISTRY:-}
+      HAMMERKIT_FULL_INTEGRATION: ${HAMMERKIT_FULL_INTEGRATION:-}
+      HAMMERKIT_TEST_TIMEOUT: ${HAMMERKIT_TEST_TIMEOUT:-}
+      # secrets-gsm.spec.ts: the demo project and the paths of two key files (never the keys)
+      GCP_PROJECT: ${GCP_PROJECT:-}
+      GSM_TEST_CREDENTIALS: ${GSM_TEST_CREDENTIALS:-}
+      GSM_OTHER_CREDENTIALS: ${GSM_OTHER_CREDENTIALS:-}
+      # secrets-1password.spec.ts: the paths of two files with service account tokens (never the tokens)
+      OP_TEST_TOKEN_FILE: ${OP_TEST_TOKEN_FILE:-}
+      OP_OTHER_TOKEN_FILE: ${OP_OTHER_TOKEN_FILE:-}
+    cmds:
+      - >-
+        node_modules/.bin/vitest run --mode integration --no-file-parallelism
+        --coverage.reportsDirectory=coverage/docker
+        src/testing/integration src/docker/package.spec.ts src/program.spec.ts
+        --exclude 'src/testing/integration/kubernetes*'
+        --exclude 'src/testing/integration/k8s-*'
+        --exclude src/testing/integration/environment.spec.ts
+
+  # Needs a kind cluster of the runner, so it runs on the host (see test:docker:containers).
+  kubernetes:
+    description: the integration specs that need a Kubernetes cluster (runs on the host, with its cluster)
+    publish: false
+    src:
+      - src
+      - examples
+      - scripts
+      - tsconfig.json
+      - vitest.config.ts
+      - package.json
+      - package-lock.json
+      - README.md
+      - website/content/docs
+      - website/components/home
+      # the image of the pod of a sandbox's files is built from it
+      - Dockerfile
+    generates:
+      - coverage/kubernetes
+    envs:
+      CI: ${CI:-}
+      GITHUB_ACTIONS: ${GITHUB_ACTIONS:-}
+      VERBOSE: ${VERBOSE:-}
+      HOME: ${HOME:-}
+      LINUX_CONTAINERS: ${LINUX_CONTAINERS:-}
+      CLUSTER_NAME: ${CLUSTER_NAME:-}
+      HAMMERKIT_FULL_INTEGRATION: ${HAMMERKIT_FULL_INTEGRATION:-}
+      HAMMERKIT_TEST_TIMEOUT: ${HAMMERKIT_TEST_TIMEOUT:-}
+      # kubernetes-sandboxes.spec.ts: the image of this tree the cluster has loaded
+      HAMMERKIT_SANDBOX_IMAGE: ${HAMMERKIT_SANDBOX_IMAGE:-}
+    cmds:
+      - >-
+        node_modules/.bin/vitest run --mode integration
+        --coverage.reportsDirectory=coverage/kubernetes
+        src/testing/integration/kubernetes src/testing/integration/k8s-
+        src/testing/integration/environment.spec.ts

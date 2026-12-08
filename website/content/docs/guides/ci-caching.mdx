@@ -136,7 +136,7 @@ jobs:
 
 Hammerkit builds and tests itself this way. The repository's
 [`.hammerkit.yaml`](https://github.com/no0dles/hammerkit/blob/master/.hammerkit.yaml)
-declares `lint`, `build`, `test`, and the integration suite as `test:docker` and
+includes one file per area, and declares `build:lint`, `build:compile`, `test:unit`, and the integration suite as `test:docker` and
 `test:kubernetes` (`test:integration` runs both) plus a `ci` cache on a GHCR
 repository, and each workflow job does the same three things: `cache pull`, `run`,
 `cache push`. The two integration tasks run as parallel jobs, so the Kubernetes

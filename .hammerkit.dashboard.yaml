@@ -1,0 +1,80 @@
+# The dashboard the server serves (src/server/dashboard.ts). Included from .hammerkit.yaml
+# and .hammerkit.build.yaml.
+
+envs:
+  NODE_IMAGE: ${NODE_IMAGE}
+
+includes:
+  install:
+    path: .hammerkit.install.yaml
+    with:
+      NODE_IMAGE: '${NODE_IMAGE}'
+
+services:
+  # The dashboard's dev server: a service run of it is a live preview of the pages, which
+  # follows the edits of a sandbox. The mock data (dashboard/mock-api.ts, HAMMERKIT_MOCK)
+  # comes with TRI-233.
+  dev:
+    description: the dashboard dev server, on port 5173
+    image: $NODE_IMAGE
+    deps: [install:npm, install:dashboard]
+    src:
+      - dashboard/index.html
+      - dashboard/public
+      - dashboard/src
+      - dashboard/tsconfig.json
+      - dashboard/vite.config.ts
+      - src
+    envs:
+      HAMMERKIT_MOCK: '1'
+    ports: [5173]
+    cmd: dashboard/node_modules/.bin/vite dashboard --host 0.0.0.0 --port 5173
+    network: none
+
+tasks:
+  # The dashboard the server serves (src/server/dashboard.ts). Each task reads what its
+  # command reads: the server's sources are imported by the dashboard, so it lists src
+  # whole. Each task does one thing.
+  typecheck:
+    description: type-check the dashboard
+    publish: false
+    image: $NODE_IMAGE
+    deps: [install:npm, install:dashboard]
+    src:
+      - src
+      - dashboard/src
+      - dashboard/tsconfig.json
+    cmds:
+      - { cmd: node_modules/.bin/tsc --noEmit -p ., path: dashboard }
+    network: none
+
+  lint:
+    description: lint the dashboard (eslint, the rules of hooks)
+    publish: false
+    image: $NODE_IMAGE
+    deps: [install:npm, install:dashboard]
+    src:
+      - dashboard/src
+      - dashboard/vite.config.ts
+      - dashboard/eslint.config.js
+    cmds:
+      - { cmd: node_modules/.bin/eslint --max-warnings 0 ., path: dashboard }
+    network: none
+
+  build:
+    description: build the dashboard into dist/dashboard
+    publish: false
+    image: $NODE_IMAGE
+    deps: [install:npm, install:dashboard]
+    src:
+      - src
+      - dashboard/src
+      - dashboard/public
+      - dashboard/index.html
+      - dashboard/vite.config.ts
+      - dashboard/tsconfig.json
+    generates:
+      - dist/dashboard
+    cmds:
+      - { cmd: node_modules/.bin/vite build, path: dashboard }
+    network: none

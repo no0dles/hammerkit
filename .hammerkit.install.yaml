@@ -1,0 +1,50 @@
+# The npm installs, one cached task per package: its lock files are its sources, and its
+# node_modules are what the tasks that need them depend on. Included from .hammerkit.yaml.
+
+envs:
+  NODE_IMAGE: ${NODE_IMAGE}
+
+tasks:
+  # One install per package. Each is a cached task: its lock files are its sources, and
+  # its node_modules are what the tasks that need them depend on.
+  npm:
+    description: install the npm dependencies of the repository (npm ci)
+    image: $NODE_IMAGE
+    src:
+      - package.json
+      - package-lock.json
+    generates:
+      - node_modules
+    args: false
+    cmds:
+      - npm ci --no-audit --no-fund
+    network: { allow: [registry.npmjs.org] }
+    timeout: 10m
+
+  dashboard:
+    description: install the npm dependencies of the dashboard (npm ci in dashboard/)
+    image: $NODE_IMAGE
+    src:
+      - dashboard/package.json
+      - dashboard/package-lock.json
+    generates:
+      - dashboard/node_modules
+    args: false
+    cmds:
+      - npm ci --prefix dashboard --no-audit --no-fund
+    network: { allow: [registry.npmjs.org] }
+    timeout: 10m
+
+  website:
+    description: install the npm dependencies of the website (npm ci in website/)
+    image: $NODE_IMAGE
+    src:
+      - website/package.json
+      - website/package-lock.json
+    generates:
+      - website/node_modules
+    args: false
+    cmds:
+      - npm ci --prefix website --no-audit --no-fund
+    network: { allow: [registry.npmjs.org] }
+    timeout: 10m
