@@ -1,0 +1,53 @@
+# The hammerkit.dev website. Included from .hammerkit.yaml.
+
+envs:
+  NODE_IMAGE: ${NODE_IMAGE}
+
+includes:
+  install:
+    path: .hammerkit.install.yaml
+    with:
+      NODE_IMAGE: '${NODE_IMAGE}'
+
+services:
+  # The hammerkit.dev website: next dev on port 3000. The changelog pages come from
+  # changelog, and the tutorial pages include files of examples.
+  dev:
+    description: the hammerkit.dev website, next dev on port 3000
+    image: $NODE_IMAGE
+    deps: [install:website, changelog]
+    src:
+      - website/app
+      - website/components
+      - website/content/docs
+      - website/lib
+      - website/public
+      - website/next.config.mjs
+      - website/postcss.config.mjs
+      - website/tsconfig.json
+      # the docs include files of these (<include>../catalog/…</include>)
+      - catalog
+      - examples
+    ports: [3000]
+    cmd: website/node_modules/.bin/next dev website -H 0.0.0.0 -p 3000
+    continuous: true
+    network: none
+    args: false
+
+tasks:
+  # the changelog pages of the website, generated from ../CHANGELOG.md (see the script)
+  changelog:
+    description: write the changelog pages of the website from CHANGELOG.md
+    image: $NODE_IMAGE
+    src:
+      - website/scripts/changelog.mjs
+      - CHANGELOG.md
+      - website/content/changelog/*.mdx
+      - '!website/content/changelog/auto-*.mdx'
+    generates:
+      # kept on a re-run: the hand-written versions of the changelog are not generated
+      - path: website/content/changelog
+        resetOnChange: false
+    cmds:
+      - node website/scripts/changelog.mjs
+    network: none

@@ -12,10 +12,12 @@ inputs:
     description: >
       published hammerkit used to build this repository; at least the release that
       has `explain --check`, which the integration job uses to skip its cluster
-    default: '1.13.0'
+    default: '2.2.0-next.4'
 runs:
   using: composite
   steps:
+    # cache: 'npm' only speeds up the global install of hammerkit below: the project's
+    # node_modules come from the cached install task, not from setup-node
     - uses: actions/setup-node@v5
       with:
         node-version: '24'

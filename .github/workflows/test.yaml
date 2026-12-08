@@ -116,7 +116,7 @@ jobs:
   # only a Docker daemon plus a registry:2 container for the package-push spec, and
   # `kubernetes` runs the specs that need a cluster (a throwaway kind cluster), so
   # the cluster is only started where it is used. Each suite is one hammerkit task
-  # (see .hammerkit.yaml), cached on its own. ubuntu-latest ships a native, running
+  # (see .hammerkit.test.yaml), cached on its own. ubuntu-latest ships a native, running
   # Docker daemon. HAMMERKIT_FULL_INTEGRATION makes the linux-container and k8s
   # gates assert rather than no-op; requiresWindowsContainers is unused, so leaving
   # WINDOWS_CONTAINERS unset does not fail anything (see src/testing/requires-*).
@@ -197,7 +197,7 @@ jobs:
       - name: Set up hammerkit and the shared cache
         uses: ./.github/actions/hammerkit
         with:
-          tasks: test:${{ matrix.suite }}
+          tasks: ${{ matrix.suite == 'docker' && 'test:docker:unit test:docker:containers' || 'test:kubernetes' }}
       # The suite is a hammerkit task: when this tree was already tested green, the
       # pull above restored its result, and the cluster and registry below are not
       # worth starting. Without a reachable cache this is always a miss, so the job
@@ -249,6 +249,12 @@ jobs:
       - name: Install ripgrep
         if: matrix.suite == 'docker' && steps.plan.outputs.hit != 'true'
         run: sudo apt-get update && sudo apt-get install -y ripgrep
+      # The two local suites (test:docker:containers, test:kubernetes) run on this runner,
+      # so they need its node_modules: a plain npm ci here, not a hammerkit task (a task
+      # in an image leaves its node_modules in its own volume, see .hammerkit.test.yaml).
+      - name: Install npm packages on the runner
+        if: steps.plan.outputs.hit != 'true'
+        run: npm ci --no-audit --no-fund
       # sandbox-runner-scripts.spec.ts runs the scripts of a sandbox's runner under the busybox
       # the runner has: the one of its tools image (RUNNER_TOOLS_IMAGE, transfer-tools.ts)
       - name: Copy the busybox of the runner
@@ -274,7 +280,7 @@ jobs:
       - name: Share the result
         uses: ./.github/actions/hammerkit-push
         with:
-          tasks: test:${{ matrix.suite }}
+          tasks: ${{ matrix.suite == 'docker' && 'test:docker:unit test:docker:containers' || 'test:kubernetes' }}
       # The reports are kept as artifacts: docker has two (docker-unit and docker),
       # kubernetes one. Nothing in this workflow reads them.
       - name: Keep the coverage reports

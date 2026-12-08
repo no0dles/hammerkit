@@ -1,0 +1,84 @@
+# Format, lint, compile, check and pack of the package. Included from .hammerkit.yaml.
+
+envs:
+  NODE_IMAGE: ${NODE_IMAGE}
+
+includes:
+  install:
+    path: .hammerkit.install.yaml
+    with:
+      NODE_IMAGE: '${NODE_IMAGE}'
+  dashboard:
+    path: .hammerkit.dashboard.yaml
+    with:
+      NODE_IMAGE: '${NODE_IMAGE}'
+
+tasks:
+  format:
+    description: check the formatting of the sources (prettier)
+    publish: false
+    image: $NODE_IMAGE
+    deps: [install:npm]
+    src:
+      - src
+      - dashboard/src
+      - dashboard/*.ts
+      - dashboard/*.js
+      - .prettierrc
+    cmds:
+      - node_modules/.bin/prettier --check "src/**" "dashboard/src/**" "dashboard/*.ts" "dashboard/*.js"
+    network: none
+
+  lint:
+    description: lint the sources (eslint)
+    publish: false
+    image: $NODE_IMAGE
+    deps: [install:npm]
+    src:
+      - src
+      - scripts
+      - harness
+      - vitest.config.ts
+      - .eslintrc
+      - .eslintignore
+    cmds:
+      - node_modules/.bin/eslint . --ext .ts
+    network: none
+
+  compile:
+    description: compile typescript to dist
+    publish: false
+    image: $NODE_IMAGE
+    deps: [install:npm]
+    src:
+      - src
+      - tsconfig.json
+    generates:
+      - dist
+    cmds:
+      - node_modules/.bin/tsc -b tsconfig.json
+    network: none
+
+  check:
+    description: what the build workflow gates on
+    publish: false
+    deps: [format, lint, compile, dashboard:typecheck, dashboard:lint, dashboard:build]
+
+  # The published package, packed (its prepack is not run: build and dashboard:build did
+  # that). The workflow gets the tarball with `hammerkit store`. package.json is not listed:
+  # it is a source of install, which build depends on, so the container has it.
+  pack:
+    description: pack the npm package (dist, harness, build.schema.json) into pack/
+    publish: false
+    image: $NODE_IMAGE
+    deps: [compile, dashboard:build]
+    src:
+      - build.schema.json
+      - harness
+    generates:
+      - pack
+    labels:
+      release: pack
+    cmds:
+      - npm pack --ignore-scripts --pack-destination pack
+    network: none

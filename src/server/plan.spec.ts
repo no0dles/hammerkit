@@ -1073,39 +1073,39 @@ tasks:
 })
 
 describe("hammerkit's own build files on a server", () => {
-  // the build file a server publishes for sandboxes of this repository: a standalone entry
-  // that has to load under the policy of a locked-down server
-  it('publishes the sandbox build file under a production-like policy', async () => {
-    const content = readFileSync(join(__dirname, '..', '..', '.hammerkit.sandbox.yaml'), 'utf8')
+  // the root build file, as a server publishes it for sandboxes of this repository: its tasks
+  // without `publish: false` have to load under the policy of a locked-down server
+  it('publishes the sandbox tasks and service of the root build file', async () => {
+    // the root file and the area files it includes: the server publishes the bundle of all of them
+    const root = join(__dirname, '..', '..')
+    const files: Record<string, string> = {}
+    for (const area of ['install', 'dashboard', 'website', 'build', 'test']) {
+      files[`.hammerkit.${area}.yaml`] = readFileSync(join(root, `.hammerkit.${area}.yaml`), 'utf8')
+    }
+    files['.hammerkit.yaml'] = readFileSync(join(root, '.hammerkit.yaml'), 'utf8')
     const strict = {
       ...policy,
       runtimes: ['docker' as const],
       network: { type: 'allow' as const, hosts: ['registry.npmjs.org'] },
       args: 'declared' as const,
     }
-    const plan = await planBundle(
-      { entry: '.hammerkit.sandbox.yaml', files: { '.hammerkit.sandbox.yaml': content } },
-      hosted,
-      { policy: strict }
-    )
-    expect([...plan.tasks].sort()).toEqual(['install', 'install:website', 'sh', 'test'])
-    expect(plan.services).toEqual(['website'])
+    // its `ci` cache is a registry cache on ghcr.io, which this server reads (cache.registries)
+    const plan = await planBundle({ entry: '.hammerkit.yaml', files }, hosted, {
+      policy: { ...strict, cacheRegistries: ['ghcr.io'] },
+    })
+    // the published tasks: the shells and installs of the sandboxes, the changelog the website
+    // service needs, and the unit suite; the dashboard and website services
+    expect([...plan.tasks].sort()).toEqual([
+      'install:dashboard',
+      'install:npm',
+      'install:website',
+      'sh',
+      'test:sandbox',
+      'website:changelog',
+    ])
     expect(plan.plan.sh).toMatchObject({ command: 'sh -c', args: true, network: { allow: ['registry.npmjs.org'] } })
-    expect(plan.plan.install).toMatchObject({ args: false, network: { allow: ['registry.npmjs.org'] } })
-    expect(plan.plan['install:website']).toMatchObject({
-      kind: 'task',
-      args: false,
-      network: { allow: ['registry.npmjs.org'] },
-      mounts: [],
-    })
-    // the preview of a sandbox: a dev server that waits for its install, takes its files by src
-    expect(plan.plan.website).toMatchObject({
-      kind: 'service',
-      args: false,
-      network: 'none',
-      deps: ['install:website'],
-      mounts: [],
-    })
-    expect(plan.plan.test).toMatchObject({ args: true, network: 'none' })
+    expect(plan.plan['install:npm']).toMatchObject({ args: false, network: { allow: ['registry.npmjs.org'] } })
+    expect(plan.plan['test:sandbox']).toMatchObject({ args: true, network: 'none', deps: ['install:npm'] })
+    expect(plan.services).toEqual(['dashboard:dev', 'website:dev'])
   })
 })

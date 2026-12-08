@@ -9,7 +9,7 @@ import { defineConfig } from 'vitest/config'
 // timeout, and the forks pool + pre-run cleanup — small enough to express as a
 // `mode` branch, which keeps CI's split unit/integration jobs intact. Integration
 // mode is a superset of unit mode. In CI the ubuntu jobs run the whole suite in three
-// parts (see test:docker and test:kubernetes in .hammerkit.yaml): the unit specs in
+// parts (see test:docker and test:kubernetes in .hammerkit.test.yaml): the unit specs in
 // unit mode, the docker and the cluster specs in integration mode; CI keeps the three
 // lcov reports as artifacts. The windows job's unit-mode run is not uploaded.
 export default defineConfig(({ mode }) => {
